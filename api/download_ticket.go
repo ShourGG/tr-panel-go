@@ -178,6 +178,18 @@ func serveManagedFileDownload(c *gin.Context, relativePath string, archive bool)
 	if err != nil {
 		return err
 	}
+	unlock, err := lockManagedRoomRead(fullPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// Re-check after obtaining the room reader lock. A lifecycle writer may
+	// have renamed or purged the path between the initial metadata lookup and
+	// lock acquisition.
+	info, err = validateManagedPathTarget(config.DataDir, fullPath, false)
+	if err != nil {
+		return err
+	}
 
 	if info.IsDir() || archive {
 		return streamZipArchive(c, fullPath, info.IsDir())
@@ -192,9 +204,12 @@ func resolveManagedFileDownloadTarget(relativePath string) (string, os.FileInfo,
 		return "", nil, "", err
 	}
 
-	info, err := os.Stat(fullPath)
+	info, err := validateManagedPathTarget(config.DataDir, fullPath, false)
 	if err != nil {
 		return "", nil, "", err
+	}
+	if info == nil {
+		return "", nil, "", os.ErrNotExist
 	}
 
 	normalizedRelativePath, err := filepath.Rel(config.DataDir, fullPath)
@@ -206,7 +221,15 @@ func resolveManagedFileDownloadTarget(relativePath string) (string, os.FileInfo,
 }
 
 func serveStaticDownload(c *gin.Context, fullPath string, downloadName string, target downloadTargetRoot) error {
-	if tryServeAcceleratedDownload(c, fullPath, downloadName, target) {
+	// Nginx acceleration transfers the file after this handler returns, so a
+	// room-scoped file would outlive the mutation reader lock. Keep those files
+	// on the direct path; the caller holds the lock through FileAttachment or
+	// ZIP streaming. Shared backup/data files retain acceleration.
+	_, roomOwned, ownershipErr := managedRoomMutationID(fullPath)
+	if ownershipErr != nil {
+		return ownershipErr
+	}
+	if !roomOwned && tryServeAcceleratedDownload(c, fullPath, downloadName, target) {
 		return nil
 	}
 

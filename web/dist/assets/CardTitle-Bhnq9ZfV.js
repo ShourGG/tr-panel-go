@@ -1,0 +1,1 @@
+import{P as s,St as a,j as t,m as o,rt as r,v as e}from"./monaco-editor-0FacBris.js";import{n as i}from"./dist-DCjScUdf.js";var m=e({__name:"CardTitle",setup:e=>(e,m)=>(t(),o("h3",{class:a(r(i)("font-semibold leading-none tracking-tight",e.$attrs.class??""))},[s(e.$slots,"default")],2))});export{m as t};

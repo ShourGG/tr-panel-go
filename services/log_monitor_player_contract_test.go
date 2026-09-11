@@ -138,14 +138,84 @@ func TestParseLineRecognizesTerrariaJoinLeaveLogVariantsAndRecordsPlayTime(t *te
 		"[17:01:02] [Terraria]: Bob (198.51.100.7:4123) has joined.",
 		"Player Carol has joined",
 		"Dave已加入。",
+		"QA319Diag(N/A)加入了服务器。",
 		"[17:01:05] [Terraria]: Bob has left.",
 		"Player Carol has left",
 		"Dave已离开",
+		"QA319Diag离开了游戏。",
 	}
 	for _, line := range variants {
 		if normalized := normalizeLogMonitorLine(line); strings.Contains(normalized, "[Terraria]") {
 			t.Fatalf("logger prefix was not normalized from %q: %q", line, normalized)
 		}
+	}
+}
+
+func TestParseLineRecognizesTShockChineseJoinLeaveLogVariants(t *testing.T) {
+	oldDB := db.DB
+	if err := db.Init(filepath.Join(t.TempDir(), "panel.db")); err != nil {
+		t.Fatalf("initialize temporary database: %v", err)
+	}
+	testDB := db.DB
+	t.Cleanup(func() {
+		_ = testDB.Close()
+		db.DB = oldDB
+	})
+
+	roomStore := storage.NewSQLiteRoomStorage(testDB)
+	room := &models.Room{
+		Name:       "tshock-log-variant-room",
+		ServerType: "tshock",
+		WorldFile:  "tshock-log-variant-room.wld",
+		Port:       17779,
+		MaxPlayers: 8,
+		Status:     "running",
+	}
+	if err := roomStore.Create(room); err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	monitor := NewLogMonitor(
+		testDB,
+		roomStore,
+		storage.NewSQLitePlayerSessionStorage(testDB),
+		storage.NewSQLitePlayerStatsStorage(testDB),
+		storage.NewSQLitePlayerDailyStatsStorage(testDB),
+	)
+
+	monitor.parseLine("[STDOUT] 127.0.0.1:4124正在连接……", room.ID)
+	monitor.parseLine("[STDOUT] QA319Diag(N/A)加入了服务器。", room.ID)
+
+	var playerID int
+	if err := testDB.QueryRow(`SELECT id FROM players WHERE name = ?`, "QA319Diag").Scan(&playerID); err != nil {
+		t.Fatalf("TShock join log did not create player: %v", err)
+	}
+	var status, ip string
+	if err := testDB.QueryRow(`SELECT status, ip FROM players WHERE id = ?`, playerID).Scan(&status, &ip); err != nil {
+		t.Fatalf("read TShock player connection: %v", err)
+	}
+	if status != "online" || ip != "127.0.0.1" {
+		t.Fatalf("TShock player connection=%q/%q, want online/127.0.0.1", status, ip)
+	}
+
+	monitor.parseLine("[STDOUT] QA319Diag离开了游戏。", room.ID)
+	var leaveTime sql.NullTime
+	var duration int
+	if err := testDB.QueryRow(`
+		SELECT leave_time, duration
+		FROM player_sessions
+		WHERE player_id = ?
+		ORDER BY id DESC LIMIT 1
+	`, playerID).Scan(&leaveTime, &duration); err != nil {
+		t.Fatalf("TShock leave log did not close session: %v", err)
+	}
+	if !leaveTime.Valid || duration < 0 {
+		t.Fatalf("TShock session leave=%v duration=%d, want closed non-negative session", leaveTime.Valid, duration)
+	}
+	if err := testDB.QueryRow(`SELECT status FROM players WHERE id = ?`, playerID).Scan(&status); err != nil {
+		t.Fatalf("read offline TShock player: %v", err)
+	}
+	if status != "offline" {
+		t.Fatalf("TShock player status=%q, want offline", status)
 	}
 }
 

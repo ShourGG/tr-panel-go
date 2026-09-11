@@ -1,9 +1,12 @@
 package storage
+
 import (
 	"database/sql"
+	"fmt"
 	"terraria-panel/models"
 	"time"
 )
+
 type TaskStorage interface {
 	GetAll() ([]models.ScheduledTask, error)
 	GetByID(id int) (*models.ScheduledTask, error)
@@ -12,12 +15,14 @@ type TaskStorage interface {
 	Update(task *models.ScheduledTask) error
 	Delete(id int) error
 	CreateLog(log *models.TaskExecutionLog) error
+	UpdateLog(log *models.TaskExecutionLog) error
 	GetLogs(taskID int, limit int) ([]models.TaskExecutionLog, error)
 	DeleteLogs(taskID int) error
 }
 type SQLiteTaskStorage struct {
 	db *sql.DB
 }
+
 func NewSQLiteTaskStorage(db *sql.DB) TaskStorage {
 	return &SQLiteTaskStorage{db: db}
 }
@@ -219,6 +224,27 @@ func (s *SQLiteTaskStorage) CreateLog(log *models.TaskExecutionLog) error {
 		return err
 	}
 	log.ID = int(id)
+	return nil
+}
+func (s *SQLiteTaskStorage) UpdateLog(log *models.TaskExecutionLog) error {
+	if log == nil || log.ID <= 0 || log.TaskID <= 0 {
+		return fmt.Errorf("task execution log identity is required")
+	}
+	result, err := s.db.Exec(`
+		UPDATE task_execution_logs
+		SET status = ?, finished_at = ?, duration = ?, error_message = ?, output = ?
+		WHERE id = ? AND task_id = ?
+	`, log.Status, log.FinishedAt, log.Duration, log.ErrorMessage, log.Output, log.ID, log.TaskID)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return fmt.Errorf("task execution log update affected %d rows; expected exactly 1", rows)
+	}
 	return nil
 }
 func (s *SQLiteTaskStorage) GetLogs(taskID int, limit int) ([]models.TaskExecutionLog, error) {

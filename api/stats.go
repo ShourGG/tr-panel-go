@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -32,6 +33,19 @@ const activeSessionPlayTimeSQL = `
 		FROM player_sessions active_session
 		WHERE active_session.player_id = p.id AND active_session.leave_time IS NULL
 	), 0)`
+
+// statsPageOffset computes a LIMIT/OFFSET offset without allowing the page
+// multiplication to wrap on either 32-bit or 64-bit builds.
+func statsPageOffset(page, pageSize int) (int, error) {
+	if page < 1 || pageSize < 1 {
+		return 0, fmt.Errorf("分页参数必须是正整数")
+	}
+	maxInt := int(^uint(0) >> 1)
+	if page-1 > maxInt/pageSize {
+		return 0, fmt.Errorf("分页偏移量超出范围")
+	}
+	return (page - 1) * pageSize, nil
+}
 
 func InitStatsStorage(database *sql.DB) {
 	statsDB = database
@@ -273,7 +287,11 @@ func GetPlayerList(c *gin.Context) {
 	if err != nil || pageSize <= 0 || pageSize > 100 {
 		pageSize = 20
 	}
-	offset := (page - 1) * pageSize
+	offset, offsetErr := statsPageOffset(page, pageSize)
+	if offsetErr != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(offsetErr.Error()))
+		return
+	}
 
 	filters := make([]string, 0, 1)
 	filterArgs := make([]interface{}, 0, 1)
@@ -564,7 +582,11 @@ func GetPlayerSessions(c *gin.Context) {
 	if err != nil || pageSize <= 0 || pageSize > 100 {
 		pageSize = 20
 	}
-	offset := (page - 1) * pageSize
+	offset, offsetErr := statsPageOffset(page, pageSize)
+	if offsetErr != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(offsetErr.Error()))
+		return
+	}
 	sessions, total, err := sessionStorage.GetByPlayerID(playerID, pageSize, offset)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to get sessions"))

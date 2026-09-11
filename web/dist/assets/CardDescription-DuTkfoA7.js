@@ -1,0 +1,1 @@
+import{P as s,St as t,j as a,m as r,rt as o,v as e}from"./monaco-editor-0FacBris.js";import{n as m}from"./dist-DCjScUdf.js";var d=e({__name:"CardDescription",setup:e=>(e,d)=>(a(),r("p",{class:t(o(m)("text-sm text-muted-foreground",e.$attrs.class??""))},[s(e.$slots,"default")],2))});export{d as t};

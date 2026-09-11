@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -10,9 +11,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"terraria-panel/config"
 	"terraria-panel/models"
 	"terraria-panel/utils"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 )
@@ -28,6 +31,8 @@ var pluginConfigAllowedExtensions = map[string]bool{
 	".conf":       true,
 	".properties": true,
 }
+
+var pluginConfigMutation sync.Mutex
 
 var pluginConfigExcludedDirs = map[string]bool{
 	"serverplugins": true,
@@ -67,6 +72,8 @@ type pluginConfigClassification struct {
 }
 
 func GetPluginConfigs(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
 	files, err := discoverPluginConfigFiles(pluginConfigRoot())
 	if err != nil {
 		log.Printf("[ERROR] Failed to scan plugin config files: %v", err)
@@ -96,13 +103,15 @@ func SavePluginConfigByQuery(c *gin.Context) {
 }
 
 func getPluginConfigContentByPath(c *gin.Context, requestedPath string) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
 	configPath, relativePath, err := resolvePluginConfigPath(requestedPath)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
 		return
 	}
 
-	fileInfo, err := os.Stat(configPath)
+	fileInfo, err := os.Lstat(configPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			c.JSON(http.StatusNotFound, models.ErrorResponse("配置文件不存在"))
@@ -112,7 +121,7 @@ func getPluginConfigContentByPath(c *gin.Context, requestedPath string) {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取配置文件失败"))
 		return
 	}
-	if fileInfo.IsDir() {
+	if fileInfo.IsDir() || !fileInfo.Mode().IsRegular() || fileInfo.Mode()&os.ModeSymlink != 0 {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("不能读取目录"))
 		return
 	}
@@ -146,6 +155,8 @@ func getPluginConfigContentByPath(c *gin.Context, requestedPath string) {
 }
 
 func savePluginConfigByPath(c *gin.Context, requestedPath string) {
+	unlockShared := lockPluginServerFiles()
+	defer unlockShared()
 	configPath, relativePath, err := resolvePluginConfigPath(requestedPath)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
@@ -160,8 +171,10 @@ func savePluginConfigByPath(c *gin.Context, requestedPath string) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("请求参数错误: "+err.Error()))
 		return
 	}
+	pluginConfigMutation.Lock()
+	defer pluginConfigMutation.Unlock()
 
-	fileInfo, err := os.Stat(configPath)
+	fileInfo, err := os.Lstat(configPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			c.JSON(http.StatusNotFound, models.ErrorResponse("配置文件不存在"))
@@ -171,7 +184,7 @@ func savePluginConfigByPath(c *gin.Context, requestedPath string) {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存配置文件失败"))
 		return
 	}
-	if fileInfo.IsDir() {
+	if fileInfo.IsDir() || !fileInfo.Mode().IsRegular() || fileInfo.Mode()&os.ModeSymlink != 0 {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("不能保存目录"))
 		return
 	}
@@ -186,13 +199,19 @@ func savePluginConfigByPath(c *gin.Context, requestedPath string) {
 	}
 
 	backupPath := configPath + ".backup"
-	if err := copyFile(configPath, backupPath); err != nil {
-		log.Printf("[WARN] Failed to backup config file %s: %v", relativePath, err)
-	} else {
-		log.Printf("[INFO] Backup created for config file %s", relativePath)
+	if err := validatePluginFilePath(pluginConfigRoot(), backupPath, true); err != nil {
+		log.Printf("[ERROR] Refusing unsafe config backup path %s: %v", relativePath, err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("配置备份路径无效"))
+		return
 	}
+	if err := atomicCopyPluginFile(configPath, backupPath); err != nil {
+		log.Printf("[ERROR] Failed to backup config file %s: %v", relativePath, err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存前备份配置失败"))
+		return
+	}
+	log.Printf("[INFO] Backup created for config file %s", relativePath)
 
-	if err := os.WriteFile(configPath, []byte(req.Content), fileInfo.Mode()); err != nil {
+	if err := atomicWritePluginBytes(configPath, []byte(req.Content), fileInfo.Mode()); err != nil {
 		log.Printf("[ERROR] Failed to save config file %s: %v", relativePath, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存配置文件失败"))
 		return
@@ -203,7 +222,7 @@ func savePluginConfigByPath(c *gin.Context, requestedPath string) {
 	if req.HotReload && metadata.ReloadHint == "reload-attempt" {
 		p, exists := utils.GetProcess(0)
 		if exists && p.IsRunning() {
-			if err := p.SendCommand("reload"); err != nil {
+			if err := p.SendCommandContextForGeneration(c.Request.Context(), p.Generation(), "reload"); err != nil {
 				log.Printf("[ERROR] Failed to send reload command after saving %s: %v", relativePath, err)
 				c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
 					"message":  "配置已保存，但发送 reload 命令失败: " + err.Error(),
@@ -244,7 +263,10 @@ func savePluginConfigByPath(c *gin.Context, requestedPath string) {
 }
 
 func discoverPluginConfigFiles(root string) ([]pluginConfigFile, error) {
-	rootInfo, err := os.Stat(root)
+	if err := validatePluginDirectory(root, true); err != nil {
+		return nil, err
+	}
+	rootInfo, err := os.Lstat(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []pluginConfigFile{}, nil
@@ -261,9 +283,15 @@ func discoverPluginConfigFiles(root string) ([]pluginConfigFile, error) {
 			return walkErr
 		}
 
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("配置目录包含符号链接: %s", currentPath)
+		}
 		if entry.IsDir() {
 			if currentPath != root && pluginConfigExcludedDirs[strings.ToLower(entry.Name())] {
 				return filepath.SkipDir
+			}
+			if err := validatePluginDirectory(currentPath, false); err != nil {
+				return err
 			}
 			return nil
 		}
@@ -271,6 +299,9 @@ func discoverPluginConfigFiles(root string) ([]pluginConfigFile, error) {
 		fileInfo, err := entry.Info()
 		if err != nil {
 			return err
+		}
+		if !fileInfo.Mode().IsRegular() {
+			return nil
 		}
 
 		relativePath, err := filepath.Rel(root, currentPath)
@@ -285,6 +316,9 @@ func discoverPluginConfigFiles(root string) ([]pluginConfigFile, error) {
 
 		if !pluginConfigAllowedExtensions[strings.ToLower(filepath.Ext(normalizedPath))] {
 			return nil
+		}
+		if err := validatePluginFilePath(root, currentPath, false); err != nil {
+			return err
 		}
 
 		files = append(files, buildPluginConfigFile(normalizedPath, fileInfo))
@@ -390,8 +424,14 @@ func resolvePluginConfigPath(requestedPath string) (string, string, error) {
 
 	root := filepath.Clean(pluginConfigRoot())
 	resolvedPath := filepath.Clean(filepath.Join(root, filepath.FromSlash(relativePath)))
-	if resolvedPath != root && !strings.HasPrefix(resolvedPath, root+string(os.PathSeparator)) {
+	if !pluginPathWithin(root, resolvedPath) {
 		return "", "", errors.New("非法的文件路径")
+	}
+	if err := validatePluginDirectory(root, true); err != nil {
+		return "", "", fmt.Errorf("配置根目录路径无效: %w", err)
+	}
+	if err := validatePluginFilePath(root, resolvedPath, true); err != nil {
+		return "", "", fmt.Errorf("配置文件路径无效: %w", err)
 	}
 
 	return resolvedPath, relativePath, nil
@@ -399,17 +439,35 @@ func resolvePluginConfigPath(requestedPath string) (string, string, error) {
 
 func normalizePluginConfigRelativePath(value string) string {
 	normalized := strings.TrimSpace(strings.ReplaceAll(value, "\\", "/"))
-	if normalized == "" {
+	if normalized == "" || strings.ContainsRune(normalized, '\x00') || filepath.IsAbs(filepath.FromSlash(normalized)) || filepath.VolumeName(filepath.FromSlash(normalized)) != "" {
 		return ""
 	}
-
-	cleaned := path.Clean("/" + normalized)
-	cleaned = strings.TrimPrefix(cleaned, "/")
-	if strings.HasPrefix(cleaned, "../") || cleaned == ".." {
+	segments := strings.Split(normalized, "/")
+	if len(segments) == 0 {
 		return ""
 	}
-
-	return cleaned
+	for _, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." || segment != strings.TrimSpace(segment) || strings.HasSuffix(segment, ".") || strings.HasSuffix(segment, " ") {
+			return ""
+		}
+		if strings.ContainsAny(segment, `<>:"|?*`) {
+			return ""
+		}
+		for _, r := range segment {
+			if unicode.IsControl(r) {
+				return ""
+			}
+		}
+		stem := strings.ToUpper(strings.TrimRight(segment, ". "))
+		switch stem {
+		case "CON", "PRN", "AUX", "NUL", "CLOCK$":
+			return ""
+		}
+		if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '1' && stem[3] <= '9' {
+			return ""
+		}
+	}
+	return strings.Join(segments, "/")
 }
 
 func pluginConfigScopeRank(scope string) int {

@@ -1,14 +1,13 @@
 package api
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"terraria-panel/config"
 	"terraria-panel/models"
 	"terraria-panel/services"
@@ -21,6 +20,8 @@ func GetRoomPlugins(c *gin.Context) {
 	if !ok {
 		return
 	}
+	unlock := lockRoomMutation(id)
+	defer unlock()
 
 	pluginsDir, ok := resolveRoomPluginsDir(c, id)
 	if !ok {
@@ -38,6 +39,8 @@ func AddRoomPlugin(c *gin.Context) {
 	if !ok {
 		return
 	}
+	unlock := lockRoomMutation(id)
+	defer unlock()
 
 	pluginsDir, ok := resolveRoomPluginsDir(c, id)
 	if !ok {
@@ -48,23 +51,28 @@ func AddRoomPlugin(c *gin.Context) {
 	if !ok {
 		return
 	}
+	pluginName, err := validatePluginFileName(file.Filename)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件文件名无效"))
+		return
+	}
 	if err := validateUploadedPluginForCurrentTShock(file); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
 		return
 	}
 
-	if err := os.MkdirAll(pluginsDir, 0755); err != nil {
+	if err := ensurePluginDirectory(pluginsDir); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建插件目录失败: "+err.Error()))
 		return
 	}
 
-	dst := filepath.Join(pluginsDir, file.Filename)
-	if err := c.SaveUploadedFile(file, dst); err != nil {
+	dst := filepath.Join(pluginsDir, pluginName)
+	if err := atomicWriteUploadedPlugin(file, dst); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存插件失败: "+err.Error()))
 		return
 	}
 
-	c.JSON(http.StatusOK, models.MessageResponse(fmt.Sprintf("插件 %s 已添加到房间 %d", file.Filename, id)))
+	c.JSON(http.StatusOK, models.MessageResponse(fmt.Sprintf("插件 %s 已添加到房间 %d", pluginName, id)))
 }
 
 func DeleteRoomPlugin(c *gin.Context) {
@@ -72,10 +80,12 @@ func DeleteRoomPlugin(c *gin.Context) {
 	if !ok {
 		return
 	}
+	unlock := lockRoomMutation(id)
+	defer unlock()
 
-	pluginName := c.Param("plugin")
-	if pluginName == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("请指定插件名称"))
+	pluginName, err := validatePluginFileName(c.Param("plugin"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件名称无效"))
 		return
 	}
 
@@ -84,7 +94,20 @@ func DeleteRoomPlugin(c *gin.Context) {
 		return
 	}
 
+	if err := validatePluginFilePath(roomPluginsDir, filepath.Join(roomPluginsDir, pluginName), true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件路径无效"))
+		return
+	}
 	pluginPath := filepath.Join(roomPluginsDir, pluginName)
+	info, err := os.Lstat(pluginPath)
+	if errors.Is(err, os.ErrNotExist) {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("插件不存在"))
+		return
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件不是普通文件"))
+		return
+	}
 	if err := os.Remove(pluginPath); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除插件失败: "+err.Error()))
 		return
@@ -98,12 +121,21 @@ func CopyPluginFromShared(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Shared plugin state is coordinator room 0. Acquire it before the concrete
+	// room lock; CopyPluginServerPluginToRoom follows the same order.
+	unlock := lockSharedPluginRoomMutation(id)
+	defer unlock()
 
 	var req struct {
 		PluginName string `json:"pluginName" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("请求参数错误"))
+		return
+	}
+	pluginName, err := validatePluginFileName(req.PluginName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件名称无效"))
 		return
 	}
 
@@ -113,9 +145,21 @@ func CopyPluginFromShared(c *gin.Context) {
 	}
 
 	sharedPluginsDir := services.GetPluginServerPluginsDir()
-	srcPath := filepath.Join(sharedPluginsDir, req.PluginName)
-	if _, err := os.Stat(srcPath); os.IsNotExist(err) {
-		c.JSON(http.StatusNotFound, models.ErrorResponse("共享插件不存在: "+req.PluginName))
+	if err := validatePluginDirectory(sharedPluginsDir, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("共享插件目录无效"))
+		return
+	}
+	srcPath := filepath.Join(sharedPluginsDir, pluginName)
+	if err := validatePluginFilePath(sharedPluginsDir, srcPath, false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.JSON(http.StatusNotFound, models.ErrorResponse("共享插件不存在: "+pluginName))
+			return
+		}
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("共享插件路径无效"))
+		return
+	}
+	if _, err := validateRegularPluginSource(srcPath); err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("共享插件不存在: "+pluginName))
 		return
 	}
 	if err := validatePluginFileForCurrentTShock(srcPath); err != nil {
@@ -123,43 +167,42 @@ func CopyPluginFromShared(c *gin.Context) {
 		return
 	}
 
-	if err := os.MkdirAll(roomPluginsDir, 0755); err != nil {
+	if err := ensurePluginDirectory(roomPluginsDir); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建插件目录失败: "+err.Error()))
 		return
 	}
 
-	dstPath := filepath.Join(roomPluginsDir, req.PluginName)
-	srcFile, err := os.Open(srcPath)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取共享插件失败"))
-		return
-	}
-	defer srcFile.Close()
-
-	dstFile, err := os.Create(dstPath)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建插件文件失败"))
-		return
-	}
-	defer dstFile.Close()
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
+	dstPath := filepath.Join(roomPluginsDir, pluginName)
+	if err := atomicCopyPluginFile(srcPath, dstPath); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("复制插件失败"))
 		return
 	}
 
-	c.JSON(http.StatusOK, models.MessageResponse(fmt.Sprintf("插件 %s 已从共享目录复制到房间 %d", req.PluginName, id)))
+	c.JSON(http.StatusOK, models.MessageResponse(fmt.Sprintf("插件 %s 已从共享目录复制到房间 %d", pluginName, id)))
 }
 
 func GetSharedPlugins(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
 	sharedPluginsDir := services.GetPluginServerPluginsDir()
+	if err := validatePluginDirectory(sharedPluginsDir, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("共享插件目录无效"))
+		return
+	}
 	var plugins []map[string]interface{}
 	if files, err := os.ReadDir(sharedPluginsDir); err == nil {
 		for _, file := range files {
-			if !file.IsDir() && strings.HasSuffix(file.Name(), ".dll") {
-				info, _ := file.Info()
+			pluginName, nameErr := validatePluginFileName(file.Name())
+			if file.IsDir() || nameErr != nil || file.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if pathErr := validatePluginFilePath(sharedPluginsDir, filepath.Join(sharedPluginsDir, pluginName), false); pathErr == nil {
+				info, infoErr := file.Info()
+				if infoErr != nil || !info.Mode().IsRegular() {
+					continue
+				}
 				plugins = append(plugins, map[string]interface{}{
-					"name": file.Name(),
+					"name": pluginName,
 					"size": info.Size(),
 				})
 			}
@@ -195,7 +238,12 @@ func resolveRoomPluginsDir(c *gin.Context, id int) (string, bool) {
 
 	roomDir := filepath.Join(config.DataDir, "rooms", fmt.Sprintf("room-%d", id))
 	roomTshockDir := filepath.Join(roomDir, "tshock")
-	return filepath.Join(roomTshockDir, "ServerPlugins"), true
+	pluginsDir := filepath.Join(roomTshockDir, "ServerPlugins")
+	if err := validatePluginDirectory(pluginsDir, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件目录路径无效"))
+		return "", false
+	}
+	return pluginsDir, true
 }
 
 func collectPluginsFromDir(pluginsDir string) []map[string]interface{} {
@@ -204,13 +252,17 @@ func collectPluginsFromDir(pluginsDir string) []map[string]interface{} {
 
 	if files, err := os.ReadDir(pluginsDir); err == nil {
 		for _, file := range files {
+			pluginName, nameErr := validatePluginFileName(file.Name())
 			if file.IsDir() && file.Name() == "Disabled" {
 				continue
 			}
-			if !file.IsDir() && strings.HasSuffix(file.Name(), ".dll") {
-				info, _ := file.Info()
+			if !file.IsDir() && nameErr == nil && file.Type()&os.ModeSymlink == 0 {
+				info, infoErr := file.Info()
+				if infoErr != nil || !info.Mode().IsRegular() {
+					continue
+				}
 				plugins = append(plugins, map[string]interface{}{
-					"name":       file.Name(),
+					"name":       pluginName,
 					"size":       info.Size(),
 					"enabled":    true,
 					"uploadTime": info.ModTime().Format("2006-01-02 15:04:05"),
@@ -221,10 +273,14 @@ func collectPluginsFromDir(pluginsDir string) []map[string]interface{} {
 
 	if files, err := os.ReadDir(disabledDir); err == nil {
 		for _, file := range files {
-			if !file.IsDir() && strings.HasSuffix(file.Name(), ".dll") {
-				info, _ := file.Info()
+			pluginName, nameErr := validatePluginFileName(file.Name())
+			if !file.IsDir() && nameErr == nil && file.Type()&os.ModeSymlink == 0 {
+				info, infoErr := file.Info()
+				if infoErr != nil || !info.Mode().IsRegular() {
+					continue
+				}
 				plugins = append(plugins, map[string]interface{}{
-					"name":       file.Name(),
+					"name":       pluginName,
 					"size":       info.Size(),
 					"enabled":    false,
 					"uploadTime": info.ModTime().Format("2006-01-02 15:04:05"),
@@ -237,6 +293,10 @@ func collectPluginsFromDir(pluginsDir string) []map[string]interface{} {
 }
 
 func getUploadedPluginFile(c *gin.Context) (*multipart.FileHeader, bool) {
+	if err := validateRawPluginMultipartFilename(c.Request); err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件文件名无效: "+err.Error()))
+		return nil, false
+	}
 	file, err := c.FormFile("file")
 	if err != nil {
 		file, err = c.FormFile("plugin")
@@ -246,8 +306,12 @@ func getUploadedPluginFile(c *gin.Context) (*multipart.FileHeader, bool) {
 		}
 	}
 
-	if !strings.HasSuffix(strings.ToLower(file.Filename), ".dll") {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("只支持 .dll 文件"))
+	if _, err := validatePluginFileName(file.Filename); err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件文件名无效"))
+		return nil, false
+	}
+	if file.Size > maxPluginFileSize {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件文件超过 10 MB 限制"))
 		return nil, false
 	}
 

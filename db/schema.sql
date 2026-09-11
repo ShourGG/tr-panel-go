@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     seed TEXT DEFAULT '',
     status TEXT DEFAULT 'stopped',
     pid INTEGER DEFAULT 0,
+    process_generation INTEGER NOT NULL DEFAULT 0,
     start_time DATETIME,
     admin_token TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -49,14 +50,16 @@ CREATE TABLE IF NOT EXISTS players (
 CREATE TABLE IF NOT EXISTS player_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     player_id INTEGER NOT NULL,
-    room_id INTEGER NOT NULL,
+    room_id INTEGER,
+    room_name_snapshot TEXT DEFAULT '',
+    server_type_snapshot TEXT DEFAULT '',
     join_time DATETIME NOT NULL,
     leave_time DATETIME,
     duration INTEGER DEFAULT 0,
     ip_address TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (player_id) REFERENCES players(id) ON DELETE CASCADE,
-    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE SET NULL
 );
 
 -- 玩家统计数据表
@@ -175,6 +178,92 @@ CREATE TABLE IF NOT EXISTS activity_logs (
 CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_type ON activity_logs(type);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_room_id ON activity_logs(room_id);
+
+-- 外部玩家命令投递清单。命令写入游戏进程和本地 SQLite 不是同一事务，
+-- 先持久化 intent/attempt，才能在进程崩溃或本地落库失败后查询并补偿。
+CREATE TABLE IF NOT EXISTS player_command_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER,
+    player_id INTEGER,
+    room_name_snapshot TEXT NOT NULL DEFAULT '',
+    server_type_snapshot TEXT NOT NULL DEFAULT '',
+    player_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    command TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    desired_banned BOOLEAN,
+    pid INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 0,
+    written_bytes INTEGER NOT NULL DEFAULT 0,
+    dispatch_outcome TEXT NOT NULL DEFAULT 'not_attempted',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    attempt_started_at DATETIME,
+    sent_at DATETIME,
+    resolved_at DATETIME,
+    last_error TEXT NOT NULL DEFAULT '',
+    reconciliation_status TEXT NOT NULL DEFAULT '',
+    reconciliation_note TEXT NOT NULL DEFAULT '',
+    reconciled_by TEXT NOT NULL DEFAULT '',
+    reconciled_at DATETIME,
+    -- A manual retry is a new immutable attempt. The child points at the
+    -- failed parent instead of overwriting its delivery evidence.
+    retry_of_id INTEGER,
+    retry_confirmed BOOLEAN NOT NULL DEFAULT 0,
+    retry_requested_by TEXT NOT NULL DEFAULT '',
+    retry_note TEXT NOT NULL DEFAULT '',
+    retry_requested_at DATETIME,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE SET NULL,
+    FOREIGN KEY (player_id) REFERENCES players(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_command_outbox_status
+    ON player_command_outbox(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_player_command_outbox_room
+    ON player_command_outbox(room_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_player_command_outbox_retry_parent
+    ON player_command_outbox(retry_of_id)
+    WHERE retry_of_id IS NOT NULL;
+
+-- TShock PlayerBans tickets are numeric and durable only inside the
+-- room-scoped TShock SQLite database.  Keep the panel-side identity snapshot
+-- so an offline unban can still target the original ticket after the panel's
+-- player row receives a new IP or display name.
+CREATE TABLE IF NOT EXISTS player_tshock_ban_tickets (
+    room_id INTEGER NOT NULL,
+    player_id INTEGER,
+    ticket_number INTEGER NOT NULL,
+    identifier TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    banning_user TEXT NOT NULL DEFAULT '',
+    ban_date INTEGER NOT NULL DEFAULT 0,
+    database_identity TEXT NOT NULL DEFAULT '',
+    captured_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at DATETIME,
+    PRIMARY KEY (room_id, ticket_number),
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
+    FOREIGN KEY (player_id) REFERENCES players(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_tshock_ban_tickets_player
+    ON player_tshock_ban_tickets(room_id, player_id, resolved_at, ticket_number);
+
+-- 运行态玩家收尾 marker。外部进程自然退出、玩家会话收尾和房间状态
+-- 更新不是同一事务；该小表只记录已完成的 runtime identity 以及停止态
+-- finalizer 是否需要重试，避免服务重启后重复统计或丢失重试意图。
+CREATE TABLE IF NOT EXISTS room_runtime_finalization (
+    room_id INTEGER PRIMARY KEY,
+    pid INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 0,
+    finalized BOOLEAN NOT NULL DEFAULT 0,
+    retry_required BOOLEAN NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_runtime_finalization_retry
+    ON room_runtime_finalization(retry_required, updated_at DESC);
 
 -- 插件服表（全局唯一的TShock插件服）
 CREATE TABLE IF NOT EXISTS plugin_server (

@@ -33,7 +33,7 @@ func setupLivePlayerStatsContractDB(t *testing.T) {
 	roomStorage = storage.NewSQLiteRoomStorage(testDB)
 
 	t.Cleanup(func() {
-		_ = testDB.Close()
+		_ = db.Close()
 		db.DB = oldDB
 		statsDB = oldStatsDB
 		sessionStorage = oldSessionStorage

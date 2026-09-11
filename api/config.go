@@ -18,6 +18,15 @@ func InitConfigService(tshockPath string) {
 	configService = services.NewConfigService(tshockPath)
 }
 func CheckPluginServerConfig(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
+	if configService == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"error":   "配置服务未初始化",
+		})
+		return
+	}
 	exists := configService.CheckConfigExists()
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -27,6 +36,15 @@ func CheckPluginServerConfig(c *gin.Context) {
 	})
 }
 func InitializePluginServerConfig(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
+	if configService == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"error":   "配置服务未初始化",
+		})
+		return
+	}
 	if configService.CheckConfigExists() {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
@@ -48,6 +66,15 @@ func InitializePluginServerConfig(c *gin.Context) {
 	})
 }
 func GetPluginServerConfig(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
+	if configService == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"error":   "配置服务未初始化",
+		})
+		return
+	}
 	if !configService.CheckConfigExists() {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -70,6 +97,15 @@ func GetPluginServerConfig(c *gin.Context) {
 	})
 }
 func SavePluginServerConfig(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
+	if configService == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"error":   "配置服务未初始化",
+		})
+		return
+	}
 	rawBody, err := c.GetRawData()
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{

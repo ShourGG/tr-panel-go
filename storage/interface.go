@@ -4,6 +4,7 @@ import (
 	"terraria-panel/models"
 	"time"
 )
+
 type RoomStorage interface {
 	GetAll() ([]models.Room, error)
 	GetByID(id int) (*models.Room, error)
@@ -12,6 +13,25 @@ type RoomStorage interface {
 	Delete(id int) error
 	UpdateStatus(id int, status string, pid int) error
 	UpdateAdminToken(id int, token string) error
+}
+
+// ConditionalRoomStatusStorage is an optional extension implemented by
+// stores that can atomically compare the persisted runtime identity before
+// changing a room's status. Keeping it separate preserves compatibility with
+// lightweight RoomStorage fakes while allowing lifecycle recovery to fail
+// closed when an old PID races with a newly started generation.
+type ConditionalRoomStatusStorage interface {
+	UpdateStatusIfCurrent(id int, expectedStatus string, expectedPID int, status string, pid int) (bool, error)
+}
+
+// RuntimeGenerationRoomStorage is an optional extension for stores that can
+// persist and compare the process generation alongside the numeric PID.
+// Keeping it separate preserves compatibility with lightweight test stores and
+// older integrations while letting the SQLite implementation fail closed on a
+// same-PID replacement.
+type RuntimeGenerationRoomStorage interface {
+	UpdateStatusWithGeneration(id int, status string, pid int, generation uint64) error
+	UpdateStatusIfCurrentWithGeneration(id int, expectedStatus string, expectedPID int, expectedGeneration uint64, status string, pid int, generation uint64) (bool, error)
 }
 type PlayerStorage interface {
 	GetAll() ([]models.Player, error)

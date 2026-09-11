@@ -50,3 +50,63 @@ func TestSteamCMDStateRequiresSuccessfulInitializationMarker(t *testing.T) {
 		t.Fatalf("SteamCMD state after marker = installed:%v ready:%v message:%q", installed, ready, message)
 	}
 }
+
+func TestSteamCMDWorkshopContentDirsIncludeRuntimeDefaults(t *testing.T) {
+	steamcmdDir := filepath.Join(t.TempDir(), "steamcmd")
+	homeDir := filepath.Join(t.TempDir(), "home")
+
+	linuxDirs := steamCMDWorkshopContentDirsForRuntime("linux", steamcmdDir, homeDir)
+	for _, want := range []string{
+		filepath.Join(steamcmdDir, "steamapps", "workshop", "content", TMODLOADER_APPID),
+		filepath.Join("/root/Steam", "steamapps", "workshop", "content", TMODLOADER_APPID),
+		filepath.Join(homeDir, "Steam", "steamapps", "workshop", "content", TMODLOADER_APPID),
+		filepath.Join(homeDir, ".steam", "steam", "steamapps", "workshop", "content", TMODLOADER_APPID),
+	} {
+		if !containsPath(linuxDirs, want) {
+			t.Fatalf("linux Workshop content dirs = %v, missing %q", linuxDirs, want)
+		}
+	}
+
+	windowsDirs := steamCMDWorkshopContentDirsForRuntime("windows", steamcmdDir, homeDir)
+	for _, steamRoot := range []string{
+		filepath.FromSlash("C:/Program Files (x86)/Steam"),
+		filepath.FromSlash("D:/Steam"),
+		filepath.FromSlash("E:/Steam"),
+	} {
+		want := filepath.Join(steamRoot, "steamapps", "workshop", "content", TMODLOADER_APPID)
+		if !containsPath(windowsDirs, want) {
+			t.Fatalf("windows Workshop content dirs = %v, missing %q", windowsDirs, want)
+		}
+	}
+}
+
+func TestCountSteamCMDDownloadedModsDeduplicatesValidWorkshopDirectories(t *testing.T) {
+	firstRoot := t.TempDir()
+	secondRoot := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(firstRoot, "2619954303"),
+		filepath.Join(firstRoot, "3000000000"),
+		filepath.Join(secondRoot, "2619954303"),
+		filepath.Join(secondRoot, "not-a-workshop-id"),
+	} {
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatalf("create Workshop fixture %s: %v", path, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(firstRoot, "steamapps.txt"), []byte("not a Workshop directory"), 0644); err != nil {
+		t.Fatalf("write non-directory fixture: %v", err)
+	}
+
+	if got := countSteamCMDDownloadedMods([]string{firstRoot, secondRoot}); got != 2 {
+		t.Fatalf("downloaded Workshop count = %d, want 2", got)
+	}
+}
+
+func containsPath(paths []string, want string) bool {
+	for _, path := range paths {
+		if path == want {
+			return true
+		}
+	}
+	return false
+}

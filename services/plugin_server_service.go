@@ -263,9 +263,16 @@ func (s *PluginServerService) UpdatePluginServerStatus(status string, pid int) e
 			WHERE id = 1
 		`
 	}
-	_, err := s.db.Exec(query, status, pid)
+	result, err := s.db.Exec(query, status, pid)
 	if err != nil {
 		return fmt.Errorf("failed to update plugin server status: %v", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to read plugin server status update count: %v", err)
+	}
+	if rowsAffected != 1 {
+		return fmt.Errorf("plugin server status update affected %d rows; expected exactly 1", rowsAffected)
 	}
 	return nil
 }
@@ -307,9 +314,9 @@ func (s *PluginServerService) UpdatePluginServerConfig(
 		return fmt.Errorf("failed to get rows affected: %v", err)
 	}
 	log.Printf("[DEBUG] SQL UPDATE affected %d rows", rowsAffected)
-	if rowsAffected == 0 {
-		log.Printf("[WARNING] No rows were updated! Check if record with id=1 exists")
-		return fmt.Errorf("no rows were updated, record with id=1 may not exist")
+	if rowsAffected != 1 {
+		log.Printf("[WARNING] Plugin server config update affected %d rows; expected exactly 1", rowsAffected)
+		return fmt.Errorf("plugin server config update affected %d rows; expected exactly 1", rowsAffected)
 	}
 	var verifyPort, verifyMaxPlayers int
 	var verifyServerName string

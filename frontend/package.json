@@ -1,0 +1,40 @@
+{
+  "name": "terraria-panel-v2",
+  "version": "1.5.1-dev.24",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "test:contracts": "node --test ./test/contracts/router-contract.test.mjs",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@guolao/vue-monaco-editor": "^1.6.0",
+    "@vueuse/core": "^10.9.0",
+    "axios": "^1.20.0",
+    "class-variance-authority": "^0.7.0",
+    "clsx": "^2.1.0",
+    "echarts": "^6.1.0",
+    "lucide-vue-next": "^0.364.0",
+    "monaco-editor": "0.53.0",
+    "pinia": "^2.1.7",
+    "tailwind-merge": "^2.2.2",
+    "vue": "^3.4.21",
+    "vue-i18n": "^9.14.5",
+    "vue-router": "^4.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.1",
+    "@vitejs/plugin-vue": "^6.0.8",
+    "autoprefixer": "^10.4.19",
+    "postcss": "^8.5.26",
+    "tailwindcss": "^3.4.19",
+    "tailwindcss-animate": "^1.0.7",
+    "terser": "^5.44.1",
+    "typescript": "^5.4.3",
+    "vite": "^8.2.2",
+    "vite-plugin-remove-console": "^2.2.0",
+    "vue-tsc": "^3.3.11"
+  }
+}

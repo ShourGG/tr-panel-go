@@ -27,6 +27,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+var (
+	createBackupArchiveFile   = utils.CreateBackupArchive
+	inspectBackupArchiveFile  = utils.InspectBackupArchive
+	renameBackupFile          = os.Rename
+	upsertCreatedBackupRecord = func(record *models.BackupRecord) error {
+		return getBackupRecordStorage().Upsert(record)
+	}
+)
+
 type backupAnalysisCheck struct {
 	Key    string `json:"key"`
 	Label  string `json:"label"`
@@ -267,6 +276,14 @@ func CreateBackup(c *gin.Context) {
 		return
 	}
 
+	unlock := lockRoomMutation(req.RoomID)
+	lockHeld := true
+	defer func() {
+		if lockHeld {
+			unlock()
+		}
+	}()
+
 	roomStorage := storage.NewSQLiteRoomStorage(db.DB)
 	room, err := roomStorage.GetByID(req.RoomID)
 	if err != nil || room == nil {
@@ -291,39 +308,75 @@ func CreateBackup(c *gin.Context) {
 	}
 
 	createdAt := time.Now()
-	zipName := utils.BuildBackupArchiveName(room.ID, room.Name, createdAt)
+	zipName := uniqueBackupFileName(utils.BuildBackupArchiveName(room.ID, room.Name, createdAt))
 	zipPath := filepath.Join(config.BackupDir, zipName)
+	tempFile, err := os.CreateTemp(config.BackupDir, fmt.Sprintf(".room-%d-backup-*.tmp", room.ID))
+	if err != nil {
+		log.Printf("[Backup] Failed to reserve temporary backup file: %v", err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建备份临时文件失败"))
+		return
+	}
+	tempPath := tempFile.Name()
+	if err := tempFile.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		log.Printf("[Backup] Failed to close temporary backup file: %v", err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建备份临时文件失败"))
+		return
+	}
+	tempActive := true
+	defer func() {
+		if tempActive {
+			_ = os.Remove(tempPath)
+		}
+	}()
 
 	log.Printf("[Backup] Creating backup for room #%d: %s", room.ID, zipName)
 	manifest := utils.NewBackupManifest(room.ID, room.Name, room.ServerType, room.WorldFile, req.Type, req.Note, createdAt)
-	if err := utils.CreateBackupArchive(zipPath, roomDir, manifest); err != nil {
+	if err := createBackupArchiveFile(tempPath, roomDir, manifest); err != nil {
 		log.Printf("[Backup] Failed to create ZIP file: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建备份文件失败"))
 		return
 	}
 
-	summary, _, err := utils.InspectBackupArchive(zipPath)
+	summary, _, err := inspectBackupArchiveFile(tempPath)
 	if err != nil {
 		log.Printf("[Backup] Failed to inspect created ZIP file: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("备份创建成功，但读取元数据失败"))
 		return
 	}
 
-	checksum, err := computeFileSHA256(zipPath)
+	checksum, err := computeFileSHA256(tempPath)
 	if err != nil {
 		log.Printf("[Backup] Failed to compute backup checksum: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("备份创建成功，但计算校验失败"))
 		return
 	}
 	summary.ChecksumSHA256 = checksum
+	summary.Name = zipName
+	summary.ID = strings.TrimSuffix(zipName, filepath.Ext(zipName))
+	if err := renameBackupFile(tempPath, zipPath); err != nil {
+		log.Printf("[Backup] Failed to publish created ZIP file: %v", err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("发布备份文件失败"))
+		return
+	}
+	tempActive = false
+	publicationActive := true
+	defer func() {
+		if publicationActive {
+			_ = os.Remove(zipPath)
+		}
+	}()
 
 	remoteEnabled := config.Load().BackupRemoteEnabled
 	record := createBackupRecordFromSummary(summary, zipPath, req.Note, remoteEnabled)
-	if err := getBackupRecordStorage().Upsert(record); err != nil {
+	if err := upsertCreatedBackupRecord(record); err != nil {
 		log.Printf("[Backup] Failed to persist backup record: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("备份创建成功，但记录备份状态失败"))
 		return
 	}
+	publicationActive = false
+	unlock()
+	lockHeld = false
 	if remoteEnabled {
 		go syncBackupRecordToRemote(record.ID)
 	}
@@ -460,6 +513,13 @@ func RestoreBackup(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("参数错误: "+err.Error()))
 		return
 	}
+	if req.TargetRoomID <= 0 {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的目标房间ID"))
+		return
+	}
+
+	unlock := lockRoomMutation(req.TargetRoomID)
+	defer unlock()
 
 	roomStorage := storage.NewSQLiteRoomStorage(db.DB)
 	room, err := roomStorage.GetByID(req.TargetRoomID)

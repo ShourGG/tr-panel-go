@@ -3,6 +3,7 @@ package utils
 import (
 	"archive/zip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -137,20 +138,31 @@ func ResolveArchiveExtractionPath(baseDir string, entryName string) (string, err
 }
 
 func CreateBackupArchive(zipPath string, sourceDir string, manifest BackupManifest) error {
-	zipFile, err := os.Create(zipPath)
+	sourceInfo, err := os.Lstat(sourceDir)
 	if err != nil {
 		return err
 	}
-	defer zipFile.Close()
+	if sourceInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("backup source must not be a symlink: %s", sourceDir)
+	}
+	if !sourceInfo.IsDir() {
+		return fmt.Errorf("backup source is not a directory: %s", sourceDir)
+	}
 
-	zipWriter := zip.NewWriter(zipFile)
-	defer zipWriter.Close()
-
-	if err := writeBackupManifest(zipWriter, manifest); err != nil {
+	zipFile, err := os.OpenFile(zipPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
 		return err
 	}
 
-	return addDirToZip(zipWriter, sourceDir, "")
+	zipWriter := zip.NewWriter(zipFile)
+	archiveErr := writeBackupManifest(zipWriter, manifest)
+	if archiveErr == nil {
+		archiveErr = addDirToZip(zipWriter, sourceDir, "")
+	}
+	writerCloseErr := zipWriter.Close()
+	fileSyncErr := zipFile.Sync()
+	fileCloseErr := zipFile.Close()
+	return errors.Join(archiveErr, writerCloseErr, fileSyncErr, fileCloseErr)
 }
 
 func AddDirToZip(zipWriter *zip.Writer, sourceDir string, baseInZip string) error {
@@ -285,6 +297,9 @@ func addDirToZip(zipWriter *zip.Writer, sourceDir string, baseInZip string) erro
 		if walkErr != nil {
 			return walkErr
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("backup source contains a symlink: %s", currentPath)
+		}
 
 		if currentPath == sourceDir {
 			return nil
@@ -300,17 +315,27 @@ func addDirToZip(zipWriter *zip.Writer, sourceDir string, baseInZip string) erro
 			_, err := zipWriter.Create(strings.TrimSuffix(archivePath, "/") + "/")
 			return err
 		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("backup source contains a non-regular file: %s", currentPath)
+		}
 
-		return addFileToZip(zipWriter, currentPath, archivePath)
+		return addFileToZip(zipWriter, currentPath, archivePath, info)
 	})
 }
 
-func addFileToZip(zipWriter *zip.Writer, filePath string, archivePath string) error {
+func addFileToZip(zipWriter *zip.Writer, filePath string, archivePath string, expectedInfo os.FileInfo) error {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(expectedInfo, openedInfo) {
+		return fmt.Errorf("backup source file changed while archiving: %s", filePath)
+	}
 
 	writer, err := zipWriter.Create(archivePath)
 	if err != nil {

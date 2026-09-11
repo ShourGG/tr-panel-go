@@ -1,29 +1,77 @@
 package scheduler
+
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/robfig/cron/v3"
 	"log"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"terraria-panel/models"
 	"terraria-panel/storage"
 	"time"
-	"github.com/robfig/cron/v3"
 )
+
+var ErrTaskExecutionInProgress = errors.New("task execution is already in progress")
+
 type Scheduler struct {
 	cron        *cron.Cron
 	taskStorage storage.TaskStorage
 	executor    *TaskExecutor
 	entryMap    map[int]cron.EntryID
 	mu          sync.RWMutex
+	executionMu sync.Mutex
+	executing   map[int]struct{}
 }
+
 func NewScheduler(taskStorage storage.TaskStorage, executor *TaskExecutor) *Scheduler {
 	return &Scheduler{
-		cron:        cron.New(cron.WithSeconds()),
+		cron: cron.New(
+			cron.WithSeconds(),
+			cron.WithChain(cron.Recover(cron.DefaultLogger)),
+		),
 		taskStorage: taskStorage,
 		executor:    executor,
 		entryMap:    make(map[int]cron.EntryID),
+		executing:   make(map[int]struct{}),
 	}
 }
+
+// NormalizeCronExpression accepts both the six-field form used by the live
+// scheduler and the legacy five-field form used by older stored tasks. The
+// latter is interpreted as minute/hour/day/month/weekday and gets an explicit
+// zero seconds field before it reaches robfig/cron.
+func NormalizeCronExpression(expression string) (string, error) {
+	expression = strings.TrimSpace(expression)
+	if strings.HasPrefix(expression, "@") {
+		return expression, nil
+	}
+	fields := strings.Fields(expression)
+	if len(fields) == 5 {
+		return "0 " + strings.Join(fields, " "), nil
+	}
+	if len(fields) == 6 {
+		return strings.Join(fields, " "), nil
+	}
+	return "", fmt.Errorf("cron expression must contain five or six fields")
+}
+
+// ValidateCronExpression uses the same normalization and parser as the live
+// scheduler so API validation cannot accept an expression that AddTask will
+// reject.
+func ValidateCronExpression(expression string) error {
+	normalized, err := NormalizeCronExpression(expression)
+	if err != nil {
+		return err
+	}
+	probe := cron.New(cron.WithSeconds())
+	defer probe.Stop()
+	_, err = probe.AddFunc(normalized, func() {})
+	return err
+}
+
 func (s *Scheduler) Start() error {
 	log.Println("[Scheduler] Starting scheduler...")
 	tasks, err := s.taskStorage.GetEnabled()
@@ -46,23 +94,65 @@ func (s *Scheduler) Stop() {
 	log.Println("[Scheduler] Scheduler stopped")
 }
 func (s *Scheduler) AddTask(task *models.ScheduledTask) error {
+	if task == nil {
+		return fmt.Errorf("task is nil")
+	}
+	normalizedExpression, err := NormalizeCronExpression(task.CronExpression)
+	if err != nil {
+		return fmt.Errorf("invalid cron expression: %w", err)
+	}
+	if err := ValidateCronExpression(normalizedExpression); err != nil {
+		return fmt.Errorf("invalid cron expression: %w", err)
+	}
+	previousNextRunAt := task.NextRunAt
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var previous cron.Entry
+	var hadPrevious bool
 	if entryID, exists := s.entryMap[task.ID]; exists {
+		previous = s.cron.Entry(entryID)
+		hadPrevious = previous.Schedule != nil
 		s.cron.Remove(entryID)
 		delete(s.entryMap, task.ID)
 	}
-	entryID, err := s.cron.AddFunc(task.CronExpression, func() {
+	entryID, err := s.cron.AddFunc(normalizedExpression, func() {
 		s.executeTask(task.ID)
 	})
 	if err != nil {
+		if hadPrevious {
+			restoredID := s.cron.Schedule(previous.Schedule, previous.Job)
+			s.entryMap[task.ID] = restoredID
+		}
 		return fmt.Errorf("failed to add cron job: %w", err)
 	}
 	s.entryMap[task.ID] = entryID
 	entry := s.cron.Entry(entryID)
 	nextRunAt := entry.Next
+	if nextRunAt.IsZero() {
+		nextRunAt = entry.Schedule.Next(time.Now())
+	}
 	task.NextRunAt = &nextRunAt
-	s.taskStorage.Update(task)
+	if s.taskStorage == nil {
+		s.cron.Remove(entryID)
+		delete(s.entryMap, task.ID)
+		task.NextRunAt = previousNextRunAt
+		if hadPrevious {
+			restoredID := s.cron.Schedule(previous.Schedule, previous.Job)
+			s.entryMap[task.ID] = restoredID
+		}
+		return fmt.Errorf("failed to persist scheduled task: task storage is nil")
+	}
+	if err := s.taskStorage.Update(task); err != nil {
+		s.cron.Remove(entryID)
+		delete(s.entryMap, task.ID)
+		task.NextRunAt = previousNextRunAt
+		if hadPrevious {
+			restoredID := s.cron.Schedule(previous.Schedule, previous.Job)
+			s.entryMap[task.ID] = restoredID
+		}
+		return fmt.Errorf("failed to persist scheduled task: %w", err)
+	}
 	log.Printf("[Scheduler] Added task %d (%s) with cron expression: %s", task.ID, task.Name, task.CronExpression)
 	return nil
 }
@@ -76,28 +166,80 @@ func (s *Scheduler) RemoveTask(taskID int) {
 	}
 }
 func (s *Scheduler) ExecuteTaskNow(taskID int) error {
-	go s.executeTask(taskID)
+	if !s.beginTaskExecution(taskID) {
+		return ErrTaskExecutionInProgress
+	}
+	go s.executeTaskReserved(taskID)
 	return nil
 }
+
 func (s *Scheduler) executeTask(taskID int) {
+	if !s.beginTaskExecution(taskID) {
+		log.Printf("[Scheduler] Skipping overlapping execution for task %d", taskID)
+		return
+	}
+	s.executeTaskReserved(taskID)
+}
+
+func (s *Scheduler) beginTaskExecution(taskID int) bool {
+	if s == nil || taskID <= 0 {
+		return false
+	}
+	s.executionMu.Lock()
+	defer s.executionMu.Unlock()
+	if _, exists := s.executing[taskID]; exists {
+		return false
+	}
+	s.executing[taskID] = struct{}{}
+	return true
+}
+
+func (s *Scheduler) finishTaskExecution(taskID int) {
+	if s == nil {
+		return
+	}
+	s.executionMu.Lock()
+	delete(s.executing, taskID)
+	s.executionMu.Unlock()
+}
+
+func (s *Scheduler) executeTaskReserved(taskID int) {
+	defer s.finishTaskExecution(taskID)
+	var logEntry *models.TaskExecutionLog
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.recordTaskPanic(taskID, recovered, logEntry)
+		}
+	}()
 	log.Printf("[Scheduler] Executing task %d...", taskID)
 	task, err := s.taskStorage.GetByID(taskID)
 	if err != nil {
 		log.Printf("[Scheduler] Failed to get task %d: %v", taskID, err)
 		return
 	}
+	if task == nil {
+		log.Printf("[Scheduler] Task %d no longer exists", taskID)
+		return
+	}
 	now := time.Now()
 	task.LastRunAt = &now
 	task.LastRunStatus = "running"
 	s.taskStorage.Update(task)
-	logEntry := &models.TaskExecutionLog{
+	logEntry = &models.TaskExecutionLog{
 		TaskID:    taskID,
 		Status:    "running",
 		StartedAt: now,
 	}
-	s.taskStorage.CreateLog(logEntry)
+	if err := s.taskStorage.CreateLog(logEntry); err != nil {
+		log.Printf("[Scheduler] Failed to persist running execution log for task %d: %v", taskID, err)
+		logEntry.ID = 0
+	}
 	startTime := time.Now()
-	err = s.executor.Execute(task)
+	if s.executor == nil {
+		err = fmt.Errorf("task executor is unavailable")
+	} else {
+		err = s.executor.Execute(task)
+	}
 	duration := int(time.Since(startTime).Milliseconds())
 	finishedAt := time.Now()
 	logEntry.FinishedAt = &finishedAt
@@ -124,8 +266,58 @@ func (s *Scheduler) executeTask(taskID int) {
 		task.NextRunAt = &nextRunAt
 	}
 	s.mu.RUnlock()
-	s.taskStorage.Update(task)
-	s.taskStorage.CreateLog(logEntry)
+	// Publish the terminal execution state before the task's success/failure
+	// counters. Readers that observe a terminal task state must be able to find
+	// the same execution identity finalized instead of a permanent running row.
+	var logErr error
+	if logEntry.ID > 0 {
+		logErr = s.taskStorage.UpdateLog(logEntry)
+	} else {
+		logErr = s.taskStorage.CreateLog(logEntry)
+	}
+	if logErr != nil {
+		log.Printf("[Scheduler] Failed to persist terminal execution log for task %d: %v", taskID, logErr)
+	}
+	if err := s.taskStorage.Update(task); err != nil {
+		log.Printf("[Scheduler] Failed to persist terminal task state for task %d: %v", taskID, err)
+	}
+}
+
+func (s *Scheduler) recordTaskPanic(taskID int, recovered interface{}, logEntry *models.TaskExecutionLog) {
+	panicMessage := fmt.Sprintf("task panicked: %v", recovered)
+	log.Printf("[Scheduler] Task %d panic: %s\n%s", taskID, panicMessage, debug.Stack())
+	if s == nil || s.taskStorage == nil {
+		return
+	}
+	task, err := s.taskStorage.GetByID(taskID)
+	if err != nil || task == nil {
+		return
+	}
+	now := time.Now()
+	task.LastRunAt = &now
+	task.LastRunStatus = "failed"
+	task.LastRunError = panicMessage
+	task.FailedCount++
+	task.RunCount++
+	if logEntry == nil {
+		logEntry = &models.TaskExecutionLog{TaskID: taskID, StartedAt: now}
+	}
+	logEntry.Status = "failed"
+	logEntry.ErrorMessage = panicMessage
+	logEntry.FinishedAt = &now
+	logEntry.Duration = int(now.Sub(logEntry.StartedAt).Milliseconds())
+	var logErr error
+	if logEntry.ID > 0 {
+		logErr = s.taskStorage.UpdateLog(logEntry)
+	} else {
+		logErr = s.taskStorage.CreateLog(logEntry)
+	}
+	if logErr != nil {
+		log.Printf("[Scheduler] Failed to persist panic execution log for task %d: %v", taskID, logErr)
+	}
+	if err := s.taskStorage.Update(task); err != nil {
+		log.Printf("[Scheduler] Failed to persist panic task state for task %d: %v", taskID, err)
+	}
 }
 func (s *Scheduler) ReloadTask(taskID int) error {
 	task, err := s.taskStorage.GetByID(taskID)

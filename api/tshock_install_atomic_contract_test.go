@@ -1,9 +1,16 @@
 package api
 
 import (
+	"archive/zip"
+	"bytes"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -165,5 +172,309 @@ func TestCopyTShockUserDataPreservesPluginsAndDatabaseOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(stageDir, "TShock.Server")); !os.IsNotExist(err) {
 		t.Fatalf("old program must not be copied into stage, stat err=%v", err)
+	}
+}
+
+func TestUninstallTShockKeepDataPublishesRetainedDataAtomically(t *testing.T) {
+	root := t.TempDir()
+	targetDir := filepath.Join(root, "tshock")
+	for _, dir := range []string{
+		filepath.Join(targetDir, "ServerPlugins"),
+		filepath.Join(targetDir, "tshock"),
+		filepath.Join(targetDir, "Worlds"),
+	} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("create TShock data directory: %v", err)
+		}
+	}
+	for relativePath, contents := range map[string]string{
+		"TShock.Server":             "old-core",
+		"ServerPlugins/KeepMe.dll":  "plugin",
+		"tshock/tshock.sqlite":      "database",
+		"tshock/config.json":        "config",
+		"Worlds/keep-world.wld":     "world",
+		"keep-root-world.wld":       "root-world",
+		".tshock_version":           "5.2.4",
+		"program-not-user-data.bin": "old-program",
+	} {
+		if err := os.WriteFile(filepath.Join(targetDir, relativePath), []byte(contents), 0644); err != nil {
+			t.Fatalf("write %s: %v", relativePath, err)
+		}
+	}
+
+	if err := uninstallTShockKeepData(targetDir); err != nil {
+		t.Fatalf("keep-data uninstall: %v", err)
+	}
+
+	for relativePath, want := range map[string]string{
+		"ServerPlugins/KeepMe.dll": "plugin",
+		"tshock/tshock.sqlite":     "database",
+		"tshock/config.json":       "config",
+		"Worlds/keep-world.wld":    "world",
+		"keep-root-world.wld":      "root-world",
+	} {
+		contents, err := os.ReadFile(filepath.Join(targetDir, relativePath))
+		if err != nil || string(contents) != want {
+			t.Fatalf("retained data %s=%q err=%v, want %q", relativePath, string(contents), err, want)
+		}
+	}
+	for _, relativePath := range []string{"TShock.Server", ".tshock_version", "program-not-user-data.bin"} {
+		if _, err := os.Stat(filepath.Join(targetDir, relativePath)); !os.IsNotExist(err) {
+			t.Fatalf("program metadata %s survived keep-data uninstall, stat err=%v", relativePath, err)
+		}
+	}
+	if entries, err := os.ReadDir(root); err != nil {
+		t.Fatalf("read install parent: %v", err)
+	} else {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".tshock-keep-data-") {
+				t.Fatalf("temporary/rollback directory leaked: %s", entry.Name())
+			}
+		}
+	}
+}
+
+func TestTShock5DisposableInstallUpgradeAndFailureMatrix(t *testing.T) {
+	t.Setenv("DOWNLOAD_RETRIES", "0")
+	t.Setenv("DOWNLOAD_TIMEOUT", "5")
+
+	validArchive := makeTShockTestArchive(t, map[string]string{
+		"TShock.Server":                     "new-tshock5-core",
+		"ServerPlugins/TShockAPI.dll":       "new-api",
+		"ServerPlugins/TShockAPI.deps.json": `{"runtimeTarget":{}}`,
+		"TShock.version.txt":                "5.2.4\n",
+	})
+	server := serveTShockTestArchive(validArchive)
+	t.Cleanup(server.Close)
+
+	newInstall := func(t *testing.T, targetDir string, version string, archiveURL string, replace func(string, string) error) error {
+		t.Helper()
+		return installTShockServerAtomicallyWithHooks(
+			"tshock5", archiveURL, version, targetDir, func(string, int) {}, tshockInstallHooks{
+				downloadAndExtract:  downloadAndExtractGamePackage,
+				finalizePrepared:    tshockContractFinalize,
+				validateStaged:      validateTShockStageWithoutRuntime,
+				writeVersionMarker:  writeInstalledVersionMarker,
+				writeCompleteMarker: writeTShockInstallCompleteMarker,
+				replaceDirectory:    replace,
+			},
+		)
+	}
+
+	t.Run("new install publishes a complete TShock 5 tree", func(t *testing.T) {
+		root := t.TempDir()
+		targetDir := filepath.Join(root, "tshock")
+		if err := newInstall(t, targetDir, "5.2.4", server.URL, replaceTShockInstallationDirectory); err != nil {
+			t.Fatalf("new TShock 5 install: %v", err)
+		}
+		assertTShockInstalledTree(t, targetDir, "new-tshock5-core", "5.2.4")
+		assertNoTShockTemporaryDirectories(t, root)
+	})
+
+	t.Run("upgrade preserves user data and replaces only program files", func(t *testing.T) {
+		root := t.TempDir()
+		targetDir := filepath.Join(root, "tshock")
+		for _, dir := range []string{filepath.Join(targetDir, "ServerPlugins"), filepath.Join(targetDir, "tshock"), filepath.Join(targetDir, "Worlds")} {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatalf("create existing data directory %s: %v", dir, err)
+			}
+		}
+		for relativePath, contents := range map[string]string{
+			"TShock.Server":            "old-tshock5-core",
+			"ServerPlugins/KeepMe.dll": "user-plugin",
+			"tshock/tshock.sqlite":     "user-database",
+			"Worlds/keep.wld":          "user-world",
+			"keep-root.wld":            "root-world",
+			"old-program.bin":          "must-not-survive",
+			".tshock_version":          "5.1.0",
+		} {
+			if err := os.WriteFile(filepath.Join(targetDir, relativePath), []byte(contents), 0644); err != nil {
+				t.Fatalf("write existing %s: %v", relativePath, err)
+			}
+		}
+
+		if err := newInstall(t, targetDir, "5.2.4", server.URL, replaceTShockInstallationDirectory); err != nil {
+			t.Fatalf("upgrade TShock 5: %v", err)
+		}
+		assertTShockInstalledTree(t, targetDir, "new-tshock5-core", "5.2.4")
+		for relativePath, want := range map[string]string{
+			"ServerPlugins/KeepMe.dll": "user-plugin",
+			"tshock/tshock.sqlite":     "user-database",
+			"Worlds/keep.wld":          "user-world",
+			"keep-root.wld":            "root-world",
+		} {
+			assertTShockFileContent(t, filepath.Join(targetDir, relativePath), want)
+		}
+		if _, err := os.Stat(filepath.Join(targetDir, "old-program.bin")); !os.IsNotExist(err) {
+			t.Fatalf("old program file survived upgrade, stat err=%v", err)
+		}
+		assertNoTShockTemporaryDirectories(t, root)
+	})
+
+	t.Run("incomplete package leaves the old installation untouched", func(t *testing.T) {
+		root := t.TempDir()
+		targetDir := filepath.Join(root, "tshock")
+		if err := os.MkdirAll(filepath.Join(targetDir, "ServerPlugins"), 0755); err != nil {
+			t.Fatalf("create old installation: %v", err)
+		}
+		for relativePath, contents := range map[string]string{
+			"TShock.Server":            "old-core",
+			"ServerPlugins/KeepMe.dll": "old-plugin",
+			"tshock.sqlite":            "old-db",
+			".tshock_version":          "5.1.0",
+		} {
+			if err := os.WriteFile(filepath.Join(targetDir, relativePath), []byte(contents), 0644); err != nil {
+				t.Fatalf("write old installation %s: %v", relativePath, err)
+			}
+		}
+		incompleteArchive := makeTShockTestArchive(t, map[string]string{
+			"TShock.Server":               "incomplete-core",
+			"ServerPlugins/TShockAPI.dll": "incomplete-api",
+			"TShock.version.txt":          "5.2.4\n",
+		})
+		incompleteServer := serveTShockTestArchive(incompleteArchive)
+		t.Cleanup(incompleteServer.Close)
+
+		err := newInstall(t, targetDir, "5.2.4", incompleteServer.URL, replaceTShockInstallationDirectory)
+		if err == nil || !strings.Contains(err.Error(), "核心插件文件") {
+			t.Fatalf("incomplete package error=%v, want core-file validation failure", err)
+		}
+		assertTShockFileContent(t, filepath.Join(targetDir, "TShock.Server"), "old-core")
+		assertTShockFileContent(t, filepath.Join(targetDir, "ServerPlugins", "KeepMe.dll"), "old-plugin")
+		assertTShockFileContent(t, filepath.Join(targetDir, "tshock.sqlite"), "old-db")
+		assertNoTShockTemporaryDirectories(t, root)
+	})
+
+	t.Run("publish failure rolls the old directory back", func(t *testing.T) {
+		root := t.TempDir()
+		targetDir := filepath.Join(root, "tshock")
+		if err := os.MkdirAll(targetDir, 0755); err != nil {
+			t.Fatalf("create old target: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, "TShock.Server"), []byte("old-core"), 0755); err != nil {
+			t.Fatalf("write old core: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, "sentinel.db"), []byte("must-survive"), 0644); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
+
+		renameCalls := 0
+		failingReplace := func(stageDir, target string) error {
+			return replaceTShockInstallationDirectoryWithOps(stageDir, target, func(src, dst string) error {
+				renameCalls++
+				if renameCalls == 2 {
+					return errors.New("injected TShock publish failure")
+				}
+				return os.Rename(src, dst)
+			}, os.RemoveAll)
+		}
+
+		err := newInstall(t, targetDir, "5.2.4", server.URL, failingReplace)
+		if err == nil || !strings.Contains(err.Error(), "替换 TShock 安装目录失败") {
+			t.Fatalf("publish failure error=%v", err)
+		}
+		if renameCalls != 3 {
+			t.Fatalf("rename calls=%d, want publish failure plus rollback", renameCalls)
+		}
+		assertTShockFileContent(t, filepath.Join(targetDir, "TShock.Server"), "old-core")
+		assertTShockFileContent(t, filepath.Join(targetDir, "sentinel.db"), "must-survive")
+		assertNoTShockTemporaryDirectories(t, root)
+	})
+}
+
+func TestTShock5DisposableArchiveExtractionUsesLocalHTTPFixture(t *testing.T) {
+	t.Setenv("DOWNLOAD_RETRIES", "0")
+	t.Setenv("DOWNLOAD_TIMEOUT", "5")
+	archive := makeTShockTestArchive(t, map[string]string{
+		"TShock.Server":                     "archive-core",
+		"ServerPlugins/TShockAPI.dll":       "archive-api",
+		"ServerPlugins/TShockAPI.deps.json": `{"runtimeTarget":{}}`,
+		"TShock.version.txt":                "5.2.4\n",
+	})
+	server := serveTShockTestArchive(archive)
+	t.Cleanup(server.Close)
+	stageDir := t.TempDir()
+	if err := downloadAndExtractGamePackage("tshock5", server.URL, stageDir, func(string, int) {}); err != nil {
+		t.Fatalf("download/extract local TShock 5 archive: %v", err)
+	}
+	assertTShockFileContent(t, filepath.Join(stageDir, "TShock.Server"), "archive-core")
+	assertTShockFileContent(t, filepath.Join(stageDir, "ServerPlugins", "TShockAPI.dll"), "archive-api")
+	if _, err := os.Stat(filepath.Join(stageDir, "download.zip")); !os.IsNotExist(err) {
+		t.Fatalf("download archive was not cleaned up, stat err=%v", err)
+	}
+}
+
+func tshockContractFinalize(_ string, _ string, _ string, _ string, _ func(string, int)) error {
+	return nil
+}
+
+func validateTShockStageWithoutRuntime(stageDir, expectedMajor string) error {
+	if err := validateTShockCoreFiles(stageDir); err != nil {
+		return err
+	}
+	detection := detectInstalledTShockVersion(stageDir)
+	if !detection.Detected || detection.Version != expectedMajor {
+		return fmt.Errorf("expected TShock %s, got %s", expectedMajor, detection.Version)
+	}
+	return nil
+}
+
+func makeTShockTestArchive(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	writer := zip.NewWriter(&data)
+	for name, contents := range files {
+		entry, err := writer.Create(name)
+		if err != nil {
+			t.Fatalf("create archive entry %s: %v", name, err)
+		}
+		if _, err := entry.Write([]byte(contents)); err != nil {
+			t.Fatalf("write archive entry %s: %v", name, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close TShock archive: %v", err)
+	}
+	return data.Bytes()
+}
+
+func serveTShockTestArchive(archive []byte) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/zip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(archive)
+	}))
+}
+
+func assertTShockInstalledTree(t *testing.T, targetDir, core, version string) {
+	t.Helper()
+	assertTShockFileContent(t, filepath.Join(targetDir, "TShock.Server"), core)
+	assertTShockFileContent(t, filepath.Join(targetDir, "ServerPlugins", "TShockAPI.dll"), "new-api")
+	assertTShockFileContent(t, filepath.Join(targetDir, "ServerPlugins", "TShockAPI.deps.json"), `{"runtimeTarget":{}}`)
+	assertTShockFileContent(t, filepath.Join(targetDir, ".tshock_version"), version)
+	assertTShockFileContent(t, filepath.Join(targetDir, tshockInstallCompleteMarker), version)
+}
+
+func assertTShockFileContent(t *testing.T, path, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if strings.TrimSpace(string(data)) != strings.TrimSpace(want) {
+		t.Fatalf("%s=%q, want %q", path, string(data), want)
+	}
+}
+
+func assertNoTShockTemporaryDirectories(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("read TShock install parent: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tshock-stage-") || strings.HasPrefix(entry.Name(), ".tshock-previous-") {
+			t.Fatalf("TShock temporary/rollback directory leaked: %s", entry.Name())
+		}
 	}
 }

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"embed"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -13,13 +12,18 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func SetupRouter(webFS embed.FS) *gin.Engine {
+func SetupRouter(webFS fs.FS) *gin.Engine {
 	r := gin.Default()
 	if err := configureTrustedProxies(r); err != nil {
 		panic(err)
 	}
 	r.Use(CORSMiddleware())
 	r.Use(GzipMiddleware())
+	// Installer and service-manager probes must not consume authentication or
+	// general API rate-limit budgets. The handler is deliberately independent
+	// of storage initialization so it can report readiness as soon as routing is
+	// available.
+	r.GET("/api/health", GetHealth)
 	apiGroup := r.Group("/api")
 	apiGroup.Use(middleware.RateLimitMiddleware())
 	{
@@ -121,6 +125,11 @@ func SetupRouter(webFS embed.FS) *gin.Engine {
 			protected.POST("/players/:id/kick", KickPlayer)
 			protected.POST("/players/:id/ban", BanPlayer)
 			protected.POST("/players/:id/unban", UnbanPlayer)
+			protected.GET("/player-command-outbox", middleware.AdminMiddleware(), GetPlayerCommandOutbox)
+			protected.GET("/player-command-outbox/:id", middleware.AdminMiddleware(), GetPlayerCommandOutboxItem)
+			protected.POST("/player-command-outbox/:id/resolve", middleware.AdminMiddleware(), ResolvePlayerCommandOutbox)
+			protected.POST("/player-command-outbox/:id/retry", middleware.AdminMiddleware(), RetryPlayerCommandOutbox)
+			protected.POST("/player-command-outbox/:id/recover", middleware.AdminMiddleware(), RecoverPlayerCommandOutbox)
 			protected.GET("/tshock-db/users", GetTShockUsers)
 			protected.POST("/tshock-db/users", middleware.AdminMiddleware(), CreateTShockUser)
 			protected.PUT("/tshock-db/users", middleware.AdminMiddleware(), UpdateTShockUser)

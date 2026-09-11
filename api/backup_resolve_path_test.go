@@ -79,9 +79,7 @@ func setupBackupResolvePathTest(t *testing.T) (string, func()) {
 	}
 
 	return backupDir, func() {
-		if db.DB != nil {
-			_ = db.DB.Close()
-		}
+		_ = db.Close()
 		db.DB = oldDB
 		config.BackupDir = oldBackupDir
 	}

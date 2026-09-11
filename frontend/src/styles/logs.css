@@ -1,0 +1,316 @@
+.logs-page {
+  min-height: calc(100vh - 8rem);
+  padding-bottom: 2rem;
+}
+
+.log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius);
+  background: hsl(var(--card));
+  box-shadow: 0 1px 2px hsl(var(--foreground) / 0.04);
+}
+
+.log-toolbar-content,
+.log-toolbar-actions,
+.log-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.log-context {
+  color: hsl(var(--foreground));
+  font-size: 0.8125rem;
+  font-weight: 700;
+}
+
+.log-toolbar-content {
+  flex: 1 1 420px;
+  justify-content: flex-end;
+}
+
+.log-search {
+  display: flex;
+  min-width: min(100%, 280px);
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  border: 1px solid hsl(var(--input));
+  border-radius: 0.5rem;
+  background: hsl(var(--background));
+  padding: 0 12px;
+}
+
+.log-search input {
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: hsl(var(--foreground));
+  font-size: 0.875rem;
+}
+
+.log-search input::placeholder {
+  color: hsl(var(--muted-foreground));
+}
+
+.log-search:focus-within {
+  border-color: hsl(var(--primary));
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.3);
+}
+
+.log-action-button,
+.log-icon-button {
+  display: inline-flex;
+  min-height: 40px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 0.5rem;
+  background: hsl(var(--background));
+  color: hsl(var(--muted-foreground));
+  padding: 0 12px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.log-icon-button {
+  width: 40px;
+  padding: 0;
+}
+
+.log-action-button:hover,
+.log-icon-button:hover {
+  border-color: hsl(var(--primary) / 0.5);
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+
+.log-action-button.is-active {
+  border-color: hsl(160 84% 39% / 0.25);
+  background: hsl(160 84% 39% / 0.1);
+  color: hsl(160 84% 32%);
+}
+
+.terminal-panel {
+  display: flex;
+  min-height: 460px;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid hsl(222 21% 12%);
+  border-radius: var(--radius);
+  background: #0d1117;
+  box-shadow: 0 8px 24px hsl(222 47% 11% / 0.14);
+}
+
+.terminal-toolbar,
+.terminal-footer {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #010409;
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.6875rem;
+}
+
+.terminal-toolbar {
+  border-bottom: 1px solid rgb(255 255 255 / 0.08);
+  padding: 0 14px;
+}
+
+.terminal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #c9d1d9;
+  font-family: Inter, 'Segoe UI', 'PingFang SC', sans-serif;
+  font-size: 0.8125rem;
+  font-weight: 700;
+}
+
+.terminal-live {
+  border: 1px solid rgb(16 185 129 / 0.25);
+  border-radius: 999px;
+  background: rgb(16 185 129 / 0.1);
+  color: #56d364;
+  padding: 2px 7px;
+  font-size: 0.625rem;
+}
+
+.terminal-count {
+  white-space: nowrap;
+}
+
+.terminal-output {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+  color: #c9d1d9;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.terminal-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  border-radius: 0.25rem;
+  padding: 2px 8px;
+  transition: background 150ms ease;
+}
+
+.terminal-line:hover {
+  background: rgb(255 255 255 / 0.05);
+}
+
+.terminal-time,
+.terminal-level {
+  flex-shrink: 0;
+  color: #8b949e;
+  font-size: 0.75rem;
+  user-select: none;
+}
+
+.terminal-level {
+  width: 3.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.terminal-empty {
+  display: flex;
+  height: 100%;
+  min-height: 300px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #8b949e;
+  opacity: 0.6;
+}
+
+.terminal-command {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 64px;
+  border-top: 1px solid rgb(255 255 255 / 0.08);
+  background: #010409;
+  padding: 0 14px;
+}
+
+.terminal-command-input {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  border: 1px solid rgb(255 255 255 / 0.1);
+  border-radius: 0.5rem;
+  background: rgb(255 255 255 / 0.05);
+  padding: 0 12px;
+  color: #c9d1d9;
+}
+
+.terminal-command-input:focus-within {
+  border-color: #58a6ff;
+  box-shadow: 0 0 0 2px rgb(88 166 255 / 0.2);
+}
+
+.terminal-command-input input {
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #c9d1d9;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875rem;
+}
+
+.terminal-command-input input::placeholder {
+  color: #6e7681;
+}
+
+.terminal-send {
+  display: inline-flex;
+  width: 40px;
+  min-height: 40px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 0.5rem;
+  background: #58a6ff;
+  color: #0d1117;
+  transition: background 150ms ease, opacity 150ms ease;
+}
+
+.terminal-send:hover {
+  background: #79b8ff;
+}
+
+.terminal-send:disabled {
+  pointer-events: none;
+  opacity: 0.45;
+}
+
+.terminal-footer {
+  min-height: 32px;
+  border-top: 1px solid rgb(255 255 255 / 0.08);
+  padding: 0 14px;
+  user-select: none;
+}
+
+.status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+
+@media (max-width: 640px) {
+  .log-toolbar-content {
+    flex-basis: 100%;
+    justify-content: stretch;
+  }
+
+  .log-search {
+    min-width: 0;
+  }
+
+  .log-toolbar-actions {
+    flex-shrink: 0;
+  }
+
+  .terminal-line {
+    gap: 8px;
+    padding-inline: 2px;
+  }
+
+  .terminal-output {
+    padding: 12px 10px;
+  }
+
+  .terminal-toolbar {
+    padding-inline: 10px;
+  }
+}

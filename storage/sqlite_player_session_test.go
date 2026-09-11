@@ -20,11 +20,13 @@ func TestSQLitePlayerSessionStorageIncludesPlayerAndRoomNames(t *testing.T) {
 
 	_, err = database.Exec(`
 		CREATE TABLE players (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-		CREATE TABLE rooms (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+		CREATE TABLE rooms (id INTEGER PRIMARY KEY, name TEXT NOT NULL, server_type TEXT NOT NULL DEFAULT 'vanilla');
 		CREATE TABLE player_sessions (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			player_id INTEGER NOT NULL,
-			room_id INTEGER NOT NULL,
+			room_id INTEGER,
+			room_name_snapshot TEXT DEFAULT '',
+			server_type_snapshot TEXT DEFAULT '',
 			join_time DATETIME NOT NULL,
 			leave_time DATETIME,
 			duration INTEGER DEFAULT 0,
@@ -96,5 +98,64 @@ func TestSQLitePlayerSessionStorageIncludesPlayerAndRoomNames(t *testing.T) {
 	}
 	if allTotal != 2 || len(all) != 2 || all[0].PlayerName != "Alice" || all[0].RoomName != "Alpha Room" {
 		t.Fatalf("unexpected all sessions: total=%d sessions=%#v", allTotal, all)
+	}
+
+	if _, err := database.Exec(`UPDATE player_sessions SET room_id = NULL; DELETE FROM rooms WHERE id = 7`); err != nil {
+		t.Fatalf("detach sessions from deleted room: %v", err)
+	}
+	detached, err := store.GetByID(closed.ID)
+	if err != nil {
+		t.Fatalf("read detached historical session: %v", err)
+	}
+	if detached == nil || detached.RoomID != 0 || detached.RoomName != "Alpha Room" || detached.Duration != 120 {
+		t.Fatalf("detached historical session lost room snapshot or duration: %#v", detached)
+	}
+}
+
+func TestSQLitePlayerSessionStorageConditionalCloseIsIdempotent(t *testing.T) {
+	database, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	database.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = database.Close() })
+
+	_, err = database.Exec(`
+		CREATE TABLE player_sessions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			player_id INTEGER NOT NULL,
+			room_id INTEGER,
+			room_name_snapshot TEXT DEFAULT '',
+			server_type_snapshot TEXT DEFAULT '',
+			join_time DATETIME NOT NULL,
+			leave_time DATETIME,
+			duration INTEGER DEFAULT 0,
+			ip_address TEXT,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);
+		INSERT INTO player_sessions (player_id, room_id, join_time) VALUES (11, 7, '2026-08-27 10:00:00');
+	`)
+	if err != nil {
+		t.Fatalf("create conditional-close fixture: %v", err)
+	}
+
+	store := NewSQLitePlayerSessionStorage(database)
+	leaveTime := time.Date(2026, time.August, 27, 10, 5, 0, 0, time.UTC)
+	claimed, err := store.UpdateLeaveTimeIfActive(1, leaveTime, 300)
+	if err != nil || !claimed {
+		t.Fatalf("first conditional close claimed=%v err=%v, want true/nil", claimed, err)
+	}
+	claimed, err = store.UpdateLeaveTimeIfActive(1, leaveTime.Add(time.Minute), 360)
+	if err != nil || claimed {
+		t.Fatalf("duplicate conditional close claimed=%v err=%v, want false/nil", claimed, err)
+	}
+
+	var duration int
+	var storedLeave time.Time
+	if err := database.QueryRow(`SELECT leave_time, duration FROM player_sessions WHERE id = 1`).Scan(&storedLeave, &duration); err != nil {
+		t.Fatalf("read closed session: %v", err)
+	}
+	if duration != 300 || !storedLeave.Equal(leaveTime) {
+		t.Fatalf("closed session leave=%s duration=%d, want %s/300", storedLeave.Format(time.RFC3339), duration, leaveTime.Format(time.RFC3339))
 	}
 }

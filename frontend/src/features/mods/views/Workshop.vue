@@ -1,0 +1,789 @@
+<template>
+  <div class="page-view">
+    <PageHeader :title="t('workshop.title')" :description="t('workshop.subtitle')">
+      <template #actions>
+        <div class="hidden sm:flex items-center gap-2">
+          <span class="text-sm font-medium text-muted-foreground">EN</span>
+          <Switch v-model="langSwitch" @change="handleLangChange" />
+          <span class="text-sm font-medium">中文</span>
+        </div>
+      </template>
+    </PageHeader>
+
+    <section class="surface-panel p-6">
+      <div class="flex flex-col gap-4">
+        <!-- 搜索和过滤 -->
+        <div class="flex flex-col sm:flex-row gap-3">
+          <div class="relative w-full sm:max-w-[300px]">
+            <Search class="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <input 
+              v-model="searchKeyword" 
+              @keyup.enter="handleSearch" 
+              type="text" 
+              :placeholder="t('workshop.searchPlaceholder')" 
+              class="flex h-9 w-full rounded-md border border-input bg-transparent px-9 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" 
+            />
+          </div>
+          <select 
+            v-model="selectedType" 
+            @change="handleSearch" 
+            class="flex h-9 w-full sm:w-[160px] items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm ring-offset-background focus:outline-none focus:ring-1 focus:ring-ring"
+          >
+            <option value="server_and_both">{{ t('workshop.filterAll') }}</option>
+            <option value="server">{{ t('workshop.filterServerOnly') }}</option>
+            <option value="both">{{ t('workshop.filterBothOnly') }}</option>
+          </select>
+          <select 
+            v-model="sortBy" 
+            @change="handleSearch" 
+            class="flex h-9 w-full sm:w-[160px] items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm ring-offset-background focus:outline-none focus:ring-1 focus:ring-ring"
+          >
+            <option value="trend_days">{{ t('workshop.sortTrend') }}</option>
+            <option value="total_subscriptions">{{ t('workshop.sortSubscriptions') }}</option>
+            <option value="playtime_stats">{{ t('workshop.sortPlaytime') }}</option>
+          </select>
+        </div>
+        
+        <!-- 模组类型说明 -->
+        <div 
+          v-if="modTypeFilter !== 'server_and_both' && showFilterInfo"
+          class="mt-3 relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-primary/10 text-primary-foreground border-primary/20 dark:bg-primary/10 dark:text-primary dark:border-primary/20"
+        >
+          <Info class="h-4 w-4" />
+          <h5 class="mb-1 font-medium leading-none tracking-tight">{{ t('workshop.tip') }}</h5>
+          <div class="text-sm [&_p]:leading-relaxed">{{ getModTypeFilterMessage() }}</div>
+          <button @click="showFilterInfo = false" class="absolute top-4 right-4 text-primary hover:text-primary/80">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        
+        <!-- 加载提示 -->
+        <div 
+          v-if="loading"
+          class="relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-primary/10 text-primary-foreground border-primary/20 dark:bg-primary/10 dark:text-primary dark:border-primary/20"
+        >
+          <Loader2 class="h-4 w-4 animate-spin" />
+          <div class="text-sm [&_p]:leading-relaxed">
+            {{ t('workshop.loadingFromSteam') }}
+            <span class="text-xs opacity-70 ml-1">{{ t('workshop.loadingFromSteamNote') }}</span>
+          </div>
+        </div>
+        
+        <div 
+          v-if="workshopBlocked && workshopRequirementMessage"
+          class="relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-amber-50/50 text-amber-800 border-amber-200 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-800/30"
+        >
+          <AlertTriangle class="h-4 w-4 text-amber-500" />
+          <h5 class="mb-1 font-medium leading-none tracking-tight">{{ t('workshop.warning') }}</h5>
+          <div class="text-sm [&_p]:leading-relaxed">{{ workshopRequirementMessage }}</div>
+        </div>
+      </div>
+    </section>
+    
+    <div v-if="workshopBlocked" class="surface-panel p-6 mb-6 border-red-500/20">
+      <div class="text-center py-12">
+        <AlertTriangle class="mx-auto h-12 w-12 text-amber-500 mb-4" />
+        <h2 class="text-xl font-bold mb-2">{{ t('workshop.workshopUnavailable') }}</h2>
+        <p class="text-muted-foreground mb-6">{{ t('workshop.workshopUnavailableDesc') }}</p>
+        <div class="flex justify-center gap-3">
+          <Button @click="handleGoInstallPage">
+            <Wrench class="mr-2 h-4 w-4" />
+            {{ t('workshop.goToInstall') }}
+          </Button>
+          <Button variant="outline" v-if="workshopState.steamcmd === 'ready'" @click="installSteamCMD">
+            <Download class="mr-2 h-4 w-4" />
+            {{ t('workshop.installSteamCMD') }}
+          </Button>
+          <Button variant="outline" @click="loadWorkshopRequirements">
+            <RefreshCw class="mr-2 h-4 w-4" />
+            {{ t('workshop.recheck') }}
+          </Button>
+        </div>
+      </div>
+    </div>
+    
+    <!-- 模组列表 -->
+    <div v-else-if="loading" class="text-center py-20">
+      <div class="py-20 flex justify-center"><Loader2 class="h-8 w-8 animate-spin text-primary" /></div>
+      <p class="mt-4 text-muted-foreground">{{ t('workshop.loadingPlease') }}</p>
+    </div>
+    
+    <div v-else-if="mods.length === 0" class="py-20 text-center">
+      <p class="text-muted-foreground mb-4">{{ t('workshop.noModData') }}</p>
+      <Button @click="handleSearch">
+        <RefreshCw class="mr-2 h-4 w-4" />
+        {{ t('workshop.retrySearch') }}
+      </Button>
+    </div>
+    
+    <!-- 模组卡片列表 -->
+    <div v-else>
+      <!-- 桌面端网格 -->
+      <div class="hidden md:grid md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
+        <Card
+          v-for="mod in mods"
+          :key="mod.publishedfileid || mod.id"
+          class="bg-card/40 backdrop-blur-md shadow-sm hover:bg-card transition-colors overflow-hidden flex flex-col"
+        >
+          <CardContent class="p-4 flex-1 flex flex-col">
+            <div class="space-y-3 flex-1 flex flex-col">
+              <!-- 模组图片 -->
+              <div class="aspect-video bg-muted rounded-lg overflow-hidden shrink-0">
+                <img
+                  :src="getPreviewUrl(mod)"
+                  :alt="mod.title"
+                  class="w-full h-full object-cover"
+                  :class="{ 'object-contain p-12': !mod.preview_url && !mod.previewUrl }"
+                  @error="handleImageError"
+                />
+              </div>
+              <!-- 模组信息 -->
+              <div class="space-y-2 flex-1">
+                <h4 class="font-semibold text-base line-clamp-2" :title="mod.title">
+                  {{ mod.title }}
+                </h4>
+                <div class="flex flex-wrap gap-2 mb-3">
+                  <!-- 模组类型标签 -->
+                  <Badge v-if="mod.mod_type === 'server'" class="bg-cyan-500/10 text-cyan-500 border-cyan-500/20">{{ t('workshop.serverOnly') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'both'" class="bg-[#99CCCC]/15 text-[#6699AA] border-[#99CCCC]/25">{{ t('workshop.bothSides') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'client'" class="bg-orange-500/10 text-orange-500 border-orange-500/20">{{ t('workshop.clientOnly') }}</Badge>
+                  <Badge v-else variant="secondary">{{ t('workshop.unknown') }}</Badge>
+                  
+                  <Badge variant="outline" class="text-primary border-primary/20">{{ mod.tmodloader_version }}</Badge>
+                  
+                  <Badge variant="outline" class="text-muted-foreground bg-muted/30">
+                    <Eye class="w-3 h-3 mr-1 inline" /> {{ formatNumber(mod.views) }} {{ t('workshop.views') }}
+                  </Badge>
+                </div>
+                <div class="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span class="inline-flex items-center gap-1">
+                    <ThumbsUp class="w-3 h-3" />
+                    {{ mod.votes_up || mod.votesUp || 0 }}
+                  </span>
+                  <span class="inline-flex items-center gap-1">
+                    <ThumbsDown class="w-3 h-3" />
+                    {{ mod.votes_down || mod.votesDown || 0 }}
+                  </span>
+                  <span class="text-muted-foreground">{{ t('workshop.score') }}: {{ formatScore(mod.score || 0) }}%</span>
+                </div>
+                <p class="text-sm text-muted-foreground line-clamp-3 mt-2">
+                  {{ mod.description || t('workshop.noDescription') }}
+                </p>
+              </div>
+              <!-- 操作按钮 -->
+              <div class="flex flex-col gap-2 pt-4 border-t mt-auto shrink-0">
+                <Button
+                  :variant="getButtonVariant(mod)"
+                  class="w-full"
+                  :disabled="isButtonDisabled(mod)"
+                  :loading="downloadingMods.has(String(mod.publishedfileid || mod.id))"
+                  @click="handleDownloadMod(mod)"
+                >
+                  <CheckCircle v-if="installedMods.has(String(mod.publishedfileid || mod.id))" class="w-4 h-4 mr-2" />
+                  <Download v-else-if="!downloadingMods.has(String(mod.publishedfileid || mod.id))" class="w-4 h-4 mr-2" />
+                  {{ getButtonText(mod) }}
+                </Button>
+                
+                <div
+                  v-if="getDownloadState(mod)"
+                  class="rounded-lg border border-primary/20 bg-primary/10 px-3 py-2 dark:border-primary/20 dark:bg-primary/10"
+                >
+                  <div class="mb-1 flex items-start justify-between gap-2 text-xs text-primary-foreground dark:text-primary">
+                    <span class="pr-2 whitespace-pre-wrap break-words leading-5">{{ getDownloadState(mod)?.message }}</span>
+                    <span class="font-mono">{{ getProgressLabel(getDownloadState(mod)) }}</span>
+                  </div>
+                  
+                  <div v-if="isIndeterminateState(getDownloadState(mod))" class="workshop-indeterminate-bar">
+                    <div class="workshop-indeterminate-bar__inner"></div>
+                  </div>
+                  <div v-else class="h-1.5 w-full bg-primary/15 dark:bg-primary/20 rounded-full overflow-hidden">
+                    <div 
+                      class="h-full rounded-full transition-all duration-300"
+                      :class="getDownloadState(mod)?.status === 'failed' ? 'bg-red-500' : 'bg-primary'"
+                      :style="{ width: `${getDownloadState(mod)?.progress || 0}%` }"
+                    ></div>
+                  </div>
+                </div>
+                
+                <Button variant="outline" class="w-full" @click="handleOpenInSteam(mod)">
+                  <Globe class="w-4 h-4 mr-2" /> {{ t('workshop.viewInSteam') }}
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+      
+      <!-- 移动端卡片 -->
+      <div class="md:hidden space-y-4">
+        <Card
+          v-for="mod in mods"
+          :key="mod.publishedfileid || mod.id"
+          class="bg-card/40 backdrop-blur-md shadow-sm"
+        >
+          <CardContent class="p-3">
+            <div class="space-y-3">
+              <!-- 模组图片（移动端更小） -->
+              <div class="aspect-video bg-muted rounded-lg overflow-hidden">
+                <img
+                  :src="getPreviewUrl(mod)"
+                  :alt="mod.title"
+                  class="w-full h-full object-cover"
+                  :class="{ 'object-contain p-12': !mod.preview_url && !mod.previewUrl }"
+                  @error="handleImageError"
+                />
+              </div>
+              <!-- 模组信息 -->
+              <div class="space-y-2">
+                <h4 class="font-semibold text-base line-clamp-2" :title="mod.title">
+                  {{ mod.title }}
+                </h4>
+                <div class="flex flex-wrap gap-2 mb-3">
+                  <Badge variant="outline" class="text-primary border-primary/20 text-xs">{{ mod.tmodloader_version }}</Badge>
+                  <Badge variant="outline" class="text-xs">{{ mod.version }}</Badge>
+                  <span class="text-xs text-muted-foreground">
+                    <span class="inline-flex items-center gap-1">
+                      <ThumbsUp class="w-3 h-3" />
+                      {{ mod.votes_up || mod.votesUp || 0 }}
+                    </span>
+                    <span class="mx-1 text-muted-foreground/60">/</span>
+                    <span class="inline-flex items-center gap-1">
+                      <ThumbsDown class="w-3 h-3" />
+                      {{ mod.votes_down || mod.votesDown || 0 }}
+                    </span>
+                  </span>
+                </div>
+                <p class="text-sm text-muted-foreground line-clamp-2">
+                  {{ mod.description || t('workshop.noDescription') }}
+                </p>
+              </div>
+              <!-- 操作按钮 -->
+              <div class="flex flex-col gap-2 pt-2 border-t">
+                <Button
+                  :variant="getButtonVariant(mod)"
+                  class="w-full"
+                  :disabled="isButtonDisabled(mod)"
+                  :loading="downloadingMods.has(String(mod.publishedfileid || mod.id))"
+                  @click="handleDownloadMod(mod)"
+                >
+                  <CheckCircle v-if="installedMods.has(String(mod.publishedfileid || mod.id))" class="w-4 h-4 mr-2" />
+                  <Download v-else-if="!downloadingMods.has(String(mod.publishedfileid || mod.id))" class="w-4 h-4 mr-2" />
+                  {{ getButtonText(mod) }}
+                </Button>
+                
+                <div
+                  v-if="getDownloadState(mod)"
+                  class="rounded-lg border border-primary/20 bg-primary/10 px-3 py-2 dark:border-primary/20 dark:bg-primary/10"
+                >
+                  <div class="mb-1 flex items-start justify-between gap-2 text-xs text-primary-foreground dark:text-primary">
+                    <span class="pr-2 whitespace-pre-wrap break-words leading-5">{{ getDownloadState(mod)?.message }}</span>
+                    <span class="font-mono">{{ getProgressLabel(getDownloadState(mod)) }}</span>
+                  </div>
+                  <div v-if="isIndeterminateState(getDownloadState(mod))" class="workshop-indeterminate-bar">
+                    <div class="workshop-indeterminate-bar__inner"></div>
+                  </div>
+                  <div v-else class="h-1.5 w-full bg-primary/15 dark:bg-primary/20 rounded-full overflow-hidden">
+                    <div 
+                      class="h-full rounded-full transition-all duration-300"
+                      :class="getDownloadState(mod)?.status === 'failed' ? 'bg-red-500' : 'bg-primary'"
+                      :style="{ width: `${getDownloadState(mod)?.progress || 0}%` }"
+                    ></div>
+                  </div>
+                </div>
+                
+                <Button variant="outline" class="w-full" @click="handleOpenInSteam(mod)">
+                  <Globe class="w-4 h-4 mr-2" /> {{ t('workshop.viewInSteamMobile') }}
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+    
+    <!-- 分页 -->
+    <div v-if="!loading && mods.length > 0" class="surface-panel p-6 mb-6">
+      <div class="flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div class="text-sm text-muted-foreground">
+          {{ t('workshop.totalMods', { n: totalMods }) }}
+        </div>
+        <div class="flex items-center justify-center mt-0 space-x-2">
+          <Button variant="outline" size="sm" :disabled="currentPage <= 1" @click="handlePageChange(currentPage - 1)">{{ t('workshop.prevPage') }}</Button>
+          <span class="text-sm text-muted-foreground">{{ t('workshop.pageInfo', { current: currentPage, total: Math.ceil(totalMods / pageSize) }) }}</span>
+          <Button variant="outline" size="sm" :disabled="currentPage >= Math.ceil(totalMods / pageSize)" @click="handlePageChange(currentPage + 1)">{{ t('workshop.nextPage') }}</Button>
+        </div>
+      </div>
+      <!-- 分页提示 -->
+      <div class="mt-4 relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-primary/10 text-primary-foreground border-primary/20 dark:bg-primary/10 dark:text-primary dark:border-primary/20">
+        <Info class="h-4 w-4" />
+        <div class="text-sm [&_p]:leading-relaxed">{{ t('workshop.pageSizeNote') }}</div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { message } from '@/components/ui/toast'
+import { ref, reactive, onMounted, onUnmounted, computed } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRouter } from 'vue-router'
+import { Search, Loader2, RefreshCw, AlertTriangle, Wrench, Download, CheckCircle, Globe, Info, X, Eye, ThumbsUp, ThumbsDown } from 'lucide-vue-next'
+
+import Card from '@/components/ui/card/Card.vue'
+import CardContent from '@/components/ui/card/CardContent.vue'
+import Button from '@/components/ui/button/Button.vue'
+import Badge from '@/components/ui/badge/Badge.vue'
+import Switch from '@/components/ui/switch/Switch.vue'
+import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+
+
+
+import { queryMods, getDownloadingMods, getSteamCMDStatus, installSteamCMD } from '@/api/workshop'
+import { downloadMod, getModsLibrary } from '@/api/modConfig'
+
+interface ModDownloadState {
+  id: string
+  pluginName: string
+  status: 'downloading' | 'installing' | 'completed' | 'failed' | string
+  progress: number
+  message: string
+  startTime?: string
+}
+
+interface WorkshopStatus {
+  installed: boolean
+  depsInstalled: boolean
+  depsCommands: string[]
+  os: string
+}
+
+const { t } = useI18n()
+const router = useRouter()
+
+const lang = ref('zh')
+const langSwitch = ref(true)
+const handleLangChange = (checked: boolean) => {
+  lang.value = checked ? 'zh' : 'en'
+}
+const searchKeyword = ref('')
+const sortBy = ref('trend_days')
+const selectedType = ref('server_and_both')
+const modTypeFilter = ref('server_and_both') 
+const currentPage = ref(1)
+const pageSize = ref(10)
+const totalMods = ref(0)
+const loading = ref(false)
+const mods = ref<any[]>([])
+const downloadingMods = ref(new Set<string>())
+const installedMods = ref(new Set<string>())
+const downloadStates = ref<Record<string, ModDownloadState>>({})
+const installingSteamCMD = ref(false)
+const showFilterInfo = ref(true)
+const shownFailedMessages = new Map<string, string>()
+let installedModsRequestInFlight = false
+let downloadingModsRequestInFlight = false
+
+const workshopState = ref({ steamcmd: '' })
+
+const workshopStatus = reactive<WorkshopStatus>({
+  installed: false,
+  depsInstalled: true,
+  depsCommands: [],
+  os: 'linux'
+})
+
+const workshopBlocked = computed(() => !workshopStatus.installed || !workshopStatus.depsInstalled)
+
+const workshopRequirementMessage = computed(() => {
+  if (!workshopStatus.depsInstalled) {
+    return t('workshop.missingDepsMsg')
+  }
+  if (!workshopStatus.installed) {
+    return t('workshop.noSteamcmdMsg')
+  }
+  return ''
+})
+
+const getModId = (mod: any) => String(mod.publishedfileid || mod.id)
+
+const loadWorkshopRequirements = async () => {
+  try {
+    const res = await getSteamCMDStatus()
+    if (res.success && res.data) {
+      workshopStatus.installed = !!res.data.installed
+      workshopStatus.depsInstalled = res.data.deps_installed !== false
+      workshopStatus.depsCommands = Array.isArray(res.data.deps_commands) ? res.data.deps_commands : []
+      workshopStatus.os = res.data.os || 'linux'
+      workshopState.value.steamcmd = workshopStatus.installed ? 'ready' : 'unready'
+    }
+  } catch (error) {
+    workshopStatus.installed = false
+    workshopStatus.depsInstalled = true
+    workshopStatus.depsCommands = []
+    console.error('加载 SteamCMD 状态失败:', error)
+  }
+}
+
+const handleGoInstallPage = () => {
+  router.push('/install?focus=steamcmd')
+}
+
+const handleInstallSteamCMD = async () => {
+  installingSteamCMD.value = true
+  try {
+    const res = await installSteamCMD()
+    if (res.success) {
+      message.success(res.message || t('workshop.steamcmdInstallSuccess'))
+      await loadWorkshopRequirements()
+      if (!workshopBlocked.value) {
+        ensureRefreshTimer()
+        await Promise.all([loadMods(), loadInstalledMods(), loadDownloadingMods()])
+      }
+    }
+  } catch (error) {
+    console.error('安装 SteamCMD 失败:', error)
+  } finally {
+    installingSteamCMD.value = false
+  }
+}
+
+const loadMods = async () => {
+  if (workshopBlocked.value) {
+    mods.value = []
+    totalMods.value = 0
+    loading.value = false
+    return
+  }
+
+  loading.value = true
+  try {
+    const res = await queryMods({
+      page: currentPage.value,
+      pageSize: pageSize.value,
+      searchText: searchKeyword.value,
+      sortBy: sortBy.value
+    })
+    if (res.data) {
+      let allMods = res.data.items || res.data
+      if (selectedType.value === 'server_and_both') {
+        allMods = allMods.filter((mod: any) =>
+          mod.mod_type === 'server' || mod.mod_type === 'both' || mod.mod_type === 'unknown'
+        )
+      } else if (selectedType.value === 'server') {
+        allMods = allMods.filter((mod: any) => mod.mod_type === 'server')
+      } else if (selectedType.value === 'both') {
+        allMods = allMods.filter((mod: any) => mod.mod_type === 'both')
+      }
+      mods.value = allMods
+      totalMods.value = res.data.total || allMods.length
+      modTypeFilter.value = selectedType.value
+    }
+  } catch (error: any) {
+    message.error(error.message || t('workshop.loadModsFailed'))
+    mods.value = []
+  } finally {
+    loading.value = false
+  }
+}
+
+const loadInstalledMods = async () => {
+  if (workshopBlocked.value || installedModsRequestInFlight) {
+    installedMods.value = new Set()
+    return
+  }
+
+  installedModsRequestInFlight = true
+  try {
+    const res = await getModsLibrary()
+    if (res.data) {
+      installedMods.value = new Set(res.data.map((m: any) => String(m.workshopId || m.id)))
+    }
+  } catch (error) {
+    console.error('加载已安装模组失败:', error)
+  } finally {
+    installedModsRequestInFlight = false
+  }
+}
+
+const loadDownloadingMods = async () => {
+  if (workshopBlocked.value || downloadingModsRequestInFlight) {
+    downloadingMods.value = new Set()
+    downloadStates.value = {}
+    stopRefreshTimer()
+    return
+  }
+
+  downloadingModsRequestInFlight = true
+  try {
+    const res = await getDownloadingMods()
+    if (res.data) {
+      const items = Array.isArray(res.data.items) ? res.data.items : []
+      const nextStates: Record<string, ModDownloadState> = {}
+      const activeDownloading = new Set<string>()
+
+      for (const item of items) {
+        if (!item?.id) continue
+        nextStates[item.id] = {
+          id: item.id,
+          pluginName: item.pluginName || '',
+          status: item.status || 'downloading',
+          progress: Number(item.progress || 0),
+          message: item.message || t('workshop.downloading'),
+          startTime: item.startTime
+        }
+
+        if (item.status === 'downloading' || item.status === 'installing') {
+          activeDownloading.add(item.id)
+        }
+
+        if (item.status === 'failed') {
+          const failedMessage = item.message || t('workshop.modDownloadFailed')
+          if (shownFailedMessages.get(item.id) !== failedMessage) {
+            shownFailedMessages.set(item.id, failedMessage)
+            message.error(failedMessage)
+          }
+        }
+      }
+
+      downloadStates.value = nextStates
+      downloadingMods.value = activeDownloading
+      if (activeDownloading.size > 0) {
+        startRefreshTimer()
+      } else {
+        stopRefreshTimer()
+      }
+    }
+  } catch (error) {
+    console.error('加载下载状态失败:', error)
+  } finally {
+    downloadingModsRequestInFlight = false
+  }
+}
+
+const handleSearch = () => {
+  if (workshopBlocked.value) return
+  currentPage.value = 1
+  loadMods()
+}
+
+const handlePageChange = (page: number) => {
+  if (workshopBlocked.value) return
+  currentPage.value = page
+  loadMods()
+}
+
+const handleDownloadMod = async (mod: any) => {
+  if (workshopBlocked.value) {
+    message.warning(workshopRequirementMessage.value || t('workshop.installComponents'))
+    return
+  }
+  const modId = String(mod.publishedfileid || mod.id)
+  if (installedMods.value.has(modId)) {
+    message.info(t('workshop.modAlreadyInstalled'))
+    return
+  }
+  if (downloadingMods.value.has(modId)) {
+    message.info(t('workshop.modDownloading'))
+    return
+  }
+  if (mod.mod_type === 'unknown') {
+    if (confirm(t('workshop.confirmUnknownMod', { title: mod.title }))) {
+      await performDownload(mod, modId)
+    }
+    return
+  }
+  if (confirm(t('workshop.confirmDownload', { title: mod.title }))) {
+    await performDownload(mod, modId)
+  }
+}
+
+const performDownload = async (mod: any, modId: string) => {
+  try {
+    downloadingMods.value.add(modId)
+    downloadStates.value = {
+      ...downloadStates.value,
+      [modId]: {
+        id: modId,
+        pluginName: mod.title,
+        status: 'downloading',
+        progress: 0,
+        message: t('workshop.prepareDownload')
+      }
+    }
+    ensureRefreshTimer()
+    await downloadMod({
+      workshopId: modId,
+      title: mod.title,
+      previewUrl: mod.preview_url || mod.previewUrl,
+      description: mod.description,
+      author: mod.author
+    })
+    message.success(t('workshop.downloadStarted'))
+    await loadDownloadingMods()
+    await loadInstalledMods()
+  } catch (error: any) {
+    message.error(error.message || t('workshop.downloadFailed'))
+    downloadingMods.value.delete(modId)
+  }
+}
+
+const handleOpenInSteam = (mod: any) => {
+  const modId = mod.publishedfileid || mod.id
+  const url = `https://steamcommunity.com/sharedfiles/filedetails/?id=${modId}`
+  window.open(url, '_blank')
+}
+
+const previewFallback = '/terraria-logo.png'
+
+const getPreviewUrl = (mod: any) => mod.preview_url || mod.previewUrl || previewFallback
+
+const handleImageError = (e: Event) => {
+  const target = e.target as HTMLImageElement
+  if (target.dataset.fallback === 'true') return
+  target.dataset.fallback = 'true'
+  target.classList.add('object-contain', 'p-12')
+  target.src = previewFallback
+}
+
+const formatNumber = (num: number) => {
+  if (!num) return '0'
+  if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M'
+  if (num >= 1000) return (num / 1000).toFixed(1) + 'K'
+  return num.toString()
+}
+
+const formatScore = (score: number) => {
+  return Math.round(score * 100)
+}
+
+const getModTypeFilterMessage = () => {
+  const messages = {
+    server: t('workshop.filterServerMsg'),
+    both: t('workshop.filterBothMsg')
+  }
+  return messages[modTypeFilter.value as keyof typeof messages] || ''
+}
+
+const getButtonVariant = (mod: any) => {
+  const modId = getModId(mod)
+  if (installedMods.value.has(modId)) return 'outline'
+  if (downloadingMods.value.has(modId)) return 'default'
+  return 'default'
+}
+
+const getButtonText = (mod: any) => {
+  const modId = getModId(mod)
+  if (installedMods.value.has(modId)) return t('workshop.installed')
+  if (downloadingMods.value.has(modId)) {
+    const state = downloadStates.value[modId]
+    if (isIndeterminateState(state)) {
+      return t('workshop.processing')
+    }
+    if (state?.progress > 0) {
+      return `${state.progress}% 下载中`
+    }
+    return t('workshop.downloadingBtn')
+  }
+  return t('workshop.downloadMod')
+}
+
+const isButtonDisabled = (mod: any) => {
+  const modId = getModId(mod)
+  return installedMods.value.has(modId)
+}
+
+const getDownloadState = (mod: any) => {
+  const modId = getModId(mod)
+  const state = downloadStates.value[modId]
+  if (!state) return null
+  if (state.status === 'completed' && installedMods.value.has(modId)) {
+    return null
+  }
+  return state
+}
+
+const isIndeterminateState = (state?: ModDownloadState | null) => {
+  if (!state) return false
+  if (state.status === 'failed' || state.status === 'completed') return false
+
+  const message = state.message || ''
+  const hasRealPercent = /\d{1,3}%/.test(message)
+  return !hasRealPercent && state.progress <= 10
+}
+
+const getProgressLabel = (state?: ModDownloadState | null) => {
+  if (!state) return '0%'
+  if (isIndeterminateState(state)) return t('workshop.processingLabel')
+  return `${state.progress ?? 0}%`
+}
+
+let refreshTimer: any = null
+const startRefreshTimer = () => {
+  if (refreshTimer) {
+    return
+  }
+  refreshTimer = setInterval(() => {
+    if (document.hidden) {
+      return
+    }
+
+    void loadDownloadingMods()
+    void loadInstalledMods()
+  }, 1500) 
+}
+
+const stopRefreshTimer = () => {
+  if (refreshTimer) {
+    clearInterval(refreshTimer)
+    refreshTimer = null
+  }
+}
+
+const ensureRefreshTimer = () => {
+  if (!workshopBlocked.value && downloadingMods.value.size > 0) {
+    startRefreshTimer()
+  }
+}
+
+onMounted(() => {
+  ;(async () => {
+    await loadWorkshopRequirements()
+    if (!workshopBlocked.value) {
+      await Promise.all([loadMods(), loadInstalledMods(), loadDownloadingMods()])
+    }
+  })()
+})
+
+onUnmounted(() => {
+  stopRefreshTimer()
+})
+</script>
+
+<style scoped>
+.workshop-indeterminate-bar {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: rgba(153, 204, 255, 0.2);
+  margin-top: 4px;
+}
+
+.workshop-indeterminate-bar__inner {
+  position: absolute;
+  inset: 0 auto 0 -35%;
+  width: 35%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, rgba(153, 204, 255, 0.15) 0%, rgba(153, 204, 255, 0.9) 55%, rgba(153, 204, 255, 0.5) 100%);
+  animation: workshop-indeterminate-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes workshop-indeterminate-slide {
+  0% {
+    left: -35%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+</style>

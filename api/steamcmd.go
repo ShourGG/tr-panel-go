@@ -85,6 +85,71 @@ func getSteamCMDPaths() (string, string, string) {
 	return steamcmdDir, launcherPath, runtimePath
 }
 
+// getSteamCMDWorkshopContentDirs returns every place SteamCMD can legitimately
+// leave tModLoader Workshop content. SteamCMD's Linux default is $HOME/Steam,
+// not necessarily the panel-owned steamcmd directory.
+func getSteamCMDWorkshopContentDirs() []string {
+	steamcmdDir, _, _ := getSteamCMDPaths()
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		homeDir = ""
+	}
+	return steamCMDWorkshopContentDirsForRuntime(runtime.GOOS, steamcmdDir, homeDir)
+}
+
+func steamCMDWorkshopContentDirsForRuntime(goos, steamcmdDir, homeDir string) []string {
+	dirs := make([]string, 0, 7)
+	seen := make(map[string]struct{})
+	add := func(path string) {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return
+		}
+		path = filepath.Clean(path)
+		if _, exists := seen[path]; exists {
+			return
+		}
+		seen[path] = struct{}{}
+		dirs = append(dirs, path)
+	}
+	addContentDir := func(steamRoot string) {
+		add(filepath.Join(steamRoot, "steamapps", "workshop", "content", TMODLOADER_APPID))
+	}
+
+	addContentDir(steamcmdDir)
+	if goos == "windows" {
+		// Preserve the local Steam client locations the installer previously
+		// searched when SteamCMD's own directory did not contain the item.
+		addContentDir(filepath.FromSlash("C:/Program Files (x86)/Steam"))
+		addContentDir(filepath.FromSlash("D:/Steam"))
+		addContentDir(filepath.FromSlash("E:/Steam"))
+		return dirs
+	}
+
+	addContentDir("/root/Steam")
+	if homeDir != "" {
+		addContentDir(filepath.Join(homeDir, "Steam"))
+		addContentDir(filepath.Join(homeDir, ".steam", "steam"))
+	}
+	return dirs
+}
+
+func countSteamCMDDownloadedMods(workshopContentDirs []string) int {
+	workshopIDs := make(map[string]struct{})
+	for _, workshopContentDir := range workshopContentDirs {
+		entries, err := os.ReadDir(workshopContentDir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() && isValidWorkshopID(entry.Name()) {
+				workshopIDs[entry.Name()] = struct{}{}
+			}
+		}
+	}
+	return len(workshopIDs)
+}
+
 const steamCMDReadyMarkerName = ".ready"
 
 func getSteamCMDReadyMarkerPath() string {
@@ -98,16 +163,8 @@ func steamCMDReadyMarkerExists() bool {
 }
 
 func markSteamCMDReady() error {
-	markerPath := getSteamCMDReadyMarkerPath()
-	temporaryPath := markerPath + ".tmp"
-	if err := os.WriteFile(temporaryPath, []byte("SteamCMD initialization completed\n"), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(temporaryPath, markerPath); err != nil {
-		_ = os.Remove(temporaryPath)
-		return err
-	}
-	return nil
+	steamcmdDir, _, _ := getSteamCMDPaths()
+	return writeSteamCMDReadyMarkerAt(steamcmdDir)
 }
 
 func getSteamCMDState() (bool, bool, string, string, string) {
@@ -330,12 +387,7 @@ func GetSteamCMDStatus(c *gin.Context) {
 	} else {
 		status["deps_installed"] = true
 	}
-	workshopDir := filepath.Join(steamcmdDir, "steamapps", "workshop", "content", "1281930")
-	if entries, err := os.ReadDir(workshopDir); err == nil {
-		status["downloaded_mods"] = len(entries)
-	} else {
-		status["downloaded_mods"] = 0
-	}
+	status["downloaded_mods"] = countSteamCMDDownloadedMods(getSteamCMDWorkshopContentDirs())
 	c.JSON(http.StatusOK, models.SuccessResponse(status))
 }
 

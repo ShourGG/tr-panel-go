@@ -61,6 +61,12 @@ func NewTaskExecutor(
 	}
 }
 func (e *TaskExecutor) Execute(task *models.ScheduledTask) error {
+	if e == nil {
+		return fmt.Errorf("task executor is unavailable")
+	}
+	if task == nil {
+		return fmt.Errorf("task is nil")
+	}
 	log.Printf("[Executor] Executing task %d (%s) of type %s", task.ID, task.Name, task.Type)
 	var params map[string]interface{}
 	if err := json.Unmarshal([]byte(task.Params), &params); err != nil {
@@ -85,6 +91,9 @@ func (e *TaskExecutor) Execute(task *models.ScheduledTask) error {
 }
 func (e *TaskExecutor) executeBackup(params map[string]interface{}) error {
 	log.Println("[Executor] Executing backup task...")
+	if e == nil {
+		return fmt.Errorf("task executor is unavailable")
+	}
 	roomIDs, allRooms := normalizeBackupRoomIDs(params["roomIds"])
 	backupType := "full"
 	if bt, ok := params["backupType"].(string); ok {
@@ -96,6 +105,9 @@ func (e *TaskExecutor) executeBackup(params map[string]interface{}) error {
 	}
 	if allRooms || len(roomIDs) == 0 {
 		log.Println("[Executor] Backing up all rooms...")
+		if e.roomStorage == nil {
+			return fmt.Errorf("room storage is unavailable")
+		}
 		rooms, err := e.roomStorage.GetAll()
 		if err != nil {
 			return fmt.Errorf("failed to get rooms: %w", err)
@@ -103,6 +115,9 @@ func (e *TaskExecutor) executeBackup(params map[string]interface{}) error {
 		for _, room := range rooms {
 			roomIDs = append(roomIDs, room.ID)
 		}
+	}
+	if e.backupHandler == nil {
+		return fmt.Errorf("backup handler is unavailable")
 	}
 	for _, roomID := range roomIDs {
 		log.Printf("[Executor] Backing up room %d...", roomID)
@@ -179,6 +194,12 @@ func parseBackupRoomID(raw interface{}) (int, bool) {
 }
 func (e *TaskExecutor) executeRestart(params map[string]interface{}) error {
 	log.Println("[Executor] Executing restart task...")
+	if e == nil {
+		return fmt.Errorf("task executor is unavailable")
+	}
+	if e.restartHandler == nil {
+		return fmt.Errorf("restart handler is unavailable")
+	}
 	roomIDs, err := e.resolveTaskRoomIDs(params, false)
 	if err != nil {
 		return fmt.Errorf("%w for restart task", err)
@@ -194,6 +215,12 @@ func (e *TaskExecutor) executeRestart(params map[string]interface{}) error {
 }
 func (e *TaskExecutor) executeCleanupBackup(params map[string]interface{}) error {
 	log.Println("[Executor] Executing cleanup backup task...")
+	if e == nil {
+		return fmt.Errorf("task executor is unavailable")
+	}
+	if e.cleanupBackupHandler == nil {
+		return fmt.Errorf("cleanup backup handler is unavailable")
+	}
 	daysToKeep := 7
 	if days, ok := params["daysToKeep"].(float64); ok {
 		daysToKeep = int(days)
@@ -220,6 +247,12 @@ func (e *TaskExecutor) executeCleanupBackup(params map[string]interface{}) error
 }
 func (e *TaskExecutor) executeCleanupLog(params map[string]interface{}) error {
 	log.Println("[Executor] Executing cleanup log task...")
+	if e == nil {
+		return fmt.Errorf("task executor is unavailable")
+	}
+	if e.cleanupLogHandler == nil {
+		return fmt.Errorf("cleanup log handler is unavailable")
+	}
 	daysToKeep := 7
 	if days, ok := params["daysToKeep"].(float64); ok {
 		daysToKeep = int(days)
@@ -256,6 +289,12 @@ func (e *TaskExecutor) executeCleanupLog(params map[string]interface{}) error {
 }
 func (e *TaskExecutor) executeBroadcast(params map[string]interface{}) error {
 	log.Println("[Executor] Executing broadcast task...")
+	if e == nil {
+		return fmt.Errorf("task executor is unavailable")
+	}
+	if e.broadcastHandler == nil {
+		return fmt.Errorf("broadcast handler is unavailable")
+	}
 	message := ""
 	if msg, ok := params["message"].(string); ok {
 		message = msg
@@ -278,6 +317,12 @@ func (e *TaskExecutor) executeBroadcast(params map[string]interface{}) error {
 }
 func (e *TaskExecutor) executeCustomCommand(params map[string]interface{}) error {
 	log.Println("[Executor] Executing custom command task...")
+	if e == nil {
+		return fmt.Errorf("task executor is unavailable")
+	}
+	if e.customCommandHandler == nil {
+		return fmt.Errorf("custom command handler is unavailable")
+	}
 	command := ""
 	if cmd, ok := params["command"].(string); ok {
 		command = cmd
@@ -328,6 +373,9 @@ func normalizeTaskRoomSelection(params map[string]interface{}) taskRoomSelection
 }
 
 func (e *TaskExecutor) resolveTaskRoomIDs(params map[string]interface{}, allowLegacyZero bool) ([]int, error) {
+	if e == nil {
+		return nil, fmt.Errorf("task executor is unavailable")
+	}
 	selection := normalizeTaskRoomSelection(params)
 	if selection.all {
 		roomIDs, err := e.getAllRoomIDs()
@@ -346,6 +394,9 @@ func (e *TaskExecutor) resolveTaskRoomIDs(params map[string]interface{}, allowLe
 }
 
 func (e *TaskExecutor) getAllRoomIDs() ([]int, error) {
+	if e == nil || e.roomStorage == nil {
+		return nil, fmt.Errorf("room storage is unavailable")
+	}
 	rooms, err := e.roomStorage.GetAll()
 	if err != nil {
 		return nil, err

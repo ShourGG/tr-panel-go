@@ -1,0 +1,1 @@
+function t(t){if("undefined"==typeof window)return t;const o=`${"https:"===window.location.protocol?"wss:":"ws:"}//${window.location.host}`,s=t.startsWith("ws://")||t.startsWith("wss://")?t:`${t.startsWith("/")?"":"/"}${t}`,n=new URL(s,o),e=localStorage.getItem("token")?.trim();return e&&n.searchParams.set("token",e),n.toString()}export{t};

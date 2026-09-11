@@ -38,5 +38,5 @@ type PluginUploadRequest struct {
 	RoomID int `json:"roomId" binding:"required"`
 }
 type PluginToggleRequest struct {
-	Enabled bool `json:"enabled" binding:"required"`
+	Enabled *bool `json:"enabled" binding:"required"`
 }

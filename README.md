@@ -64,26 +64,29 @@ curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh &
 发布后可以直接执行下面一条命令。它会下载指定版本、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机 HTTP 检查后再报告成功：
 
 ```bash
-rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://ghfast.top/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.1-dev.23
+rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://ghfast.top/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.1-dev.24
 ```
 
 如果使用 GitHub 直连较慢，把 `--version` 后的标签换成已发布的版本即可；不要把 `80`、`443` 或已被其他程序占用的 `7500` 当作面板端口。
 
 ### 本地构建与发布
 
-仓库保存 Go 后端和已构建的嵌入前端；前端源码在配套前端工作区时，通过 `-FrontendDir` 指定它。构建脚本会运行 Go 全量测试、前端类型检查和 Vite 构建，将前端同步到 `web/dist`，再生成 Linux `amd64` 单文件和 `SHA256SUMS`：
+仓库同时保存 Go 后端和可编辑的 `frontend/` 源码。 `web/dist` 是 Go 二进制实际嵌入的目录，`frontend/dist` 是同一产物的镜像；两者都是生成文件，不能手工修改。 `tools/build-release.ps1` 会在临时目录构建前端，逐文件校验后以带回滚副本的方式同步两份 dist，再生成 Linux `amd64` 单文件、`SHA256SUMS` 和构建清单。
+
+每个新版本必须先把 `frontend/package.json` 的 `version` 改成同一个版本号。不要复用已发布的 `v1.5.1-dev.23` 标签。完整的本地测试、构建、提交与 GitHub 发布顺序如下：
 
 ```powershell
-.\tools\build-release.ps1 `
-  -Version v1.5.1-dev.23 `
-  -FrontendDir 'D:\path\to\frontend'
+$version = '1.5.1-dev.24'
+# 先将 frontend/package.json 中的 version 改为 $version
+.\tools\build-release.ps1 -Version "v$version"
 git add .
-git commit -m "feat: add unified room console commands"
-git push origin main
-.\tools\publish-release.ps1 -Version v1.5.1-dev.23
+git commit -m "release: v$version"
+git tag "v$version"
+git push origin main --tags
+.\tools\publish-release.ps1 -Version "v$version"
 ```
 
-`publish-release.ps1` 使用本机已登录的 GitHub CLI 创建 prerelease，并上传 `terraria-panel` 与校验文件。稳定版发布时加上 `-Stable`。
+构建脚本固定执行 `go test -count=1 ./...`、`go vet ./...`、`git diff --check`、`npm ci`、前端路由合同测试、完整 `npm audit`、Vite 生产构建、双 dist 哈希校验和 ELF 校验。 `publish-release.ps1` 只接受工作树干净、已推送且指向当前 `HEAD` 的新标签；它拒绝覆盖已有 GitHub Release，并上传 `terraria-panel`、`SHA256SUMS` 与 `build-manifest.json`。稳定版发布时加上 `-Stable`。
 
 ---
 

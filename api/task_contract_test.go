@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"terraria-panel/models"
+	"terraria-panel/scheduler"
 
 	"github.com/gin-gonic/gin"
 )
@@ -24,6 +26,16 @@ type fakeTaskStorage struct {
 	getByIDCalls int
 	createCalls  int
 	updateCalls  int
+	deleteCalls  int
+}
+
+func TestTaskExecutionErrorStatusMapsInProgressToConflict(t *testing.T) {
+	if got := taskExecutionErrorStatus(scheduler.ErrTaskExecutionInProgress); got != http.StatusConflict {
+		t.Fatalf("in-progress status=%d, want %d", got, http.StatusConflict)
+	}
+	if got := taskExecutionErrorStatus(errors.New("storage unavailable")); got != http.StatusInternalServerError {
+		t.Fatalf("generic execution status=%d, want %d", got, http.StatusInternalServerError)
+	}
 }
 
 func (f *fakeTaskStorage) GetAll() ([]models.ScheduledTask, error) {
@@ -64,10 +76,15 @@ func (f *fakeTaskStorage) Update(task *models.ScheduledTask) error {
 }
 
 func (f *fakeTaskStorage) Delete(id int) error {
+	f.deleteCalls++
 	return nil
 }
 
 func (f *fakeTaskStorage) CreateLog(log *models.TaskExecutionLog) error {
+	return nil
+}
+
+func (f *fakeTaskStorage) UpdateLog(log *models.TaskExecutionLog) error {
 	return nil
 }
 
@@ -116,6 +133,27 @@ func TestCreateTaskRejectsInvalidType(t *testing.T) {
 	}
 }
 
+func TestCreateTaskRejectsInvalidCronBeforeStorage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	storage := &fakeTaskStorage{}
+	restoreTaskGlobals(t, storage)
+
+	router := gin.New()
+	router.POST("/tasks", CreateTask)
+
+	response := performTaskRequest(t, router, http.MethodPost, "/tasks", map[string]any{
+		"name":           "nightly",
+		"type":           "backup",
+		"cronExpression": "61 0 * * *",
+	})
+
+	assertTaskErrorResponse(t, response, http.StatusBadRequest, "Cron")
+	if storage.createCalls != 0 {
+		t.Fatalf("CreateTask should reject invalid cron before storage, createCalls=%d", storage.createCalls)
+	}
+}
+
 func TestUpdateTaskRejectsInvalidTypeBeforeUpdate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -142,6 +180,32 @@ func TestUpdateTaskRejectsInvalidTypeBeforeUpdate(t *testing.T) {
 	}
 	if storage.updateCalls != 0 {
 		t.Fatalf("UpdateTask should not persist invalid task types, updateCalls=%d", storage.updateCalls)
+	}
+}
+
+func TestUpdateTaskRejectsInvalidCronBeforeUpdate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	storage := &fakeTaskStorage{
+		getByIDTask: &models.ScheduledTask{
+			ID:             42,
+			Name:           "nightly",
+			Type:           "backup",
+			CronExpression: "0 0 * * *",
+		},
+	}
+	restoreTaskGlobals(t, storage)
+
+	router := gin.New()
+	router.PUT("/tasks/:id", UpdateTask)
+
+	response := performTaskRequest(t, router, http.MethodPut, "/tasks/42", map[string]any{
+		"cronExpression": "0 61 * * *",
+	})
+
+	assertTaskErrorResponse(t, response, http.StatusBadRequest, "Cron")
+	if storage.updateCalls != 0 {
+		t.Fatalf("UpdateTask should reject invalid cron before persistence, updateCalls=%d", storage.updateCalls)
 	}
 }
 

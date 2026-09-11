@@ -1,18 +1,21 @@
 package api
+
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/gin-gonic/gin"
 	"log"
 	"net/http"
 	"strconv"
 	"terraria-panel/models"
 	"terraria-panel/scheduler"
 	"terraria-panel/storage"
-	"github.com/gin-gonic/gin"
 )
+
 var (
-	taskStorage storage.TaskStorage
-	taskScheduler *scheduler.Scheduler
+	taskStorage      storage.TaskStorage
+	taskScheduler    *scheduler.Scheduler
 	allowedTaskTypes = map[string]struct{}{
 		"backup":         {},
 		"restart":        {},
@@ -71,6 +74,10 @@ func CreateTask(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的任务类型"))
 		return
 	}
+	if err := scheduler.ValidateCronExpression(req.CronExpression); err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("Cron 表达式无效: "+err.Error()))
+		return
+	}
 	paramsJSON, err := json.Marshal(req.Params)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("参数格式错误"))
@@ -96,6 +103,9 @@ func CreateTask(c *gin.Context) {
 	if task.Enabled {
 		if err := taskScheduler.AddTask(task); err != nil {
 			log.Printf("[Task API] Failed to add task to scheduler: %v", err)
+			if deleteErr := taskStorage.Delete(task.ID); deleteErr != nil {
+				log.Printf("[Task API] Failed to rollback task %d after scheduler rejection: %v", task.ID, deleteErr)
+			}
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("添加任务到调度器失败: "+err.Error()))
 			return
 		}
@@ -137,6 +147,10 @@ func UpdateTask(c *gin.Context) {
 		task.Type = req.Type
 	}
 	if req.CronExpression != "" {
+		if err := scheduler.ValidateCronExpression(req.CronExpression); err != nil {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse("Cron 表达式无效: "+err.Error()))
+			return
+		}
 		task.CronExpression = req.CronExpression
 	}
 	if req.Params != nil {
@@ -233,11 +247,18 @@ func ExecuteTask(c *gin.Context) {
 	}
 	if err := taskScheduler.ExecuteTaskNow(id); err != nil {
 		log.Printf("[Task API] Failed to execute task: %v", err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("执行任务失败: "+err.Error()))
+		c.JSON(taskExecutionErrorStatus(err), models.ErrorResponse("执行任务失败: "+err.Error()))
 		return
 	}
 	log.Printf("[Task API] Task execution triggered: %d", id)
 	c.JSON(http.StatusOK, models.MessageResponse("任务已触发执行"))
+}
+
+func taskExecutionErrorStatus(err error) int {
+	if errors.Is(err, scheduler.ErrTaskExecutionInProgress) {
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
 }
 func GetTaskLogs(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))

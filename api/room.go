@@ -3,14 +3,15 @@ package api
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/gin-gonic/gin"
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -18,12 +19,18 @@ import (
 	"terraria-panel/config"
 	"terraria-panel/db"
 	"terraria-panel/models"
+	"terraria-panel/roomcoord"
 	"terraria-panel/storage"
 	"terraria-panel/utils"
 	"time"
 )
 
 var roomStorage storage.RoomStorage
+
+// startRoomProcess is replaceable in contract tests so storage-failure
+// rollback can be exercised with a controlled child process. Production uses
+// the lease-aware registry implementation directly.
+var startRoomProcess = utils.StartProcess
 
 func SetRoomStorage(s storage.RoomStorage) {
 	roomStorage = s
@@ -160,7 +167,12 @@ func ImportWorld(c *gin.Context) {
 }
 
 func GetRooms(c *gin.Context) {
-	rooms, err := roomStorage.GetAll()
+	roomStore := roomStorage
+	if roomStore == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("房间存储未初始化"))
+		return
+	}
+	rooms, err := roomStore.GetAll()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取房间列表失败: "+err.Error()))
 		return
@@ -210,6 +222,11 @@ func getRoomOnlinePlayerCounts() (map[int]int, error) {
 	return counts, nil
 }
 func CreateRoom(c *gin.Context) {
+	roomStore := roomStorage
+	if roomStore == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("房间存储未初始化"))
+		return
+	}
 	var room models.Room
 	if err := c.ShouldBindJSON(&room); err != nil {
 		fmt.Printf("[DEBUG] 创建房间参数绑定失败: %v\n", err)
@@ -221,9 +238,31 @@ func CreateRoom(c *gin.Context) {
 	room.WorldFile = normalizeRoomWorldFile(room.ServerType, room.WorldFile)
 	room.Status = "stopped"
 	room.PID = 0
-	if err := roomStorage.Create(&room); err != nil {
+	if err := roomStore.Create(&room); err != nil {
 		fmt.Printf("[DEBUG] 数据库创建失败: %v\n", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建失败: "+err.Error()))
+		return
+	}
+	// A database implementation may reuse a numeric ID after deletion. Never
+	// let a stopped generation's in-memory finalization decision leak into the
+	// newly created room.
+	if err := forgetRuntimeFinalization(room.ID); err != nil {
+		// The room row is already committed, but a stale finalization marker could
+		// still be loaded if this process restarts. Report the committed resource
+		// together with an explicit retryable state instead of claiming a clean
+		// creation.
+		log.Printf("[WARN] 房间 %d 已创建，但旧 runtime marker 清理失败: %v", room.ID, err)
+		c.JSON(http.StatusAccepted, gin.H{
+			"success":        false,
+			"status":         "pending",
+			"code":           "ROOM_RUNTIME_FINALIZATION_CLEANUP_PENDING",
+			"message":        "房间已创建，但旧运行收尾 marker 清理仍待重试",
+			"roomId":         room.ID,
+			"retryable":      true,
+			"cleanupPending": true,
+			"cleanupErr":     err.Error(),
+			"data":           room,
+		})
 		return
 	}
 	fmt.Printf("[DEBUG] 房间创建成功: ID=%d\n", room.ID)
@@ -246,12 +285,19 @@ func UpdateRoom(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的房间ID"))
 		return
 	}
+	roomStore := roomStorage
+	if roomStore == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("房间存储未初始化"))
+		return
+	}
+	unlock := lockRoomMutation(id)
+	defer unlock()
 	var req updateRoomRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("参数错误"))
 		return
 	}
-	existingRoom, err := roomStorage.GetByID(id)
+	existingRoom, err := roomStore.GetByID(id)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取房间失败: "+err.Error()))
 		return
@@ -296,7 +342,7 @@ func UpdateRoom(c *gin.Context) {
 		updatedRoom.Seed = *req.Seed
 	}
 	updatedRoom.WorldFile = normalizeRoomWorldFile(updatedRoom.ServerType, updatedRoom.WorldFile)
-	if err := roomStorage.Update(&updatedRoom); err != nil {
+	if err := roomStore.Update(&updatedRoom); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("更新失败: "+err.Error()))
 		return
 	}
@@ -304,12 +350,7 @@ func UpdateRoom(c *gin.Context) {
 }
 
 func removeGeneratedRoomConfigs(roomID int) {
-	configDir := filepath.Join(config.DataDir, "configs")
-	paths := []string{
-		filepath.Join(configDir, fmt.Sprintf("room-%d-config.txt", roomID)),
-		filepath.Join(configDir, fmt.Sprintf("room-%d-tshock.properties", roomID)),
-	}
-	for _, path := range paths {
+	for _, path := range generatedRoomConfigPaths(roomID) {
 		if err := os.Remove(path); err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -328,42 +369,305 @@ func DeleteRoom(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的房间ID"))
 		return
 	}
-	room, err := roomStorage.GetByID(id)
+	// Stop any generation-bound log reader before reserving the lifecycle
+	// writer. The watcher may be waiting for the room mutation lock; waiting
+	// for it here would invert the coordinator order and can deadlock DELETE.
+	cancelAdminTokenWatcherAndWait(id, adminTokenWatcherQuiesceTimeout)
+	// Capture the configured store for the whole transaction.  Besides making
+	// the identity stable across asynchronous lifecycle work, this prevents a
+	// concurrent test/hot-reload replacement from turning a later method call
+	// into a nil-interface panic.
+	roomStore := roomStorage
+	if roomStore == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("房间存储未初始化"))
+		return
+	}
+	// Lock order is namespace -> room lifecycle everywhere. Holding the shared
+	// namespace for the complete DELETE prevents another panel's startup scan
+	// from treating the not-yet-journaled payload or a manifest temp file as an
+	// orphan while this transaction is being made durable.
+	deletionNamespaceUnlock, namespaceErr := lockRoomDeletionNamespace()
+	if namespaceErr != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "ROOM_DELETE_LOCK_FAILED",
+			"message": namespaceErr.Error(),
+		})
+		return
+	}
+	defer deletionNamespaceUnlock()
+	// Namespace is already held, so use the recovery-only lifecycle entry point
+	// that skips the normal pending-journal callback. DELETE reconciles its own
+	// earlier journals below while preserving namespace -> room lock order.
+	unlock, lifecycleErr := roomcoord.AcquireLifecycleForRecovery(id)
+	if lifecycleErr != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "ROOM_DELETE_LOCK_FAILED",
+			"message": lifecycleErr.Error(),
+		})
+		return
+	}
+	defer unlock()
+	room, err := roomStore.GetByID(id)
 	if err != nil {
 		log.Printf("[ERROR] 获取房间信息失败: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("获取房间信息失败: "+err.Error()))
 		return
 	}
 	if room == nil {
+		// A room row may have been removed by an earlier committed DELETE while
+		// its in-memory runtime finalization marker still exists.  Do not let a
+		// later reuse of the numeric room ID inherit that stale decision.
+		if cleanupErr := forgetRuntimeFinalization(id); cleanupErr != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success":        false,
+				"code":           "ROOM_RUNTIME_FINALIZATION_CLEANUP_PENDING",
+				"message":        "房间不存在，但旧运行收尾 marker 清理失败，请重试",
+				"roomId":         id,
+				"retryable":      true,
+				"cleanupPending": true,
+				"cleanupErr":     cleanupErr.Error(),
+			})
+			return
+		}
 		c.JSON(http.StatusNotFound, models.ErrorResponse("房间不存在"))
+		return
+	}
+	if _, guardErr := guardUnregisteredRoomProcess(room); guardErr != nil {
+		if respondUnregisteredRoomProcess(c, guardErr) {
+			return
+		}
+		c.JSON(http.StatusConflict, models.ErrorResponse(guardErr.Error()))
+		return
+	}
+	// The persisted PID probe and the registry lookup are separate operations.
+	// Keep the inspected object so shutdown can verify the same identity again;
+	// looking it up by room ID after this point would be vulnerable to a
+	// naturally-exited process being replaced before StopProcess runs.
+	registeredProcess, _, registryErr := inspectRoomRegistryProcess(room)
+	if registryErr != nil {
+		if respondUnregisteredRoomProcess(c, registryErr) {
+			return
+		}
+		c.JSON(http.StatusConflict, models.ErrorResponse(registryErr.Error()))
 		return
 	}
 	log.Printf("[INFO] 开始删除房间: ID=%d, Name=%s, Type=%s, World=%s",
 		room.ID, room.Name, room.ServerType, room.WorldFile)
-	if p, exists := utils.GetProcess(id); exists && p.IsRunning() {
-		log.Printf("[INFO] 停止房间进程: PID=%d", p.GetPID())
-		utils.StopProcess(id)
+	if registeredProcess != nil {
+		if registeredProcess.IsRunning() {
+			log.Printf("[INFO] 停止房间进程: PID=%d", registeredProcess.GetPID())
+		} else {
+			log.Printf("[INFO] 清理已退出的房间进程记录: PID=%d", registeredProcess.GetPID())
+		}
+		if err := stopInspectedRoomProcess(id, registeredProcess); err != nil {
+			log.Printf("[ERROR] 停止房间进程失败: %v", err)
+			if respondRoomProcessIdentityChanged(c, id, registeredProcess, err) {
+				return
+			}
+			c.JSON(http.StatusConflict, models.ErrorResponse("停止房间进程失败: "+err.Error()))
+			return
+		}
 	}
 	clearRoomPreparing(id)
-	finalizeRoomPlayerActivity(id)
-	roomDir := filepath.Join(config.DataDir, "rooms", fmt.Sprintf("room-%d", room.ID))
-	if err := os.RemoveAll(roomDir); err != nil {
-		log.Printf("[ERROR] 删除房间目录失败: %v", err)
-	} else {
-		log.Printf("[INFO] 房间目录已删除: %s", roomDir)
+	if err := persistRoomStoppedStateForStore(roomStore, room); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "ROOM_DELETE_STATUS_UPDATE_FAILED",
+			"message": "服务器已停止，但无法保存停止状态，请重试删除",
+		})
+		return
 	}
-	logFile := config.RoomLogFile(room.ID)
-	if err := os.Remove(logFile); err == nil {
-		log.Printf("[INFO] 日志文件已删除: %s", logFile)
+	if err := finalizeRoomPlayerActivityOnce(id, 0); err != nil {
+		log.Printf("[ERROR] 房间 %d 玩家会话收尾失败: %v", id, err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "ROOM_DELETE_PLAYER_FINALIZE_FAILED",
+			"message": "服务器已停止，但玩家会话收尾失败，请重试删除",
+		})
+		return
 	}
-	removeGeneratedRoomConfigs(room.ID)
-	if err := roomStorage.Delete(id); err != nil {
-		log.Printf("[ERROR] 删除房间记录失败: %v", err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除失败: "+err.Error()))
+	previousDeletion, previousRollback, reconcileErr := reconcileExistingRoomDeletionTransactions(id)
+	if reconcileErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"code":    "ROOM_DELETE_RECOVERY_REQUIRED",
+			"message": "无法核验已有房间删除事务，请保留隔离目录并人工检查",
+		})
+		return
+	}
+	if previousDeletion != nil {
+		if previousRollback.RestoreError != nil || previousRollback.JournalError != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"success": false,
+				"code":    "ROOM_DELETE_RECOVERY_REQUIRED",
+				"message": "已有房间删除事务自动恢复不完整，请保留事务清单并人工检查",
+				"data":    roomDeletionTrace(previousDeletion),
+			})
+			return
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success":        false,
+			"code":           "ROOM_DELETE_PREVIOUS_CLEANUP_PENDING",
+			"message":        "已有房间删除事务的数据已恢复，但事务垃圾仍待清理",
+			"cleanupPending": true,
+			"retryable":      true,
+			"data":           roomDeletionTrace(previousDeletion),
+		})
+		return
+	}
+
+	deletion, err := newRoomDeletionTransactionLocked(id)
+	if err != nil {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "code": "ROOM_DELETE_STAGE_FAILED", "message": err.Error()})
+		return
+	}
+	if err := stageRoomDeletionArtifacts(deletion, id); err != nil {
+		rollback := deletion.rollback()
+		if rollback.RestoreError != nil || rollback.JournalError != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"success": false,
+				"code":    "ROOM_DELETE_RECOVERY_REQUIRED",
+				"message": "删除准备失败且房间数据自动恢复不完整，请保留事务清单并人工检查",
+				"data":    roomDeletionTrace(deletion),
+			})
+			return
+		}
+		if rollback.CleanupError != nil {
+			c.JSON(http.StatusConflict, gin.H{
+				"success":        false,
+				"code":           "ROOM_DELETE_STAGE_FAILED_CLEANUP_PENDING",
+				"message":        "删除准备失败，房间数据已恢复，但删除事务垃圾仍待清理",
+				"cleanupPending": true,
+				"retryable":      true,
+				"data":           roomDeletionTrace(deletion),
+			})
+			return
+		}
+		c.JSON(http.StatusConflict, gin.H{"success": false, "code": "ROOM_DELETE_STAGE_FAILED", "message": err.Error()})
+		return
+	}
+	deleteErr := roomStore.Delete(id)
+	remainingRoom, stateErr := roomStore.GetByID(id)
+	if stateErr != nil {
+		log.Printf("[ERROR] 删除房间记录后无法确认数据库状态: deleteErr=%v stateErr=%v", deleteErr, stateErr)
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success":   false,
+			"code":      "ROOM_DELETE_STATE_UNKNOWN",
+			"message":   "无法确认房间数据库删除状态，已保留事务清单，重启后会先自动恢复",
+			"retryable": true,
+			"data":      roomDeletionTrace(deletion),
+		})
+		return
+	}
+	if remainingRoom != nil {
+		if deleteErr == nil {
+			deleteErr = errors.New("房间删除操作返回成功但数据库记录仍存在")
+		}
+		log.Printf("[ERROR] 删除房间记录失败: %v", deleteErr)
+		rollback := deletion.rollback()
+		if rollback.RestoreError != nil || rollback.JournalError != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"success": false,
+				"code":    "ROOM_DELETE_RECOVERY_REQUIRED",
+				"message": "数据库删除失败且房间数据自动恢复不完整，请保留事务清单并人工检查",
+				"data":    roomDeletionTrace(deletion),
+			})
+			return
+		}
+		if rollback.CleanupError != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success":        false,
+				"code":           "ROOM_DELETE_DATABASE_FAILED_CLEANUP_PENDING",
+				"message":        "数据库删除失败，房间数据已恢复，但删除事务垃圾仍待清理",
+				"cleanupPending": true,
+				"retryable":      true,
+				"data":           roomDeletionTrace(deletion),
+			})
+			return
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success":   false,
+			"code":      "ROOM_DELETE_DATABASE_FAILED",
+			"message":   "数据库删除失败，房间文件已恢复，请重试",
+			"retryable": true,
+		})
+		return
+	}
+	if deleteErr != nil {
+		log.Printf("[WARN] 房间删除返回错误但数据库已确认记录不存在，按已提交删除继续清理: %v", deleteErr)
+	}
+	if err := deletion.markDBCommitted(); err != nil {
+		log.Printf("[WARN] 房间记录已删除，但无法记录清理阶段，保留事务供启动恢复: %s: %v", deletion.manifestPath, err)
+		// The database deletion is committed even when the journal update is
+		// temporarily unavailable. The old room generation must not remain
+		// addressable through the in-memory finalization marker.
+		markerErr := forgetRuntimeFinalization(id)
+		payload := gin.H{
+			"success":        false,
+			"status":         "pending",
+			"code":           "ROOM_DELETE_CLEANUP_PENDING",
+			"message":        "房间数据库记录已删除，私有文件清理将在启动恢复阶段继续",
+			"cleanupPending": true,
+			"retryable":      true,
+			"data":           roomDeletionTrace(deletion),
+		}
+		if markerErr != nil {
+			log.Printf("[WARN] 房间 %d runtime marker 清理也失败，将继续保持 pending: %v", id, markerErr)
+			payload["runtimeFinalizationCleanupPending"] = true
+			payload["runtimeFinalizationCleanupErr"] = markerErr.Error()
+		}
+		c.JSON(http.StatusAccepted, payload)
+		return
+	}
+	// The room row is gone. Quarantine purge may still be retried, but no
+	// runtime reconciliation for this room can legitimately use the marker.
+	markerErr := forgetRuntimeFinalization(id)
+	if markerErr != nil {
+		log.Printf("[WARN] 房间 %d 已删除，但 runtime marker 清理失败，将保持 cleanup pending: %v", id, markerErr)
+	}
+	if purgeErr := deletion.purge(); purgeErr != nil {
+		log.Printf("[WARN] 房间记录已删除，但隔离 payload 清理失败，启动恢复会重试: journal=%s quarantine=%s error=%v", deletion.manifestPath, deletion.quarantine, purgeErr)
+		payload := gin.H{
+			"success":        false,
+			"status":         "pending",
+			"code":           "ROOM_DELETE_CLEANUP_PENDING",
+			"message":        "房间数据库记录已删除，私有文件清理仍在等待重试",
+			"cleanupPending": true,
+			"retryable":      true,
+			"data":           roomDeletionTrace(deletion),
+		}
+		if markerErr != nil {
+			payload["runtimeFinalizationCleanupPending"] = true
+			payload["runtimeFinalizationCleanupErr"] = markerErr.Error()
+		}
+		c.JSON(http.StatusAccepted, payload)
+		return
+	}
+	if markerErr != nil {
+		c.JSON(http.StatusAccepted, gin.H{
+			"success":                           false,
+			"status":                            "pending",
+			"code":                              "ROOM_DELETE_CLEANUP_PENDING",
+			"message":                           "房间数据库和文件已删除，但运行收尾 marker 清理仍待重试",
+			"cleanupPending":                    true,
+			"runtimeFinalizationCleanupPending": true,
+			"runtimeFinalizationCleanupErr":     markerErr.Error(),
+			"retryable":                         true,
+		})
 		return
 	}
 	log.Printf("[INFO] 房间删除成功: ID=%d", id)
 	c.JSON(http.StatusOK, models.MessageResponse("房间删除成功"))
+}
+
+func roomDeletionTrace(deletion *roomDeletionTransaction) gin.H {
+	return gin.H{
+		"transactionId": deletion.id,
+		"journal":       deletion.manifestPath,
+		"quarantine":    deletion.quarantine,
+	}
 }
 func copyWorldFileFromSource(worldFileName string, targetPath string, serverType string) bool {
 	var worldExt string
@@ -525,9 +829,15 @@ func StartRoom(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的房间ID"))
 		return
 	}
-	if p, exists := utils.GetProcess(id); exists && p.IsRunning() {
-		log.Printf("[WARN] 启动房间 %d 失败 - 房间已在运行中 (PID: %d)", id, p.GetPID())
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("房间已在运行中"))
+	cancelAdminTokenWatcherAndWait(id, adminTokenWatcherQuiesceTimeout)
+	unlock := lockRoomLifecycle(id)
+	defer unlock()
+	startRoomUnlocked(c, id)
+}
+
+func startRoomUnlocked(c *gin.Context, id int) {
+	if roomStorage == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("房间存储未初始化"))
 		return
 	}
 	room, err := roomStorage.GetByID(id)
@@ -539,6 +849,60 @@ func StartRoom(c *gin.Context) {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("房间不存在"))
 		return
 	}
+	persistedState, guardErr := guardUnregisteredRoomProcess(room)
+	if guardErr != nil {
+		if respondUnregisteredRoomProcess(c, guardErr) {
+			return
+		}
+		c.JSON(http.StatusConflict, models.ErrorResponse(guardErr.Error()))
+		return
+	}
+	// Do not short-circuit on an arbitrary live registry entry before checking
+	// the persisted room identity.  A stale database PID must produce the same
+	// reconciliation response as DELETE/STOP/RESTART, while an exact matching
+	// live generation remains the ordinary "already running" case.
+	registeredProcess, processRunning, registryErr := inspectRoomRegistryProcess(room)
+	if registryErr != nil {
+		if respondUnregisteredRoomProcess(c, registryErr) {
+			return
+		}
+		c.JSON(http.StatusConflict, models.ErrorResponse(registryErr.Error()))
+		return
+	}
+	if processRunning && registeredProcess != nil {
+		log.Printf("[WARN] 启动房间 %d 失败 - 房间已在运行中 (PID: %d)", id, registeredProcess.GetPID())
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("房间已在运行中"))
+		return
+	}
+	if err := normalizeUnregisteredDeadRoom(room, persistedState); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "ROOM_PROCESS_RECONCILIATION_FAILED",
+			"message": err.Error(),
+		})
+		return
+	}
+	// Clear the previous generation's finalization receipt before launching a
+	// new process. Starting first would leave an immediate-exit generation able
+	// to inherit a stale receipt when the numeric PID is reused.
+	if err := forgetRuntimeFinalization(id); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success":        false,
+			"code":           "ROOM_RUNTIME_FINALIZATION_CLEANUP_PENDING",
+			"message":        "旧运行收尾 marker 清理失败，暂不启动新进程，请重试",
+			"roomId":         id,
+			"retryable":      true,
+			"cleanupPending": true,
+			"cleanupErr":     err.Error(),
+		})
+		return
+	}
+	// Keep the pre-start persisted identity for the conditional publication
+	// below. A concurrent writer must not be overwritten by a newly launched
+	// process merely because the numeric room ID is the same.
+	expectedPersistedStatus := room.Status
+	expectedPersistedPID := room.PID
+	expectedPersistedGeneration := room.ProcessGeneration
 	roomDir := filepath.Join(config.DataDir, "rooms", fmt.Sprintf("room-%d", room.ID))
 	if err := os.MkdirAll(roomDir, 0755); err != nil {
 		log.Printf("[ERROR] 创建房间目录失败: %v", err)
@@ -558,21 +922,23 @@ func StartRoom(c *gin.Context) {
 	}
 	worldPath := filepath.Join(roomDir, room.WorldFile)
 	worldExists := false
-	if _, err := os.Stat(worldPath); err == nil {
-		worldExists = true
-		log.Printf("[INFO] 使用已有世界文件: %s", worldPath)
-	} else {
-		log.Printf("[INFO] 世界文件不存在，尝试查找源文件...")
-		if copyWorldFileFromSource(room.WorldFile, worldPath, room.ServerType) {
+	if room.ServerType != "tmodloader" {
+		if _, err := os.Stat(worldPath); err == nil {
 			worldExists = true
-			log.Printf("[INFO] 已从源位置复制世界文件")
+			log.Printf("[INFO] 使用已有世界文件: %s", worldPath)
 		} else {
-			migrateOldWorldFile(room, roomDir, worldPath, worldExt)
-			if _, err := os.Stat(worldPath); err == nil {
+			log.Printf("[INFO] 世界文件不存在，尝试查找源文件...")
+			if copyWorldFileFromSource(room.WorldFile, worldPath, room.ServerType) {
 				worldExists = true
-				log.Printf("[INFO] 已从旧位置迁移世界文件")
+				log.Printf("[INFO] 已从源位置复制世界文件")
 			} else {
-				log.Printf("[INFO] 未找到源文件，首次启动将自动创建: %s", worldPath)
+				migrateOldWorldFile(room, roomDir, worldPath, worldExt)
+				if _, err := os.Stat(worldPath); err == nil {
+					worldExists = true
+					log.Printf("[INFO] 已从旧位置迁移世界文件")
+				} else {
+					log.Printf("[INFO] 未找到源文件，首次启动将自动创建: %s", worldPath)
+				}
 			}
 		}
 	}
@@ -593,137 +959,27 @@ func StartRoom(c *gin.Context) {
 			log.Printf("[WARN] 无法设置文件权限: %v", err)
 		}
 		tmlSaveDir := roomDir
-		worldsSubDir := filepath.Join(tmlSaveDir, "Worlds")
-		os.MkdirAll(worldsSubDir, 0755)
-		userWorldPath := filepath.Join(worldsSubDir, room.WorldFile)
-		defaultWorldPath := filepath.Join(worldsSubDir, "World.twld")
 		log.Printf("[INFO] tModLoader 保存目录: %s", tmlSaveDir)
-		log.Printf("[INFO] 用户指定的世界路径: %s", userWorldPath)
-		log.Printf("[INFO] tModLoader 默认世界路径: %s", defaultWorldPath)
-		worldExists = false
-		actualWorldPath := userWorldPath
-		if stat, err := os.Stat(userWorldPath); err == nil {
-			actualWorldPath = userWorldPath
-			log.Printf("[INFO] 找到用户指定的世界文件: %s", userWorldPath)
-			isCorrupted := false
-			if stat.Size() < 10*1024 {
-				log.Printf("[WARN] 世界文件大小异常（%d bytes），可能损坏", stat.Size())
-				isCorrupted = true
-			}
-			if !isCorrupted {
-				vanillaWorldPath := strings.Replace(actualWorldPath, ".twld", ".wld", 1)
-				if vanillaStat, err := os.Stat(vanillaWorldPath); err == nil {
-					if vanillaStat.Size() > stat.Size()*10 {
-						log.Printf("[WARN] 检测到 vanilla 世界文件 (%d bytes) 远大于 tModLoader 世界文件 (%d bytes)",
-							vanillaStat.Size(), stat.Size())
-						log.Printf("[WARN] 这说明 tModLoader 世界文件可能损坏或转换不完整")
-						isCorrupted = true
-					}
-				}
-			}
-			if isCorrupted {
-				log.Printf("[WARN] 世界文件损坏，尝试从备份恢复")
-				backupRestored := false
-				backupFiles := []string{
-					actualWorldPath + ".bak",
-					actualWorldPath + ".backup",
-					actualWorldPath + ".twld.bak",
-				}
-				for _, backupPath := range backupFiles {
-					if backupStat, err := os.Stat(backupPath); err == nil {
-						if backupStat.Size() >= 10*1024 {
-							log.Printf("[INFO] 发现有效备份文件: %s (大小: %d bytes)", backupPath, backupStat.Size())
-							os.Rename(actualWorldPath, actualWorldPath+".corrupted")
-							if data, err := os.ReadFile(backupPath); err == nil {
-								if err := os.WriteFile(actualWorldPath, data, 0644); err == nil {
-									log.Printf("[INFO] 成功从备份恢复世界文件: %s", backupPath)
-									backupRestored = true
-									worldExists = true
-									break
-								}
-							}
-						}
-					}
-				}
-				if !backupRestored {
-					vanillaWorldPath := strings.Replace(actualWorldPath, ".twld", ".wld", 1)
-					if vanillaStat, err := os.Stat(vanillaWorldPath); err == nil {
-						if vanillaStat.Size() >= 10*1024 {
-							log.Printf("[INFO] 发现 vanilla 世界文件: %s (大小: %d bytes)", vanillaWorldPath, vanillaStat.Size())
-							log.Printf("[INFO] tModLoader 可以加载 vanilla 世界文件并自动转换")
-							log.Printf("[INFO] 删除损坏的 tModLoader 世界文件: %s", actualWorldPath)
-							os.Remove(actualWorldPath)
-							os.Remove(actualWorldPath + ".bak")
-							worldExists = true
-							log.Printf("[INFO] 将使用 vanilla 世界文件，tModLoader 会自动转换")
-							log.Printf("[INFO] 启动参数将使用 .twld 路径: %s", actualWorldPath)
-						} else {
-							log.Printf("[WARN] vanilla 世界文件也损坏: %s (大小: %d bytes)", vanillaWorldPath, vanillaStat.Size())
-							log.Printf("[WARN] 世界文件损坏且无有效备份，将自动删除并重新创建")
-							log.Printf("[INFO] 删除损坏的世界文件: %s", actualWorldPath)
-							os.Remove(actualWorldPath)
-							os.Remove(actualWorldPath + ".bak")
-							os.Remove(actualWorldPath + ".backup")
-							os.Remove(vanillaWorldPath)
-							os.Remove(vanillaWorldPath + ".bak")
-							worldExists = false
-							log.Printf("[INFO] 将创建新世界文件")
-						}
-					} else {
-						log.Printf("[WARN] 世界文件损坏且无有效备份，将自动删除并重新创建")
-						log.Printf("[INFO] 删除损坏的世界文件: %s", actualWorldPath)
-						os.Remove(actualWorldPath)
-						os.Remove(actualWorldPath + ".bak")
-						os.Remove(actualWorldPath + ".backup")
-						worldExists = false
-						log.Printf("[INFO] 将创建新世界文件")
-					}
-				}
+		preparedWorld, err := prepareTModLoaderWorld(roomDir, room.WorldFile)
+		if err != nil {
+			log.Printf("[ERROR] tModLoader 世界文件准备失败: %v", err)
+			c.JSON(http.StatusConflict, models.ErrorResponse("世界文件配对异常，已保留现有文件: "+err.Error()))
+			return
+		}
+		worldExists = preparedWorld.Exists
+		if preparedWorld.Copied {
+			log.Printf("[INFO] tModLoader 世界文件已从 %s 安全复制到房间目录，源文件保留", preparedWorld.Source)
+		}
+		if worldExists {
+			worldStat, _ := os.Stat(preparedWorld.WorldPath)
+			if sidecarStat, sidecarErr := os.Stat(preparedWorld.SidecarPath); sidecarErr == nil {
+				log.Printf("[INFO] 使用 tModLoader 世界文件对: .wld=%d bytes, .twld=%d bytes（sidecar 大小不用于损坏判定）",
+					worldStat.Size(), sidecarStat.Size())
 			} else {
-				worldExists = true
-				log.Printf("[INFO] 使用已有世界文件: %s (大小: %d bytes)", actualWorldPath, stat.Size())
-			}
-		} else if _, err := os.Stat(defaultWorldPath); err == nil {
-			log.Printf("[INFO] 发现 tModLoader 默认世界文件: %s", defaultWorldPath)
-			log.Printf("[INFO] 将其重命名为用户指定的文件名: %s", userWorldPath)
-			if err := os.Rename(defaultWorldPath, userWorldPath); err == nil {
-				actualWorldPath = userWorldPath
-				worldExists = true
-				log.Printf("[INFO] .twld 文件重命名成功")
-				defaultWldPath := strings.Replace(defaultWorldPath, ".twld", ".wld", 1)
-				userWldPath := strings.Replace(userWorldPath, ".twld", ".wld", 1)
-				if _, err := os.Stat(defaultWldPath); err == nil {
-					if err := os.Rename(defaultWldPath, userWldPath); err == nil {
-						log.Printf("[INFO] .wld 文件重命名成功: %s -> %s", defaultWldPath, userWldPath)
-					} else {
-						log.Printf("[ERROR] .wld 文件重命名失败: %v", err)
-					}
-				} else {
-					log.Printf("[WARN] 未找到对应的 .wld 文件: %s", defaultWldPath)
-				}
-				if _, err := os.Stat(defaultWorldPath + ".bak"); err == nil {
-					os.Rename(defaultWorldPath+".bak", userWorldPath+".bak")
-				}
-				if _, err := os.Stat(defaultWorldPath + ".backup"); err == nil {
-					os.Rename(defaultWorldPath+".backup", userWorldPath+".backup")
-				}
-				if _, err := os.Stat(defaultWldPath + ".bak"); err == nil {
-					os.Rename(defaultWldPath+".bak", userWldPath+".bak")
-				}
-			} else {
-				log.Printf("[ERROR] 重命名失败: %v", err)
-				actualWorldPath = defaultWorldPath
-				worldExists = true
+				log.Printf("[INFO] 使用已有 .wld 世界: %s；.twld sidecar 尚未生成", preparedWorld.WorldPath)
 			}
 		} else {
-			if _, err := os.Stat(worldPath); err == nil {
-				log.Printf("[INFO] 发现旧位置的世界文件，复制到新位置: %s -> %s", worldPath, userWorldPath)
-				if data, err := os.ReadFile(worldPath); err == nil {
-					os.WriteFile(userWorldPath, data, 0644)
-					actualWorldPath = userWorldPath
-					worldExists = true
-				}
-			}
+			log.Printf("[INFO] tModLoader 世界不存在，将创建: %s", preparedWorld.WorldPath)
 		}
 		command = "dotnet"
 		args = []string{
@@ -750,8 +1006,8 @@ func StartRoom(c *gin.Context) {
 		args = append(args, "-port", fmt.Sprintf("%d", room.Port))
 		args = append(args, "-maxplayers", fmt.Sprintf("%d", room.MaxPlayers))
 		args = append(args, "-nosteam")
-		worldName := strings.TrimSuffix(room.WorldFile, ".twld")
-		worldPathForParam := strings.Replace(actualWorldPath, ".twld", ".wld", 1)
+		worldName := strings.TrimSuffix(filepath.Base(preparedWorld.WorldPath), ".wld")
+		worldPathForParam := preparedWorld.WorldPath
 		args = append(args, "-world", worldPathForParam)
 		if !worldExists {
 			autocreateSize := roomWorldSizeValue(room.WorldSize)
@@ -1071,33 +1327,175 @@ seed=%s
 	log.Printf("[DEBUG] 启动命令: %s %v", command, args)
 	log.Printf("[DEBUG] 工作目录: %s", workDir)
 	log.Printf("[DEBUG] 服务器类型: %s", room.ServerType)
-	process, err := utils.StartProcess(id, command, args, workDir, envVars, logWriter, room.ServerType)
+	// Keep the process generation monotonic across a panel service restart.
+	// StartProcess will allocate the next value while holding its registry lock.
+	utils.SeedProcessGeneration(id, room.ProcessGeneration)
+	process, err := startRoomProcess(id, command, args, workDir, envVars, logWriter, room.ServerType)
 	if err != nil {
+		_ = logWriter.Close()
 		log.Printf("[ERROR] 启动进程失败: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("启动失败: "+err.Error()))
 		return
 	}
 	time.Sleep(500 * time.Millisecond)
+	if process == nil {
+		log.Printf("[ERROR] 房间 %d 启动返回空进程对象", id)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("服务器启动失败，未返回有效进程"))
+		return
+	}
 	if !process.IsRunning() {
 		log.Printf("[ERROR] 房间 %d 进程启动后立即退出，请检查日志文件: %s", id, logFile)
+		clearRoomPreparing(id)
+		if cleanupErr := stopInspectedRoomProcess(id, process); cleanupErr != nil {
+			log.Printf("[ERROR] 房间 %d 清理立即退出的进程失败: %v", id, cleanupErr)
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success":    false,
+				"code":       "ROOM_START_PROCESS_CLEANUP_FAILED",
+				"message":    "服务器进程立即退出且无法确认清理结果，请重试",
+				"retryable":  true,
+				"cleanupErr": cleanupErr.Error(),
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("服务器启动失败，进程立即退出。请检查游戏文件是否完整，世界文件是否存在"))
 		return
 	}
 	log.Printf("[DEBUG] 房间 %d 启动成功，PID: %d", id, process.GetPID())
+	status := "running"
+	var expectedPreparation roomPreparingExpectation
+	var hasExpectedPreparation bool
 	if !worldExists {
-		markRoomPreparing(id)
-		_ = roomStorage.UpdateStatus(id, "preparing", process.GetPID())
-		go captureWorldGenerationProgress(id, logFile, room.ServerType)
+		expectedPreparation = markRoomPreparing(id, process.GetPID())
+		hasExpectedPreparation = true
+		status = "preparing"
+		updated, statusErr := updateRoomStatusIfCurrentWithRuntimeIdentity(
+			id, expectedPersistedStatus, expectedPersistedPID, expectedPersistedGeneration,
+			status, process.GetPID(), process.Generation(),
+		)
+		if statusErr == nil && !updated {
+			statusErr = errRoomRuntimeIdentityChanged
+		}
+		if statusErr != nil {
+			cleanupErr := rollbackStartedRoomAfterStatusFailure(id, process, expectedPreparation, hasExpectedPreparation, status)
+			respondStartedRoomStatusFailure(c, id, process, status, statusErr, cleanupErr)
+			return
+		}
+		go captureWorldGenerationProgress(id, logFile, room.ServerType, expectedPreparation)
 	} else {
 		clearRoomPreparing(id)
-		_ = roomStorage.UpdateStatus(id, "running", process.GetPID())
+		updated, statusErr := updateRoomStatusIfCurrentWithRuntimeIdentity(
+			id, expectedPersistedStatus, expectedPersistedPID, expectedPersistedGeneration,
+			status, process.GetPID(), process.Generation(),
+		)
+		if statusErr == nil && !updated {
+			statusErr = errRoomRuntimeIdentityChanged
+		}
+		if statusErr != nil {
+			cleanupErr := rollbackStartedRoomAfterStatusFailure(id, process, expectedPreparation, hasExpectedPreparation, status)
+			respondStartedRoomStatusFailure(c, id, process, status, statusErr, cleanupErr)
+			return
+		}
 	}
 	if room.ServerType == "tshock" {
-		go captureAdminToken(id, logFile)
+		startOffset := int64(0)
+		if offset, known := process.LogStartOffset(); known {
+			startOffset = offset
+		}
+		startAdminTokenWatcherAtOffset(id, logFile, process.Identity(), startOffset)
 	}
 	LogRoomStart(id, room.Name, room.ServerType, room.Port)
 	c.JSON(http.StatusOK, models.MessageResponse("房间启动成功"))
 }
+
+// StartRoomByID is the scheduler-facing adapter for the same start lifecycle
+// used by the HTTP route. It intentionally funnels through StartRoom so world
+// discovery, generated configs, per-room TShock files, logs and status
+// transitions cannot drift between manual and scheduled starts.
+func StartRoomByID(roomID int) error {
+	cancelAdminTokenWatcherAndWait(roomID, adminTokenWatcherQuiesceTimeout)
+	unlock := lockRoomLifecycle(roomID)
+	defer unlock()
+	return startRoomByIDUnlocked(roomID)
+}
+
+func startRoomByIDUnlocked(roomID int) error {
+	recorder := httptest.NewRecorder()
+	ginContext, _ := gin.CreateTestContext(recorder)
+	ginContext.Params = gin.Params{{Key: "id", Value: strconv.Itoa(roomID)}}
+	startRoomUnlocked(ginContext, roomID)
+	if recorder.Code < http.StatusOK || recorder.Code >= http.StatusMultipleChoices {
+		return fmt.Errorf("start room returned HTTP %d: %s", recorder.Code, strings.TrimSpace(recorder.Body.String()))
+	}
+	return nil
+}
+
+// startRoomByIDForRestart is replaceable in contract tests so the stop,
+// finalization, and subsequent-start failure window can be exercised without
+// launching a real server binary. Production always uses startRoomByIDUnlocked.
+var startRoomByIDForRestart = startRoomByIDUnlocked
+
+// restartRoomByID performs the non-HTTP restart lifecycle. The scheduler uses
+// this callback directly so stop cleanup and player-session finalization are
+// not accidentally skipped or performed twice by an HTTP adapter.
+func restartRoomByID(roomID int) (*models.Room, error) {
+	cancelAdminTokenWatcherAndWait(roomID, adminTokenWatcherQuiesceTimeout)
+	unlock := lockRoomLifecycle(roomID)
+	defer unlock()
+	return restartRoomByIDUnlocked(roomID)
+}
+
+func restartRoomByIDUnlocked(roomID int) (*models.Room, error) {
+	if roomStorage == nil {
+		return nil, fmt.Errorf("房间存储不可用")
+	}
+	room, err := roomStorage.GetByID(roomID)
+	if err != nil {
+		return nil, fmt.Errorf("读取房间失败: %w", err)
+	}
+	if room == nil {
+		return nil, fmt.Errorf("房间不存在")
+	}
+	persistedState, guardErr := guardUnregisteredRoomProcess(room)
+	if guardErr != nil {
+		return nil, guardErr
+	}
+	registeredProcess, _, registryErr := inspectRoomRegistryProcess(room)
+	if registryErr != nil {
+		return nil, registryErr
+	}
+	if registeredProcess != nil && registeredProcess.IsRunning() {
+		if err := stopInspectedRoomProcess(roomID, registeredProcess); err != nil {
+			if errors.Is(err, utils.ErrProcessRegistryIdentityChanged) {
+				return nil, fmt.Errorf("房间进程身份在重启前发生变化: %w", err)
+			}
+			return nil, fmt.Errorf("停止失败: %w", err)
+		}
+		clearRoomPreparing(roomID)
+		if err := persistRoomStoppedState(room); err != nil {
+			return nil, fmt.Errorf("服务器已停止，但保存停止状态失败: %w", err)
+		}
+		if err := finalizeRoomPlayerActivityOnce(roomID, 0); err != nil {
+			return nil, fmt.Errorf("服务器已停止，但玩家会话收尾失败: %w", err)
+		}
+	} else {
+		if err := normalizeUnregisteredDeadRoom(room, persistedState); err != nil {
+			return nil, err
+		}
+	}
+	if err := startRoomByIDForRestart(roomID); err != nil {
+		return nil, err
+	}
+	LogRoomRestart(roomID, room.Name)
+	return room, nil
+}
+
+// RestartRoomByID is the scheduler-facing callback for the complete restart
+// lifecycle used by the HTTP route. It intentionally has no Gin context.
+func RestartRoomByID(roomID int) error {
+	_, err := restartRoomByID(roomID)
+	return err
+}
+
 func StopRoom(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
@@ -1105,18 +1503,76 @@ func StopRoom(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的房间ID"))
 		return
 	}
+	if roomStorage == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("房间存储未初始化"))
+		return
+	}
+	cancelAdminTokenWatcherAndWait(id, adminTokenWatcherQuiesceTimeout)
+	unlock := lockRoomLifecycle(id)
+	defer unlock()
 	room, err := roomStorage.GetByID(id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("房间不存在"))
 		return
 	}
-	if err := utils.StopProcess(id); err != nil {
+	if room == nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("房间不存在"))
+		return
+	}
+	persistedState, guardErr := guardUnregisteredRoomProcess(room)
+	if guardErr != nil {
+		if respondUnregisteredRoomProcess(c, guardErr) {
+			return
+		}
+		c.JSON(http.StatusConflict, models.ErrorResponse(guardErr.Error()))
+		return
+	}
+	registeredProcess, _, registryErr := inspectRoomRegistryProcess(room)
+	if registryErr != nil {
+		if respondUnregisteredRoomProcess(c, registryErr) {
+			return
+		}
+		c.JSON(http.StatusConflict, models.ErrorResponse(registryErr.Error()))
+		return
+	}
+	if registeredProcess == nil {
+		if err := normalizeUnregisteredDeadRoom(room, persistedState); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success": false,
+				"code":    "ROOM_PROCESS_RECONCILIATION_FAILED",
+				"message": err.Error(),
+			})
+			return
+		}
+		LogRoomStop(id, room.Name)
+		c.JSON(http.StatusOK, models.MessageResponse("房间停止成功"))
+		return
+	}
+	if err := stopInspectedRoomProcess(id, registeredProcess); err != nil {
+		if respondRoomProcessIdentityChanged(c, id, registeredProcess, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("停止失败: "+err.Error()))
 		return
 	}
 	clearRoomPreparing(id)
-	finalizeRoomPlayerActivity(id)
-	_ = roomStorage.UpdateStatus(id, "stopped", 0)
+	if err := persistRoomStoppedState(room); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "ROOM_STOP_STATUS_UPDATE_FAILED",
+			"message": "服务器已停止，但无法保存停止状态",
+		})
+		return
+	}
+	if err := finalizeRoomPlayerActivityOnce(id, 0); err != nil {
+		log.Printf("[ERROR] 房间 %d 停止后的玩家会话收尾失败: %v", id, err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "ROOM_STOP_PLAYER_FINALIZE_FAILED",
+			"message": "服务器已停止，但玩家会话收尾失败",
+		})
+		return
+	}
 	LogRoomStop(id, room.Name)
 	c.JSON(http.StatusOK, models.MessageResponse("房间停止成功"))
 }
@@ -1127,22 +1583,27 @@ func RestartRoom(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的房间ID"))
 		return
 	}
-	room, err := roomStorage.GetByID(id)
+	cancelAdminTokenWatcherAndWait(id, adminTokenWatcherQuiesceTimeout)
+	unlock := lockRoomLifecycle(id)
+	defer unlock()
+	room, err := restartRoomByIDUnlocked(id)
 	if err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse("房间不存在"))
-		return
-	}
-	if p, exists := utils.GetProcess(id); exists && p.IsRunning() {
-		if err := utils.StopProcess(id); err != nil {
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse("停止失败"))
+		if errors.Is(err, utils.ErrProcessRegistryIdentityChanged) {
+			respondRoomProcessIdentityChanged(c, id, nil, err)
 			return
 		}
-		clearRoomPreparing(id)
-		finalizeRoomPlayerActivity(id)
-		_ = roomStorage.UpdateStatus(id, "stopped", 0)
+		if respondUnregisteredRoomProcess(c, err) {
+			return
+		}
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "房间不存在") || strings.Contains(err.Error(), "读取房间失败") {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, models.ErrorResponse(err.Error()))
+		return
 	}
-	StartRoom(c)
-	LogRoomRestart(id, room.Name)
+	_ = room
+	c.JSON(http.StatusOK, models.MessageResponse("房间重启成功"))
 }
 func applyModConfigToRoom(roomID int, modProfileID string, roomDir string) error {
 	log.Printf("[INFO] 开始应用模组配置: roomID=%d, modProfileID=%s", roomID, modProfileID)
@@ -1236,20 +1697,34 @@ func applyModConfigToRoom(roomID int, modProfileID string, roomDir string) error
 	log.Printf("[INFO] 文件路径: %s", enabledJsonPath)
 	return nil
 }
-func captureWorldGenerationProgress(roomID int, logFilePath string, serverType string) {
+func captureWorldGenerationProgress(roomID int, logFilePath string, serverType string, expected roomPreparingExpectation) {
+	captureWorldGenerationProgressWithOpen(roomID, logFilePath, serverType, expected, os.Open, 500*time.Millisecond)
+}
+
+func captureWorldGenerationProgressWithOpen(
+	roomID int,
+	logFilePath string,
+	serverType string,
+	expected roomPreparingExpectation,
+	openLog func(string) (*os.File, error),
+	retryDelay time.Duration,
+) {
 	log.Printf("[INFO] 开始监听房间 %d 的世界生成进度...", roomID)
 	maxRetries := 10
 	var file *os.File
 	var err error
 	for i := 0; i < maxRetries; i++ {
-		file, err = os.Open(logFilePath)
+		file, err = openLog(logFilePath)
 		if err == nil {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		if retryDelay > 0 && i+1 < maxRetries {
+			time.Sleep(retryDelay)
+		}
 	}
 	if err != nil {
 		log.Printf("[ERROR] 无法打开日志文件 %s: %v", logFilePath, err)
+		clearPreparingRoomWatch(roomID, expected)
 		return
 	}
 	defer file.Close()
@@ -1280,6 +1755,10 @@ func captureWorldGenerationProgress(roomID int, logFilePath string, serverType s
 	}
 	log.Printf("[INFO] 开始持续监听世界生成进度: %s", logFilePath)
 	for {
+		if !isExpectedRoomPreparation(roomID, expected) {
+			log.Printf("[INFO] 房间 %d 的准备监听器已过期，停止读取旧日志 (PID=%d generation=%d)", roomID, expected.PID, expected.Generation)
+			return
+		}
 		if time.Since(startTime) > maxWaitTime {
 			log.Printf("[INFO] 房间 %d 世界生成进度监听超时（10分钟），停止监听", roomID)
 			break
@@ -1295,7 +1774,6 @@ func captureWorldGenerationProgress(roomID int, logFilePath string, serverType s
 		}
 		for keyword, progressText := range progressKeywords {
 			if strings.Contains(line, keyword) {
-				log.Printf("[INFO] 房间 %d 世界生成进度: %s", roomID, progressText)
 				progressMsg := map[string]interface{}{
 					"type":     "world_generation_progress",
 					"roomId":   roomID,
@@ -1303,7 +1781,9 @@ func captureWorldGenerationProgress(roomID int, logFilePath string, serverType s
 					"message":  fmt.Sprintf("%s...", progressText),
 				}
 				if jsonData, err := json.Marshal(progressMsg); err == nil {
-					BroadcastMessage(jsonData)
+					if broadcastPreparingRoomProgressWith(roomID, expected, jsonData, BroadcastMessage) {
+						log.Printf("[INFO] 房间 %d 世界生成进度: %s", roomID, progressText)
+					}
 				}
 				break
 			}
@@ -1311,90 +1791,133 @@ func captureWorldGenerationProgress(roomID int, logFilePath string, serverType s
 
 		if containsAnyKeyword(line, roomReadyKeywords) {
 			log.Printf("[INFO] 房间 %d 检测到启动完成关键字，准备状态结束（类型：%s）", roomID, serverType)
-			promotePreparingRoomToRunning(roomID)
-
 			progressMsg := map[string]interface{}{
 				"type":     "world_generation_progress",
 				"roomId":   roomID,
 				"progress": "服务器启动完成",
 				"message":  "世界准备完成，服务器可连接",
 			}
-			if jsonData, err := json.Marshal(progressMsg); err == nil {
+			jsonData, marshalErr := json.Marshal(progressMsg)
+			if marshalErr != nil || !promotePreparingRoomToRunningWith(roomID, expected, func() {
 				BroadcastMessage(jsonData)
+			}) {
+				log.Printf("[INFO] 房间 %d 的准备监听器已过期，忽略启动完成信号 (PID=%d generation=%d)", roomID, expected.PID, expected.Generation)
 			}
 
 			return
 		}
 	}
 
-	if isRoomPreparing(roomID) {
-		if process, exists := utils.GetProcess(roomID); exists && process.IsRunning() {
+	if isExpectedRoomPreparation(roomID, expected) {
+		if settlePreparingRoomWatch(roomID, expected) {
 			log.Printf("[WARN] 房间 %d 世界生成进度监听超时，按兜底策略切换为运行中", roomID)
-			promotePreparingRoomToRunning(roomID)
-		} else {
-			clearRoomPreparing(roomID)
 		}
 	}
 
 	log.Printf("[INFO] 房间 %d 世界生成进度监听结束", roomID)
 }
+
+// captureAdminToken is retained as a compatibility shim for package-local
+// callers. New lifecycle code starts the watcher with the exact Process
+// identity and log boundary; a caller that only has a room ID must first
+// resolve the currently registered generation or it is rejected closed.
 func captureAdminToken(roomID int, logFilePath string) {
-	log.Printf("[INFO] 开始监听房间 %d 的管理员令牌...", roomID)
-	maxRetries := 10
-	var file *os.File
-	var err error
-	for i := 0; i < maxRetries; i++ {
-		file, err = os.Open(logFilePath)
-		if err == nil {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	if err != nil {
-		log.Printf("[ERROR] 无法打开日志文件 %s: %v", logFilePath, err)
+	process, exists := utils.GetProcess(roomID)
+	if !exists || process == nil {
+		log.Printf("[WARN] 房间 %d 没有可绑定的运行进程，跳过管理员令牌监听", roomID)
 		return
 	}
-	defer file.Close()
-	file.Seek(0, io.SeekEnd)
-	reader := bufio.NewReader(file)
-	tokenFound := false
-	maxWaitTime := 10 * time.Minute
-	startTime := time.Now()
-	log.Printf("[INFO] 开始持续监听日志文件: %s", logFilePath)
-	for {
-		if time.Since(startTime) > maxWaitTime {
-			log.Printf("[INFO] 房间 %d 令牌监听超时（10分钟），停止监听", roomID)
-			break
-		}
-		line, err := reader.ReadString('\n')
+	startOffset := int64(0)
+	if offset, known := process.LogStartOffset(); known {
+		startOffset = offset
+	}
+	startAdminTokenWatcherAtOffset(roomID, logFilePath, process.Identity(), startOffset)
+}
+
+type adminTokenFileCleanupFailure struct {
+	name string
+	err  error
+}
+
+// removeAdminTokenFiles is deliberately non-recursive and no-follow. Token
+// paths live below a room-owned directory; a symlink/reparse point must never
+// turn an admin-token operation into deletion outside that directory.
+func removeAdminTokenFiles(roomDir string) (deleted []string, failures []adminTokenFileCleanupFailure, found bool) {
+	files := []struct {
+		name string
+		path string
+	}{
+		{name: "setup-code.txt", path: filepath.Join(roomDir, "setup-code.txt")},
+		{name: "authcode.txt", path: filepath.Join(roomDir, "authcode.txt")},
+	}
+	for _, file := range files {
+		info, err := os.Lstat(file.path)
 		if err != nil {
-			if err == io.EOF {
-				time.Sleep(100 * time.Millisecond)
+			if os.IsNotExist(err) {
 				continue
 			}
-			log.Printf("[ERROR] 读取日志文件失败: %v", err)
-			break
+			found = true
+			failures = append(failures, adminTokenFileCleanupFailure{name: file.name, err: err})
+			continue
 		}
-		if strings.Contains(line, "[ADMIN_TOKEN]") {
-			re := regexp.MustCompile(`/setup\s+(\d+)`)
-			matches := re.FindStringSubmatch(line)
-			if len(matches) > 1 {
-				token := "/setup " + matches[1]
-				log.Printf("[INFO] 捕获到房间 %d 的管理员令牌: %s", roomID, token)
-				if err := roomStorage.UpdateAdminToken(roomID, token); err != nil {
-					log.Printf("[ERROR] 保存管理员令牌失败 (房间 %d): %v", roomID, err)
-				} else {
-					log.Printf("[SUCCESS] 管理员令牌已保存到数据库 (房间 %d)", roomID)
-					tokenFound = true
-					break
-				}
-			}
+		found = true
+		if info.Mode()&os.ModeSymlink != 0 {
+			failures = append(failures, adminTokenFileCleanupFailure{
+				name: file.name,
+				err:  fmt.Errorf("拒绝处理符号链接或 reparse 路径"),
+			})
+			continue
 		}
+		if info.IsDir() {
+			failures = append(failures, adminTokenFileCleanupFailure{
+				name: file.name,
+				err:  fmt.Errorf("令牌路径是目录而非文件"),
+			})
+			continue
+		}
+		if err := os.Remove(file.path); err != nil {
+			failures = append(failures, adminTokenFileCleanupFailure{name: file.name, err: err})
+			continue
+		}
+		deleted = append(deleted, file.name)
+		log.Printf("[SUCCESS] 已删除 %s", file.name)
 	}
-	if !tokenFound {
-		log.Printf("[INFO] 房间 %d 未检测到管理员令牌", roomID)
-	}
+	return deleted, failures, found
 }
+
+func adminTokenCleanupFailureDetails(failures []adminTokenFileCleanupFailure) []string {
+	if len(failures) == 0 {
+		return nil
+	}
+	details := make([]string, 0, len(failures))
+	for _, failure := range failures {
+		details = append(details, fmt.Sprintf("%s: %v", failure.name, failure.err))
+	}
+	return details
+}
+
+func respondAdminTokenCleanupPending(c *gin.Context, code, message string, deleted []string, failures []adminTokenFileCleanupFailure, dbErr error) {
+	payload := gin.H{
+		"success":        false,
+		"status":         "pending",
+		"code":           code,
+		"message":        message,
+		"cleanupPending": true,
+		"retryable":      true,
+	}
+	if len(deleted) > 0 {
+		payload["deletedFiles"] = deleted
+	}
+	if details := adminTokenCleanupFailureDetails(failures); len(details) > 0 {
+		payload["failedFiles"] = details
+	}
+	if dbErr != nil {
+		payload["databasePending"] = true
+		payload["databaseError"] = dbErr.Error()
+	}
+	c.JSON(http.StatusServiceUnavailable, payload)
+}
+
 func DeleteAdminToken(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
@@ -1402,8 +1925,20 @@ func DeleteAdminToken(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的房间ID"})
 		return
 	}
-	room, err := roomStorage.GetByID(id)
+	roomStore := roomStorage
+	if roomStore == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "房间存储未初始化"})
+		return
+	}
+	cancelAdminTokenWatcherAndWait(id, adminTokenWatcherQuiesceTimeout)
+	unlock := lockRoomMutation(id)
+	defer unlock()
+	room, err := roomStore.GetByID(id)
 	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "读取房间失败: " + err.Error()})
+		return
+	}
+	if room == nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "房间不存在"})
 		return
 	}
@@ -1415,40 +1950,33 @@ func DeleteAdminToken(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请先停止服务器再删除令牌文件"})
 		return
 	}
-	roomDir := filepath.Join(config.DataDir, "rooms", room.Name)
+	roomDir := filepath.Join(config.DataDir, "rooms", fmt.Sprintf("room-%d", room.ID))
 	tshockDir := filepath.Join(roomDir, "tshock")
-	setupCodePath := filepath.Join(tshockDir, "setup-code.txt")
-	authCodePath := filepath.Join(tshockDir, "authcode.txt")
-	deleted := false
-	var deletedFiles []string
-	if _, err := os.Stat(setupCodePath); err == nil {
-		if err := os.Remove(setupCodePath); err != nil {
-			log.Printf("[ERROR] 删除 setup-code.txt 失败: %v", err)
-		} else {
-			log.Printf("[SUCCESS] 已删除 setup-code.txt")
-			deleted = true
-			deletedFiles = append(deletedFiles, "setup-code.txt")
-		}
+	deletedFiles, failures, found := removeAdminTokenFiles(tshockDir)
+	if len(failures) > 0 {
+		log.Printf("[WARN] 房间 %d 管理员令牌文件清理未完成: %v", id, adminTokenCleanupFailureDetails(failures))
+		respondAdminTokenCleanupPending(c, "ROOM_ADMIN_TOKEN_FILE_CLEANUP_PENDING", "部分管理员令牌文件无法删除，请修复后重试", deletedFiles, failures, nil)
+		return
 	}
-	if _, err := os.Stat(authCodePath); err == nil {
-		if err := os.Remove(authCodePath); err != nil {
-			log.Printf("[ERROR] 删除 authcode.txt 失败: %v", err)
-		} else {
-			log.Printf("[SUCCESS] 已删除 authcode.txt")
-			deleted = true
-			deletedFiles = append(deletedFiles, "authcode.txt")
-		}
-	}
-	if !deleted {
+	// A retry after files were removed still needs to clear a previously saved
+	// database token. Treat that state as idempotent success rather than 404.
+	if !found && strings.TrimSpace(room.AdminToken) == "" {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "未找到令牌文件"})
 		return
 	}
-	if err := roomStorage.UpdateAdminToken(id, ""); err != nil {
+	if err := roomStore.UpdateAdminToken(id, ""); err != nil {
 		log.Printf("[ERROR] 清空数据库令牌失败: %v", err)
+		respondAdminTokenCleanupPending(c, "ROOM_ADMIN_TOKEN_DB_UPDATE_PENDING", "管理员令牌文件已处理，但数据库记录清理失败，请重试", deletedFiles, nil, err)
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"message": fmt.Sprintf("已删除令牌文件: %s", strings.Join(deletedFiles, ", ")),
+		"message": func() string {
+			if len(deletedFiles) == 0 {
+				return "管理员令牌数据库记录已清理"
+			}
+			return fmt.Sprintf("已删除令牌文件: %s", strings.Join(deletedFiles, ", "))
+		}(),
 		"data": gin.H{
 			"deletedFiles": deletedFiles,
 		},
@@ -1461,8 +1989,20 @@ func RegenerateAdminToken(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的房间ID"})
 		return
 	}
-	room, err := roomStorage.GetByID(id)
+	roomStore := roomStorage
+	if roomStore == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "房间存储未初始化"})
+		return
+	}
+	cancelAdminTokenWatcherAndWait(id, adminTokenWatcherQuiesceTimeout)
+	unlock := lockRoomMutation(id)
+	defer unlock()
+	room, err := roomStore.GetByID(id)
 	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "读取房间失败: " + err.Error()})
+		return
+	}
+	if room == nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "房间不存在"})
 		return
 	}
@@ -1478,14 +2018,18 @@ func RegenerateAdminToken(c *gin.Context) {
 		})
 		return
 	}
-	roomDir := filepath.Join(config.DataDir, "rooms", room.Name)
+	roomDir := filepath.Join(config.DataDir, "rooms", fmt.Sprintf("room-%d", room.ID))
 	tshockDir := filepath.Join(roomDir, "tshock")
-	setupCodePath := filepath.Join(tshockDir, "setup-code.txt")
-	authCodePath := filepath.Join(tshockDir, "authcode.txt")
-	os.Remove(setupCodePath)
-	os.Remove(authCodePath)
-	if err := roomStorage.UpdateAdminToken(id, ""); err != nil {
+	deletedFiles, failures, _ := removeAdminTokenFiles(tshockDir)
+	if len(failures) > 0 {
+		log.Printf("[WARN] 房间 %d 管理员令牌重置时文件清理未完成: %v", id, adminTokenCleanupFailureDetails(failures))
+		respondAdminTokenCleanupPending(c, "ROOM_ADMIN_TOKEN_FILE_CLEANUP_PENDING", "旧管理员令牌文件无法完整删除，请修复后重试", deletedFiles, failures, nil)
+		return
+	}
+	if err := roomStore.UpdateAdminToken(id, ""); err != nil {
 		log.Printf("[ERROR] 清空数据库令牌失败: %v", err)
+		respondAdminTokenCleanupPending(c, "ROOM_ADMIN_TOKEN_DB_UPDATE_PENDING", "旧管理员令牌文件已处理，但数据库记录清理失败，请重试", deletedFiles, nil, err)
+		return
 	}
 	log.Printf("[INFO] 已删除旧令牌文件，准备重启服务器生成新令牌")
 	c.JSON(http.StatusOK, gin.H{

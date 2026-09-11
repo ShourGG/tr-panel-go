@@ -61,6 +61,9 @@ MIRROR_IDX=0
 VERSION_OVERRIDE=""
 BACKUP_BINARY=""
 BACKUP_SERVICE=""
+BACKUP_CHANNEL=""
+ROLLBACK_CHANNEL_STATE=0
+CHANNEL_FILE_WAS_PRESENT=0
 DOWNLOAD_TIMEOUT=180
 DOWNLOAD_RETRIES=3
 # 代理可能先返回 Content-Length 后长时间不发送正文；低速保护让脚本及时切换下一个源。
@@ -353,10 +356,10 @@ download_release_binary() {
     MIRROR_IDX="$downloaded_idx"
     checksum_base_url=$(get_release_download_url "$version" "SHA256SUMS")
     if ! command -v sha256sum >/dev/null 2>&1; then
-        echo -e "${YELLOW}警告: 无法下载 SHA256SUMS，继续使用已下载的二进制${NC}"
-        rm -f "$checksum_file"
+        echo -e "${RED}错误: 缺少 sha256sum，拒绝安装未校验的二进制${NC}"
+        rm -f "$output" "$checksum_file"
         MIRROR_IDX="$original_idx"
-        return 0
+        return 1
     fi
 
     local expected actual
@@ -392,9 +395,10 @@ download_release_binary() {
         return 1
     fi
 
-    echo -e "${YELLOW}警告: 无法下载 SHA256SUMS，继续使用已下载的二进制${NC}"
-    rm -f "$checksum_file"
+    echo -e "${RED}错误: 无法下载 SHA256SUMS，拒绝安装未校验的二进制${NC}"
+    rm -f "$output" "$checksum_file"
     MIRROR_IDX="$original_idx"
+    return 1
 }
 
 # 颜色定义
@@ -419,17 +423,126 @@ validate_port() {
     fi
 }
 
+get_service_port() {
+    local service_file="$1"
+    sed -n 's/^Environment="PORT=\([0-9][0-9]*\)"$/\1/p' "$service_file" | head -n 1
+}
+
+service_owns_health_port() {
+    local health_port="${1:-$PORT}"
+    local main_pid
+    main_pid=$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)
+    if ! [[ "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+        return 1
+    fi
+
+    if command -v ss >/dev/null 2>&1; then
+        ss -H -ltnp 2>/dev/null | awk -v wanted=":${health_port}" -v owner="pid=${main_pid}" '
+            $4 ~ (wanted "$") && $0 ~ (owner "([,)]|$)") { found = 1 }
+            END { exit(found ? 0 : 1) }
+        '
+        return $?
+    fi
+
+    # Minimal Ubuntu images may omit ss; correlate the listening socket inode
+    # with the systemd MainPID directly through procfs in that case.
+    local port_hex table local_addr state inode fd
+    printf -v port_hex '%04X' "$health_port"
+    for table in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$table" ] || continue
+        while read -r _ local_addr _ state _ _ _ _ _ inode _; do
+            [ "$state" = "0A" ] || continue
+            [ "${local_addr##*:}" = "$port_hex" ] || continue
+            for fd in /proc/$main_pid/fd/*; do
+                if [ "$(readlink "$fd" 2>/dev/null)" = "socket:[$inode]" ]; then
+                    return 0
+                fi
+            done
+        done < "$table"
+    done
+    return 1
+}
+
+panel_health_response() {
+    local health_port="${1:-$PORT}"
+    local response
+
+    # New releases expose a storage-independent probe outside the login and
+    # general API rate limiters. Keep the check-users fallback so a failed
+    # upgrade can still prove that an older restored binary is healthy.
+    response=$(curl -fsS --max-time 2 "http://127.0.0.1:${health_port}/api/health" 2>/dev/null || true)
+    if printf '%s' "$response" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' && \
+       printf '%s' "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' && \
+       printf '%s' "$response" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"tr-panel"'; then
+        return 0
+    fi
+
+    response=$(curl -fsS --max-time 2 "http://127.0.0.1:${health_port}/api/auth/check-users" 2>/dev/null) || return 1
+
+    # The root page is an embedded HTML shell and can be served by any HTTP
+    # process.  Require the public JSON probe's stable response contract so a
+    # foreign listener cannot make an incomplete service look healthy.
+    printf '%s' "$response" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' || return 1
+    printf '%s' "$response" | grep -Eq '"hasUsers"[[:space:]]*:[[:space:]]*(true|false)' || return 1
+    printf '%s' "$response" | grep -Eq '"userCount"[[:space:]]*:[[:space:]]*[0-9]+' || return 1
+}
+
+wait_for_service_health() {
+    local attempts="${1:-20}"
+    local health_port="${2:-$PORT}"
+    local attempt
+    for attempt in $(seq 1 "$attempts"); do
+        if systemctl is-active --quiet "$SERVICE_NAME" && service_owns_health_port "$health_port" && panel_health_response "$health_port"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 rollback_install() {
+    local restored_port=""
     echo -e "${RED}安装后的健康检查失败，开始恢复旧版本...${NC}"
     if [ -n "$BACKUP_BINARY" ] && [ -f "$BACKUP_BINARY" ]; then
         cp -f "$BACKUP_BINARY" "$INSTALL_DIR/tr-panel"
         chmod +x "$INSTALL_DIR/tr-panel"
+    else
+        rm -f "$INSTALL_DIR/tr-panel"
     fi
+    rm -f "$INSTALL_DIR/tr-panel.new" "$INSTALL_DIR/tr-panel.new.sha256"
     if [ -n "$BACKUP_SERVICE" ] && [ -f "$BACKUP_SERVICE" ]; then
         cp -f "$BACKUP_SERVICE" "/etc/systemd/system/${SERVICE_NAME}.service"
+        restored_port=$(get_service_port "$BACKUP_SERVICE")
     fi
     systemctl daemon-reload 2>/dev/null || true
+    if [ "$ROLLBACK_CHANNEL_STATE" = "1" ]; then
+        if [ "$CHANNEL_FILE_WAS_PRESENT" = "1" ] && [ -n "$BACKUP_CHANNEL" ] && [ -f "$BACKUP_CHANNEL" ]; then
+            cp -f "$BACKUP_CHANNEL" "$CHANNEL_FILE"
+        else
+            rm -f "$CHANNEL_FILE"
+        fi
+    fi
+    if [ -z "$BACKUP_SERVICE" ] || [ -z "$restored_port" ]; then
+        systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+        systemctl daemon-reload 2>/dev/null || true
+        cd / 2>/dev/null || true
+        rmdir "$INSTALL_DIR/rollback" "$INSTALL_DIR" 2>/dev/null || true
+        echo -e "${RED}错误: 没有可恢复的旧 service，已清理失败安装${NC}"
+        return 1
+    fi
+    PORT="$restored_port"
+    # A repeatedly failing candidate can trip systemd's start-limit-hit.  Clear
+    # that transient unit failure before attempting to bring the old release
+    # back, otherwise a freed port still leaves rollback inactive.
+    systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
     systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+    if wait_for_service_health 20 "$restored_port"; then
+        echo -e "${GREEN}旧版本已恢复，回滚后的健康检查通过${NC}"
+        return 0
+    fi
+    echo -e "${RED}错误: 旧版本已尝试恢复，但回滚后的健康检查仍失败${NC}"
+    return 1
 }
 
 # 版本比较函数
@@ -512,9 +625,20 @@ install_service() {
     check_root
     validate_port
     load_update_channel
+    BACKUP_BINARY=""
+    BACKUP_SERVICE=""
+    BACKUP_CHANNEL=""
+    ROLLBACK_CHANNEL_STATE=1
+    CHANNEL_FILE_WAS_PRESENT=0
     echo -e "${GREEN}[1/6] 创建安装目录并保留现有数据...${NC}"
     mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/rollback"
     cd "$INSTALL_DIR"
+
+    if [ -f "$CHANNEL_FILE" ]; then
+        CHANNEL_FILE_WAS_PRESENT=1
+        BACKUP_CHANNEL="$INSTALL_DIR/rollback/update-channel.$(date +%Y%m%d_%H%M%S).bak"
+        cp -f "$CHANNEL_FILE" "$BACKUP_CHANNEL"
+    fi
 
     VERSION=$(get_latest_version || true)
     if [ -z "$VERSION" ]; then
@@ -578,16 +702,10 @@ EOF
     systemctl restart $SERVICE_NAME 2>/dev/null || systemctl start $SERVICE_NAME
 
     echo -e "${GREEN}[6/6] 等待服务健康...${NC}"
-    HEALTHY=0
-    for _ in $(seq 1 20); do
-        if systemctl is-active --quiet "$SERVICE_NAME" && curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/" >/dev/null 2>&1; then
-            HEALTHY=1
-            break
+    if ! wait_for_service_health 20; then
+        if ! rollback_install; then
+            echo -e "${RED}错误: 面板服务启动失败，且旧版本回滚健康检查也失败${NC}"
         fi
-        sleep 1
-    done
-    if [ "$HEALTHY" -ne 1 ]; then
-        rollback_install
         echo -e "${RED}错误: 面板服务启动失败，查看 journalctl -u ${SERVICE_NAME}${NC}"
         exit 1
     fi
@@ -597,7 +715,8 @@ EOF
     echo -e "${GREEN}  安装完成${NC}"
     echo -e "${GREEN}=========================================${NC}"
     echo ""
-    PUBLIC_IP=$(timeout 3 curl -s --max-time 3 ifconfig.me 2>/dev/null || timeout 3 curl -s --max-time 3 ip.sb 2>/dev/null)
+    # 公网 IP 仅用于展示；外网不可达时不能让已成功的安装返回失败。
+    PUBLIC_IP=$(timeout 3 curl -s --max-time 3 ifconfig.me 2>/dev/null || timeout 3 curl -s --max-time 3 ip.sb 2>/dev/null || true)
     LOCAL_IP=$(hostname -I | awk '{print $1}')
     echo -e "内网访问: ${GREEN}http://${LOCAL_IP}:${PORT}${NC}"
     if [ -n "$PUBLIC_IP" ]; then
@@ -630,43 +749,74 @@ restart_service() {
 # 更新面板
 update_panel() {
     check_root
+    BACKUP_CHANNEL=""
+    ROLLBACK_CHANNEL_STATE=0
+    CHANNEL_FILE_WAS_PRESENT=0
     load_update_channel
     echo -e "${BLUE}当前更新通道: ${UPDATE_CHANNEL}${NC}"
     VERSION=$(get_latest_version || true)
     if [ -z "$VERSION" ]; then
         print_missing_channel_release_error
-        exit 1
+        return 1
     fi
     apply_version_channel "$VERSION"
+    local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
+    local service_port
+    if [ ! -f "$INSTALL_DIR/tr-panel" ] || [ ! -f "$service_file" ]; then
+        echo -e "${RED}错误: 未找到已安装的面板或 service，请先执行安装${NC}"
+        return 1
+    fi
+    service_port=$(get_service_port "$service_file")
+    if ! [[ "$service_port" =~ ^[0-9]+$ ]] || [ "$service_port" -lt 1 ] || [ "$service_port" -gt 65535 ]; then
+        echo -e "${RED}错误: 当前 service 中的 PORT 无效，拒绝更新${NC}"
+        return 1
+    fi
+    PORT="$service_port"
     echo -e "${GREEN}开始更新面板 ${VERSION}...${NC}"
-    
-    systemctl stop $SERVICE_NAME
-    cd $INSTALL_DIR
-    
-    # 备份旧二进制，防止下载失败后无法回滚
-    if [ -f tr-panel ]; then
-        cp tr-panel tr-panel.bak
-        echo -e "${GREEN}已备份旧版本为 tr-panel.bak${NC}"
-    fi
-    
-    # 下载新版本（失败时自动回滚）
-    if download_release_binary "$VERSION" tr-panel.new; then
-        mv tr-panel.new tr-panel
-        chmod +x tr-panel
-        rm -f tr-panel.bak
-        systemctl start $SERVICE_NAME
-        echo -e "${GREEN}更新完成，当前版本: ${VERSION}${NC}"
-    else
-        # 回滚
+
+    cd "$INSTALL_DIR"
+    if ! download_release_binary "$VERSION" tr-panel.new; then
         rm -f tr-panel.new tr-panel.new.sha256
-        if [ -f tr-panel.bak ]; then
-            mv tr-panel.bak tr-panel
-            echo -e "${RED}下载失败，已自动回滚到旧版本，服务恢复运行${NC}"
-            systemctl start $SERVICE_NAME
-        else
-            echo -e "${RED}下载失败且无备份可回滚，请手动重新执行 [0] 安装${NC}"
-        fi
+        echo -e "${RED}下载或校验失败，当前服务未被替换${NC}"
+        return 1
     fi
+
+    mkdir -p "$INSTALL_DIR/rollback"
+    BACKUP_BINARY="$INSTALL_DIR/rollback/tr-panel.$(date +%Y%m%d_%H%M%S).bak"
+    BACKUP_SERVICE="$INSTALL_DIR/rollback/${SERVICE_NAME}.$(date +%Y%m%d_%H%M%S).service.bak"
+    cp -f tr-panel "$BACKUP_BINARY"
+    cp -f "$service_file" "$BACKUP_SERVICE"
+    chmod +x tr-panel.new
+
+    if ! systemctl stop "$SERVICE_NAME"; then
+        rm -f tr-panel.new tr-panel.new.sha256
+        echo -e "${RED}错误: 无法停止当前服务，已保留旧版本${NC}"
+        return 1
+    fi
+    if ! mv -f tr-panel.new tr-panel; then
+        rm -f tr-panel.new tr-panel.new.sha256
+        systemctl start "$SERVICE_NAME" 2>/dev/null || true
+        if wait_for_service_health 20 "$PORT"; then
+            echo -e "${RED}错误: 替换二进制失败，旧版本服务已恢复${NC}"
+        else
+            echo -e "${RED}错误: 替换二进制失败，旧版本服务恢复失败${NC}"
+        fi
+        return 1
+    fi
+
+    systemctl daemon-reload
+    systemctl start "$SERVICE_NAME" 2>/dev/null || true
+    if wait_for_service_health 20 "$PORT"; then
+        echo -e "${GREEN}更新完成，当前版本: ${VERSION}${NC}"
+        return 0
+    fi
+
+    if rollback_install; then
+        echo -e "${RED}新版本健康检查失败，已恢复旧版本${NC}"
+    else
+        echo -e "${RED}错误: 新版本健康检查失败，且旧版本恢复失败${NC}"
+    fi
+    return 1
 }
 
 # 强制更新

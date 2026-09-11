@@ -48,6 +48,44 @@ func main() {
 	api.SetRoomStorage(roomStorage)
 	api.SetUserStorage(userStorage)
 	api.InitStatsStorage(db.DB)
+	log.Printf("房间删除事务持久化模式: %s", api.RoomDeletionDurabilityMode())
+	deleteRecoveryReport, err := api.ReconcileRoomDeletionTransactions(roomStorage)
+	if err != nil {
+		log.Fatal("房间删除事务启动恢复失败，拒绝启动会写入房间状态的服务: ", err)
+	}
+	if deleteRecoveryReport.Restored > 0 || deleteRecoveryReport.Purged > 0 || len(deleteRecoveryReport.CleanupPending) > 0 {
+		log.Printf("房间删除事务启动恢复完成: restored=%d purged=%d cleanupPending=%d",
+			deleteRecoveryReport.Restored, deleteRecoveryReport.Purged, len(deleteRecoveryReport.CleanupPending))
+	}
+	for _, pending := range deleteRecoveryReport.CleanupPending {
+		log.Printf("[WARN] 房间 %d 私有数据清理仍待重试: journal=%s quarantine=%s error=%s",
+			pending.RoomID, pending.Journal, pending.Quarantine, pending.Error)
+	}
+	playerCommandRecoveryReport, err := api.ReconcilePlayerCommandOutbox()
+	if err != nil {
+		log.Fatal("玩家命令 outbox 启动恢复失败，拒绝启动会写入玩家状态的服务: ", err)
+	}
+	if playerCommandRecoveryReport.MarkedUncertain > 0 ||
+		playerCommandRecoveryReport.MarkedLocalPersistFailed > 0 ||
+		playerCommandRecoveryReport.MarkedPendingFailed > 0 ||
+		playerCommandRecoveryReport.Pending > 0 ||
+		playerCommandRecoveryReport.Uncertain > 0 ||
+		playerCommandRecoveryReport.LocalPersistFailed > 0 ||
+		playerCommandRecoveryReport.RecoveredLateAck > 0 ||
+		playerCommandRecoveryReport.DeferredLateAck > 0 {
+		log.Printf("玩家命令 outbox 启动恢复完成: pending=%d dispatching=%d markedPendingFailed=%d markedUncertain=%d sent=%d markedLocalPersistFailed=%d uncertain=%d localPersistFailed=%d completed=%d recoveredLateAck=%d deferredLateAck=%d",
+			playerCommandRecoveryReport.Pending,
+			playerCommandRecoveryReport.Dispatching,
+			playerCommandRecoveryReport.MarkedPendingFailed,
+			playerCommandRecoveryReport.MarkedUncertain,
+			playerCommandRecoveryReport.Sent,
+			playerCommandRecoveryReport.MarkedLocalPersistFailed,
+			playerCommandRecoveryReport.Uncertain,
+			playerCommandRecoveryReport.LocalPersistFailed,
+			playerCommandRecoveryReport.Completed,
+			playerCommandRecoveryReport.RecoveredLateAck,
+			playerCommandRecoveryReport.DeferredLateAck)
+	}
 	var userCount int
 	db.DB.QueryRow("SELECT COUNT(*) FROM users").Scan(&userCount)
 	log.Printf("数据库用户数: %d", userCount)
@@ -67,7 +105,7 @@ func main() {
 	api.InitSystemMonitoring()
 	log.Println("初始化定时任务调度器...")
 	backupHandler := scheduler.NewBackupHandler(roomStorage)
-	restartHandler := scheduler.NewRestartHandler(roomStorage)
+	restartHandler := scheduler.NewRestartHandler(roomStorage, api.RestartRoomByID)
 	cleanupBackupHandler := scheduler.NewCleanupBackupHandler(roomStorage)
 	cleanupLogHandler := scheduler.NewCleanupLogHandler(roomStorage)
 	broadcastHandler := scheduler.NewBroadcastHandler(roomStorage)

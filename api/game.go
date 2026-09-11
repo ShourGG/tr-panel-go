@@ -303,22 +303,10 @@ func mapGameTaskActionText(action string) string {
 }
 
 func CheckGameInstalled(c *gin.Context) {
-	vanillaServer := filepath.Join(config.ServersDir, "vanilla", "TerrariaServer.exe")
-	vanillaServerLinux := filepath.Join(config.ServersDir, "vanilla", "TerrariaServer")
-	vanillaInstalled := false
-	if _, err := os.Stat(vanillaServer); err == nil {
-		vanillaInstalled = true
-	} else if _, err := os.Stat(vanillaServerLinux); err == nil {
-		vanillaInstalled = true
-	}
-	tmodDll := filepath.Join(config.ServersDir, "tModLoader", "tModLoader.dll")
-	tmodServerExe := filepath.Join(config.ServersDir, "tModLoader", "tModLoaderServer.exe")
-	tmodInstalled := false
-	if _, err := os.Stat(tmodDll); err == nil {
-		tmodInstalled = true
-	} else if _, err := os.Stat(tmodServerExe); err == nil {
-		tmodInstalled = true
-	}
+	// Keep the status endpoint aligned with the same platform/version-aware
+	// discovery used by installation and room startup.
+	vanillaInstalled := checkVanillaInstalled()
+	tmodInstalled := checkTModLoaderInstalled()
 	tshockInstalled := checkTShockInstalled()
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1143,9 +1131,38 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 	clearActiveGameTask(gameType)
 }
 
+// tshockInstallHooks keeps the installation transaction testable without
+// weakening the production path. The default wrapper below always supplies
+// the real downloader, finalizer, validators, marker writers, and directory
+// publisher. Disposable QA can replace individual stages to deterministically
+// exercise incomplete packages and replacement failures.
+type tshockInstallHooks struct {
+	downloadAndExtract  func(string, string, string, func(string, int)) error
+	finalizePrepared    func(string, string, string, string, func(string, int)) error
+	validateStaged      func(string, string) error
+	writeVersionMarker  func(string, string, string) error
+	writeCompleteMarker func(string, string) error
+	replaceDirectory    func(string, string) error
+}
+
 func installTShockServerAtomically(gameType, downloadURL, resolvedVersion, targetDir string, sendProgress func(string, int)) error {
+	return installTShockServerAtomicallyWithHooks(gameType, downloadURL, resolvedVersion, targetDir, sendProgress, tshockInstallHooks{
+		downloadAndExtract:  downloadAndExtractGamePackage,
+		finalizePrepared:    finalizePreparedGameFiles,
+		validateStaged:      validateStagedTShockInstallation,
+		writeVersionMarker:  writeInstalledVersionMarker,
+		writeCompleteMarker: writeTShockInstallCompleteMarker,
+		replaceDirectory:    replaceTShockInstallationDirectory,
+	})
+}
+
+func installTShockServerAtomicallyWithHooks(gameType, downloadURL, resolvedVersion, targetDir string, sendProgress func(string, int), hooks tshockInstallHooks) error {
 	if gameType != "tshock5" && gameType != "tshock6" {
 		return fmt.Errorf("无效的 TShock 安装类型: %s", gameType)
+	}
+	if hooks.downloadAndExtract == nil || hooks.finalizePrepared == nil || hooks.validateStaged == nil ||
+		hooks.writeVersionMarker == nil || hooks.writeCompleteMarker == nil || hooks.replaceDirectory == nil {
+		return fmt.Errorf("TShock 安装流程缺少必要的事务步骤")
 	}
 	if err := os.MkdirAll(filepath.Dir(targetDir), 0755); err != nil {
 		return fmt.Errorf("创建 TShock 服务端目录失败: %w", err)
@@ -1158,7 +1175,7 @@ func installTShockServerAtomically(gameType, downloadURL, resolvedVersion, targe
 	defer os.RemoveAll(stageDir)
 
 	sendProgress("创建 TShock 隔离安装目录", 5)
-	if err := downloadAndExtractGamePackage(gameType, downloadURL, stageDir, sendProgress); err != nil {
+	if err := hooks.downloadAndExtract(gameType, downloadURL, stageDir, sendProgress); err != nil {
 		return fmt.Errorf("下载或解压 TShock 安装包失败: %w", err)
 	}
 
@@ -1168,10 +1185,10 @@ func installTShockServerAtomically(gameType, downloadURL, resolvedVersion, targe
 		return fmt.Errorf("保留已有 TShock 用户数据失败: %w", err)
 	}
 
-	if err := finalizePreparedGameFiles(gameType, stageDir, "", resolvedVersion, sendProgress); err != nil {
+	if err := hooks.finalizePrepared(gameType, stageDir, "", resolvedVersion, sendProgress); err != nil {
 		return fmt.Errorf("配置 TShock 运行环境失败: %w", err)
 	}
-	if err := writeInstalledVersionMarker(gameType, stageDir, resolvedVersion); err != nil {
+	if err := hooks.writeVersionMarker(gameType, stageDir, resolvedVersion); err != nil {
 		return fmt.Errorf("写入 TShock 版本标记失败: %w", err)
 	}
 
@@ -1179,15 +1196,15 @@ func installTShockServerAtomically(gameType, downloadURL, resolvedVersion, targe
 	if gameType == "tshock6" {
 		expectedMajor = "6"
 	}
-	if err := validateStagedTShockInstallation(stageDir, expectedMajor); err != nil {
+	if err := hooks.validateStaged(stageDir, expectedMajor); err != nil {
 		return err
 	}
-	if err := writeTShockInstallCompleteMarker(stageDir, resolvedVersion); err != nil {
+	if err := hooks.writeCompleteMarker(stageDir, resolvedVersion); err != nil {
 		return fmt.Errorf("写入 TShock 安装完成标记失败: %w", err)
 	}
 
 	sendProgress("验证完成，原子替换 TShock 安装目录", 96)
-	if err := replaceTShockInstallationDirectory(stageDir, targetDir); err != nil {
+	if err := hooks.replaceDirectory(stageDir, targetDir); err != nil {
 		return fmt.Errorf("替换 TShock 安装目录失败: %w", err)
 	}
 	return nil
@@ -1251,17 +1268,24 @@ func copyTShockUserData(existingDir, stageDir string) error {
 }
 
 func replaceTShockInstallationDirectory(stageDir, targetDir string) error {
+	return replaceTShockInstallationDirectoryWithOps(stageDir, targetDir, os.Rename, os.RemoveAll)
+}
+
+func replaceTShockInstallationDirectoryWithOps(stageDir, targetDir string, rename func(string, string) error, removeAll func(string) error) error {
+	if rename == nil || removeAll == nil {
+		return fmt.Errorf("TShock 安装替换缺少文件系统操作")
+	}
 	previousDir := ""
 	if info, err := os.Stat(targetDir); err == nil && info.IsDir() {
 		previousDir = filepath.Join(filepath.Dir(targetDir), fmt.Sprintf(".tshock-previous-%d", time.Now().UnixNano()))
-		if err := os.Rename(targetDir, previousDir); err != nil {
+		if err := rename(targetDir, previousDir); err != nil {
 			return fmt.Errorf("移动旧安装目录失败: %w", err)
 		}
 	}
 
-	if err := os.Rename(stageDir, targetDir); err != nil {
+	if err := rename(stageDir, targetDir); err != nil {
 		if previousDir != "" {
-			if rollbackErr := os.Rename(previousDir, targetDir); rollbackErr != nil {
+			if rollbackErr := rename(previousDir, targetDir); rollbackErr != nil {
 				return fmt.Errorf("写入新安装目录失败: %v；回滚旧目录也失败: %v", err, rollbackErr)
 			}
 		}
@@ -1269,7 +1293,7 @@ func replaceTShockInstallationDirectory(stageDir, targetDir string) error {
 	}
 
 	if previousDir != "" {
-		if err := os.RemoveAll(previousDir); err != nil {
+		if err := removeAll(previousDir); err != nil {
 			log.Printf("[WARN] 无法清理已替换的 TShock 旧目录 %s: %v", previousDir, err)
 		}
 	}
@@ -2610,88 +2634,60 @@ func UninstallGame(c *gin.Context) {
 	})
 }
 func uninstallTShockKeepData(targetDir string) error {
-	fmt.Println("[保留数据卸载] 开始备份重要数据...")
-	tempBackup := filepath.Join(os.TempDir(), fmt.Sprintf("tshock_backup_%d", time.Now().Unix()))
-	if err := os.MkdirAll(tempBackup, 0755); err != nil {
-		return fmt.Errorf("创建备份目录失败: %v", err)
-	}
-	defer os.RemoveAll(tempBackup)
-	fmt.Printf("[备份] 临时目录: %s\n", tempBackup)
-	itemsToKeep := map[string]string{
-		"ServerPlugins":         "ServerPlugins",
-		"tshock/config.json":    "tshock/config.json",
-		"tshock/sscconfig.json": "tshock/sscconfig.json",
-		"tshock/motd.txt":       "tshock/motd.txt",
-		"tshock":                "tshock",
-	}
-	backupCount := 0
-	for srcPath, dstPath := range itemsToKeep {
-		srcFull := filepath.Join(targetDir, srcPath)
-		dstFull := filepath.Join(tempBackup, dstPath)
-		if _, err := os.Stat(srcFull); os.IsNotExist(err) {
-			fmt.Printf("[备份] 跳过不存在的项: %s\n", srcPath)
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dstFull), 0755); err != nil {
-			return fmt.Errorf("创建备份子目录失败: %v", err)
-		}
-		if err := copyRecursive(srcFull, dstFull); err != nil {
-			return fmt.Errorf("备份 %s 失败: %v", srcPath, err)
-		}
-		backupCount++
-		fmt.Printf("[备份] 已复制: %s\n", srcPath)
-	}
-	fmt.Printf("[备份] 完成，共备份 %d 项\n", backupCount)
-	fmt.Println("[删除] 删除旧版本...")
-	if err := os.RemoveAll(targetDir); err != nil {
-		return fmt.Errorf("删除目录失败: %v", err)
-	}
-	fmt.Println("[删除] 旧版本已删除")
-	fmt.Println("[恢复] 重建目录结构...")
-	dirsToCreate := []string{
-		targetDir,
-		filepath.Join(targetDir, "ServerPlugins"),
-		filepath.Join(targetDir, "tshock"),
-	}
-	for _, dir := range dirsToCreate {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("创建目录 %s 失败: %v", dir, err)
-		}
-	}
-	fmt.Println("[恢复] 目录结构已重建")
-	fmt.Println("[恢复] 恢复数据...")
-	restoreCount := 0
-	err := filepath.Walk(tempBackup, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		relPath, err := filepath.Rel(tempBackup, path)
-		if err != nil {
-			return err
-		}
-		if relPath == "." {
-			return nil
-		}
-		dstPath := filepath.Join(targetDir, relPath)
-		if info.IsDir() {
-			return os.MkdirAll(dstPath, info.Mode())
-		} else {
-			if err := copyFile(path, dstPath); err != nil {
-				return err
-			}
-			restoreCount++
-			return nil
-		}
-	})
+	// Prepare the retained data beside the target first. The old directory is
+	// untouched until every copy succeeds, so a failed copy cannot destroy the
+	// only copy of the user's database/worlds/plugins.
+	parentDir := filepath.Dir(targetDir)
+	stageDir, err := os.MkdirTemp(parentDir, ".tshock-keep-data-")
 	if err != nil {
-		return fmt.Errorf("恢复数据失败: %v", err)
+		return fmt.Errorf("创建保留数据临时目录失败: %w", err)
 	}
-	fmt.Printf("[恢复] 完成，共恢复 %d 个文件\n", restoreCount)
-	versionFile := filepath.Join(targetDir, ".tshock_version")
-	if err := os.Remove(versionFile); err != nil && !os.IsNotExist(err) {
-		fmt.Printf("[警告] 删除版本标记文件失败: %v\n", err)
-	} else {
-		fmt.Println("[清理] 已删除版本标记文件")
+	defer os.RemoveAll(stageDir)
+	fmt.Printf("[保留数据卸载] 临时目录: %s\n", stageDir)
+
+	if err := copyTShockUserData(targetDir, stageDir); err != nil {
+		return fmt.Errorf("备份 TShock 用户数据失败: %w", err)
+	}
+	for _, dir := range []string{
+		filepath.Join(stageDir, "ServerPlugins"),
+		filepath.Join(stageDir, "tshock"),
+	} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("创建保留数据目录失败: %w", err)
+		}
+	}
+	// The version marker describes program files and must not survive a
+	// keep-data uninstall. It is intentionally not copied by copyTShockUserData,
+	// but remove it from the staged tree defensively if a future data policy
+	// starts copying root metadata.
+	if err := os.Remove(filepath.Join(stageDir, ".tshock_version")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清理旧 TShock 版本标记失败: %w", err)
+	}
+
+	previousDir := filepath.Join(parentDir, fmt.Sprintf(".tshock-keep-data-previous-%d", time.Now().UnixNano()))
+	if _, statErr := os.Stat(targetDir); statErr == nil {
+		if err := os.Rename(targetDir, previousDir); err != nil {
+			return fmt.Errorf("移动旧 TShock 目录失败: %w", err)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("检查旧 TShock 目录失败: %w", statErr)
+	}
+
+	if err := os.Rename(stageDir, targetDir); err != nil {
+		if _, rollbackErr := os.Stat(previousDir); rollbackErr == nil {
+			if restoreErr := os.Rename(previousDir, targetDir); restoreErr != nil {
+				return fmt.Errorf("写入保留数据目录失败: %v；回滚旧 TShock 目录也失败: %v", err, restoreErr)
+			}
+		}
+		return fmt.Errorf("写入保留数据目录失败: %w", err)
+	}
+
+	if _, statErr := os.Stat(previousDir); statErr == nil {
+		if cleanupErr := os.RemoveAll(previousDir); cleanupErr != nil {
+			// The new directory is valid; leave the old tree as an explicit
+			// rollback artifact instead of turning a cleanup failure into data loss.
+			log.Printf("[WARN] 无法清理 TShock 保留数据旧目录 %s: %v", previousDir, cleanupErr)
+		}
 	}
 	fmt.Println("[保留数据卸载] 完成，插件、配置、数据库已保留")
 	return nil

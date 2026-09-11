@@ -11,20 +11,23 @@ type Room struct {
 	MaxPlayers int    `json:"maxPlayers" db:"max_players"`
 	// OnlinePlayers is computed from the current player presence table and is
 	// deliberately not persisted in the rooms table.
-	OnlinePlayers int        `json:"onlinePlayers" db:"-"`
-	Password      string     `json:"password,omitempty" db:"password"`
-	ModProfile    string     `json:"modProfile,omitempty" db:"mod_profile"`
-	WorldSize     string     `json:"worldSize,omitempty" db:"world_size"`
-	Difficulty    string     `json:"difficulty,omitempty" db:"difficulty"`
-	EvilType      string     `json:"evilType,omitempty" db:"evil_type"`
-	Seed          string     `json:"seed,omitempty" db:"seed"`
-	Status        string     `json:"status" db:"status"`
-	PID           int        `json:"pid,omitempty" db:"pid"`
-	StartTime     *time.Time `json:"startTime,omitempty" db:"start_time"`
-	AdminToken    string     `json:"adminToken,omitempty" db:"admin_token"`
-	CreatedAt     time.Time  `json:"createdAt" db:"created_at"`
-	UpdatedAt     time.Time  `json:"updatedAt" db:"updated_at"`
-	CustomHome    string     `json:"-" db:"-"`
+	OnlinePlayers int    `json:"onlinePlayers" db:"-"`
+	Password      string `json:"password,omitempty" db:"password"`
+	ModProfile    string `json:"modProfile,omitempty" db:"mod_profile"`
+	WorldSize     string `json:"worldSize,omitempty" db:"world_size"`
+	Difficulty    string `json:"difficulty,omitempty" db:"difficulty"`
+	EvilType      string `json:"evilType,omitempty" db:"evil_type"`
+	Seed          string `json:"seed,omitempty" db:"seed"`
+	Status        string `json:"status" db:"status"`
+	PID           int    `json:"pid,omitempty" db:"pid"`
+	// ProcessGeneration disambiguates a recycled numeric PID. It is an
+	// internal runtime identity and is intentionally not exposed in API JSON.
+	ProcessGeneration uint64     `json:"-" db:"process_generation"`
+	StartTime         *time.Time `json:"startTime,omitempty" db:"start_time"`
+	AdminToken        string     `json:"adminToken,omitempty" db:"admin_token"`
+	CreatedAt         time.Time  `json:"createdAt" db:"created_at"`
+	UpdatedAt         time.Time  `json:"updatedAt" db:"updated_at"`
+	CustomHome        string     `json:"-" db:"-"`
 }
 type Player struct {
 	ID        int       `json:"id" db:"id"`

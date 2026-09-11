@@ -2,9 +2,9 @@ package api
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"github.com/gin-gonic/gin"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -12,19 +12,45 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"terraria-panel/config"
 	"terraria-panel/models"
+	"terraria-panel/roomcoord"
 	"terraria-panel/services"
 	"terraria-panel/utils"
 	"time"
 )
 
 var pluginServerService *services.PluginServerService
+var pluginServerSharedMutation sync.Mutex
+
+// lockPluginServerFiles serializes shared plugin-server/config file access with
+// the room-0 lifecycle coordinator. Lifecycle writers (start/stop/restart)
+// block new mutation readers, while this process-wide mutex also prevents two
+// shared-file readers/writers from racing with each other.
+func lockPluginServerFiles() func() {
+	unlockLifecycle := roomcoord.LockMutation(0)
+	pluginServerSharedMutation.Lock()
+	return func() {
+		pluginServerSharedMutation.Unlock()
+		unlockLifecycle()
+	}
+}
 
 func SetPluginServerService(service *services.PluginServerService) {
 	pluginServerService = service
 }
 func GetPluginServer(c *gin.Context) {
+	unlock := roomcoord.LockLifecycle(0)
+	defer unlock()
+	getPluginServerUnlocked(c)
+}
+
+func getPluginServerUnlocked(c *gin.Context) {
+	if pluginServerService == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Plugin server service not initialized"))
+		return
+	}
 	pluginServer, err := pluginServerService.GetPluginServer()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to get plugin server: "+err.Error()))
@@ -144,7 +170,17 @@ func isFullConfigurationComplete(ps *models.PluginServer) bool {
 	return strings.TrimSpace(ps.ServerName) != ""
 }
 func StartPluginServer(c *gin.Context) {
+	unlock := roomcoord.LockLifecycle(0)
+	defer unlock()
+	startPluginServerUnlocked(c)
+}
+
+func startPluginServerUnlocked(c *gin.Context) {
 	log.Printf("[INFO] Starting plugin server...")
+	if pluginServerService == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Plugin server service not initialized"))
+		return
+	}
 	installation := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
 	if !installation.Installed {
 		c.JSON(http.StatusConflict, models.ErrorResponse("TShock 安装尚未完成："+installation.Message))
@@ -336,6 +372,7 @@ func StartPluginServer(c *gin.Context) {
 	log.Printf("[INFO] Command: %s %v", cmdName, args)
 	process, err := utils.StartProcessWithPTY(0, cmdName, args, globalTshockDir, nil, logWriter, "tshock")
 	if err != nil {
+		_ = logWriter.Close()
 		log.Printf("[ERROR] Failed to start plugin server with PTY: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to start plugin server: "+err.Error()))
 		return
@@ -343,23 +380,86 @@ func StartPluginServer(c *gin.Context) {
 	time.Sleep(500 * time.Millisecond)
 	if !process.IsRunning() {
 		log.Printf("[ERROR] Plugin server process exited immediately, check log file: %s", logFile)
+		if cleanupErr := stopInspectedRoomProcess(0, process); cleanupErr != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success":    false,
+				"code":       "PLUGIN_SERVER_START_CLEANUP_FAILED",
+				"message":    "插件服进程立即退出且无法确认清理结果，请重试",
+				"retryable":  true,
+				"cleanupErr": cleanupErr.Error(),
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Plugin server failed to start. Please check log file."))
 		return
 	}
-	pluginServerService.UpdatePluginServerStatus("running", process.GetPID())
+	if err := pluginServerService.UpdatePluginServerStatus("running", process.GetPID()); err != nil {
+		cleanupErr := stopInspectedRoomProcess(0, process)
+		statusCode := http.StatusServiceUnavailable
+		code := "PLUGIN_SERVER_STATUS_UPDATE_FAILED"
+		message := "插件服进程已启动，但无法保存运行状态；已停止进程，请重试"
+		if cleanupErr != nil {
+			statusCode = http.StatusConflict
+			code = "PLUGIN_SERVER_START_ROLLBACK_FAILED"
+			message = "插件服状态保存失败且启动回滚未完成，请人工核验"
+		}
+		payload := gin.H{
+			"success":        false,
+			"code":           code,
+			"message":        message,
+			"pid":            process.GetPID(),
+			"retryable":      true,
+			"statusError":    err.Error(),
+			"rollbackFailed": cleanupErr != nil,
+		}
+		if cleanupErr != nil {
+			payload["rollbackError"] = cleanupErr.Error()
+		}
+		c.JSON(statusCode, payload)
+		return
+	}
 	log.Printf("[INFO] Plugin server started successfully (PID: %d)", process.GetPID())
 	c.JSON(http.StatusOK, models.MessageResponse("Plugin server started successfully"))
 }
 func StopPluginServer(c *gin.Context) {
+	unlock := roomcoord.LockLifecycle(0)
+	defer unlock()
+	stopPluginServerUnlocked(c)
+}
+
+func stopPluginServerUnlocked(c *gin.Context) {
 	log.Printf("[INFO] Stopping plugin server...")
-	processExists := true
-	if err := utils.StopProcess(0); err != nil {
-		log.Printf("[WARN] Failed to stop plugin server process: %v", err)
-		processExists = false
+	if pluginServerService == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Plugin server service not initialized"))
+		return
+	}
+	processExists := false
+	if process, exists := utils.GetProcess(0); exists && process != nil {
+		processExists = process.IsRunning()
+		if err := stopInspectedRoomProcess(0, process); err != nil {
+			if respondRoomProcessIdentityChanged(c, 0, process, err) {
+				return
+			}
+			log.Printf("[WARN] Failed to stop plugin server process: %v", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success":   false,
+				"code":      "PLUGIN_SERVER_STOP_FAILED",
+				"message":   "插件服停止失败，请重试",
+				"retryable": true,
+				"error":     err.Error(),
+			})
+			return
+		}
 	}
 	if err := pluginServerService.UpdatePluginServerStatus("stopped", 0); err != nil {
 		log.Printf("[ERROR] Failed to update plugin server status: %v", err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to update status: "+err.Error()))
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success":   false,
+			"code":      "PLUGIN_SERVER_STOP_STATUS_UPDATE_FAILED",
+			"message":   "插件服已停止，但无法保存停止状态，请重试",
+			"retryable": true,
+			"error":     err.Error(),
+		})
 		return
 	}
 	if processExists {
@@ -371,18 +471,45 @@ func StopPluginServer(c *gin.Context) {
 	}
 }
 func RestartPluginServer(c *gin.Context) {
+	unlock := roomcoord.LockLifecycle(0)
+	defer unlock()
 	log.Printf("[INFO] Restarting plugin server...")
-	if p, exists := utils.GetProcess(0); exists && p.IsRunning() {
-		if err := utils.StopProcess(0); err != nil {
+	if pluginServerService == nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Plugin server service not initialized"))
+		return
+	}
+	if process, exists := utils.GetProcess(0); exists && process != nil {
+		if err := stopInspectedRoomProcess(0, process); err != nil {
+			if respondRoomProcessIdentityChanged(c, 0, process, err) {
+				return
+			}
 			log.Printf("[ERROR] Failed to stop plugin server: %v", err)
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to stop plugin server: "+err.Error()))
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success":   false,
+				"code":      "PLUGIN_SERVER_RESTART_STOP_FAILED",
+				"message":   "重启前停止插件服失败，请重试",
+				"retryable": true,
+				"error":     err.Error(),
+			})
+			return
+		}
+		if err := pluginServerService.UpdatePluginServerStatus("stopped", 0); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"success":   false,
+				"code":      "PLUGIN_SERVER_RESTART_STOP_STATUS_FAILED",
+				"message":   "重启前无法保存插件服停止状态",
+				"retryable": true,
+				"error":     err.Error(),
+			})
 			return
 		}
 		log.Printf("[INFO] Plugin server stopped")
 	}
-	StartPluginServer(c)
+	startPluginServerUnlocked(c)
 }
 func SendPluginServerCommand(c *gin.Context) {
+	unlock := roomcoord.LockMutation(0)
+	defer unlock()
 	var req struct {
 		Command string `json:"command" binding:"required"`
 	}
@@ -396,7 +523,7 @@ func SendPluginServerCommand(c *gin.Context) {
 		return
 	}
 	log.Printf("[INFO] Sending command to TShock via PTY: %s", req.Command)
-	if err := p.SendCommand(req.Command); err != nil {
+	if err := p.SendCommandContextForGeneration(c.Request.Context(), p.Generation(), req.Command); err != nil {
 		log.Printf("[ERROR] Failed to send command via PTY: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("命令发送失败: "+err.Error()))
 		return
@@ -412,6 +539,8 @@ func GetPluginServerLogs(c *gin.Context) {
 	GetServerLogs(c)
 }
 func UpdatePluginServerConfig(c *gin.Context) {
+	unlock := roomcoord.LockMutation(0)
+	defer unlock()
 	var req struct {
 		Port       int    `json:"port"`
 		MaxPlayers int    `json:"maxPlayers"`
@@ -456,7 +585,13 @@ func UpdatePluginServerConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, models.MessageResponse("Plugin server configuration updated successfully"))
 }
 func GetPluginServerPlugins(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
 	pluginsDir := services.GetPluginServerPluginsDir()
+	if err := validatePluginDirectory(pluginsDir, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件服插件目录无效"))
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    collectPluginsFromDir(pluginsDir),
@@ -464,9 +599,16 @@ func GetPluginServerPlugins(c *gin.Context) {
 }
 
 func UploadPluginServerPlugin(c *gin.Context) {
+	unlock := lockPluginServerFiles()
+	defer unlock()
 	pluginsDir := services.GetPluginServerPluginsDir()
 	file, ok := getUploadedPluginFile(c)
 	if !ok {
+		return
+	}
+	pluginName, err := validatePluginFileName(file.Filename)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("插件文件名无效"))
 		return
 	}
 	if err := validateUploadedPluginForCurrentTShock(file); err != nil {
@@ -474,32 +616,54 @@ func UploadPluginServerPlugin(c *gin.Context) {
 		return
 	}
 
-	if err := os.MkdirAll(pluginsDir, 0755); err != nil {
+	if err := ensurePluginDirectory(pluginsDir); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建插件目录失败: "+err.Error()))
 		return
 	}
 
-	dst := filepath.Join(pluginsDir, file.Filename)
-	if err := c.SaveUploadedFile(file, dst); err != nil {
+	dst := filepath.Join(pluginsDir, pluginName)
+	if err := atomicWriteUploadedPlugin(file, dst); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存插件失败: "+err.Error()))
 		return
 	}
 
-	c.JSON(http.StatusOK, models.MessageResponse(fmt.Sprintf("插件 %s 已上传到插件服", file.Filename)))
+	c.JSON(http.StatusOK, models.MessageResponse(fmt.Sprintf("插件 %s 已上传到插件服", pluginName)))
 }
 
 func DeletePluginServerPlugin(c *gin.Context) {
-	pluginName := c.Param("name")
-	if pluginName == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("Plugin name is required"))
+	unlock := lockPluginServerFiles()
+	defer unlock()
+	pluginName, err := validatePluginFileName(c.Param("name"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("Invalid plugin name"))
 		return
 	}
 
 	pluginsDir := services.GetPluginServerPluginsDir()
+	if err := validatePluginDirectory(pluginsDir, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件服插件目录无效"))
+		return
+	}
 	enabledPath := filepath.Join(pluginsDir, pluginName)
 	disabledPath := filepath.Join(pluginsDir, "Disabled", pluginName)
+	if err := validatePluginFilePath(pluginsDir, enabledPath, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件路径无效"))
+		return
+	}
+	if err := validatePluginDirectory(filepath.Dir(disabledPath), true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("禁用插件目录无效"))
+		return
+	}
+	if err := validatePluginFilePath(filepath.Dir(disabledPath), disabledPath, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件路径无效"))
+		return
+	}
 
-	if _, err := os.Stat(enabledPath); err == nil {
+	if _, err := os.Lstat(enabledPath); err == nil {
+		if _, sourceErr := validateRegularPluginSource(enabledPath); sourceErr != nil {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse("插件不是普通文件"))
+			return
+		}
 		if err := os.Remove(enabledPath); err != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除插件失败: "+err.Error()))
 			return
@@ -508,7 +672,11 @@ func DeletePluginServerPlugin(c *gin.Context) {
 		return
 	}
 
-	if _, err := os.Stat(disabledPath); err == nil {
+	if _, err := os.Lstat(disabledPath); err == nil {
+		if _, sourceErr := validateRegularPluginSource(disabledPath); sourceErr != nil {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse("插件不是普通文件"))
+			return
+		}
 		if err := os.Remove(disabledPath); err != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除插件失败: "+err.Error()))
 			return
@@ -521,9 +689,11 @@ func DeletePluginServerPlugin(c *gin.Context) {
 }
 
 func TogglePluginServerPlugin(c *gin.Context) {
-	pluginName := c.Param("name")
-	if pluginName == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("Plugin name is required"))
+	unlock := lockPluginServerFiles()
+	defer unlock()
+	pluginName, err := validatePluginFileName(c.Param("name"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("Invalid plugin name"))
 		return
 	}
 
@@ -535,15 +705,19 @@ func TogglePluginServerPlugin(c *gin.Context) {
 
 	pluginsDir := services.GetPluginServerPluginsDir()
 	disabledDir := filepath.Join(pluginsDir, "Disabled")
-	if err := os.MkdirAll(disabledDir, 0755); err != nil {
+	if err := validatePluginDirectory(pluginsDir, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件服插件目录无效"))
+		return
+	}
+	if err := ensurePluginDirectory(disabledDir); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建插件目录失败: "+err.Error()))
 		return
 	}
 
-	if req.Enabled {
+	if *req.Enabled {
 		srcPath := filepath.Join(disabledDir, pluginName)
 		destPath := filepath.Join(pluginsDir, pluginName)
-		if _, err := os.Stat(srcPath); os.IsNotExist(err) {
+		if _, err := os.Lstat(srcPath); os.IsNotExist(err) {
 			c.JSON(http.StatusNotFound, models.ErrorResponse("Plugin not found in disabled directory"))
 			return
 		}
@@ -551,7 +725,7 @@ func TogglePluginServerPlugin(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
 			return
 		}
-		if err := moveFile(srcPath, destPath); err != nil {
+		if err := movePluginFile(srcPath, destPath); err != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to enable plugin"))
 			return
 		}
@@ -561,11 +735,11 @@ func TogglePluginServerPlugin(c *gin.Context) {
 
 	srcPath := filepath.Join(pluginsDir, pluginName)
 	destPath := filepath.Join(disabledDir, pluginName)
-	if _, err := os.Stat(srcPath); os.IsNotExist(err) {
+	if _, err := os.Lstat(srcPath); os.IsNotExist(err) {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("Plugin not found in enabled directory"))
 		return
 	}
-	if err := moveFile(srcPath, destPath); err != nil {
+	if err := movePluginFile(srcPath, destPath); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to disable plugin"))
 		return
 	}
@@ -573,9 +747,14 @@ func TogglePluginServerPlugin(c *gin.Context) {
 }
 
 func CopyPluginServerPluginToRoom(c *gin.Context) {
-	pluginName := c.Param("name")
-	if pluginName == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("Plugin name is required"))
+	// lockPluginServerFiles acquires shared scope (room 0) first; the concrete
+	// room mutation below therefore follows the same 0 -> roomID order as the
+	// legacy room copy endpoint.
+	unlockFiles := lockPluginServerFiles()
+	defer unlockFiles()
+	pluginName, err := validatePluginFileName(c.Param("name"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("Invalid plugin name"))
 		return
 	}
 
@@ -590,6 +769,8 @@ func CopyPluginServerPluginToRoom(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("无效的房间ID"))
 		return
 	}
+	unlockRoom := lockRoomMutation(req.RoomID)
+	defer unlockRoom()
 
 	roomPluginsDir, ok := resolveRoomPluginsDir(c, req.RoomID)
 	if !ok {
@@ -597,7 +778,20 @@ func CopyPluginServerPluginToRoom(c *gin.Context) {
 	}
 
 	srcPath := filepath.Join(services.GetPluginServerPluginsDir(), pluginName)
-	if _, err := os.Stat(srcPath); os.IsNotExist(err) {
+	sharedPluginsDir := services.GetPluginServerPluginsDir()
+	if err := validatePluginDirectory(sharedPluginsDir, true); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("插件服插件目录无效"))
+		return
+	}
+	if err := validatePluginFilePath(sharedPluginsDir, srcPath, false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.JSON(http.StatusNotFound, models.ErrorResponse("共享插件不存在: "+pluginName))
+			return
+		}
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("共享插件路径无效"))
+		return
+	}
+	if _, err := validateRegularPluginSource(srcPath); err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("共享插件不存在: "+pluginName))
 		return
 	}
@@ -606,27 +800,13 @@ func CopyPluginServerPluginToRoom(c *gin.Context) {
 		return
 	}
 
-	if err := os.MkdirAll(roomPluginsDir, 0755); err != nil {
+	if err := ensurePluginDirectory(roomPluginsDir); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建插件目录失败: "+err.Error()))
 		return
 	}
 
 	dstPath := filepath.Join(roomPluginsDir, pluginName)
-	srcFile, err := os.Open(srcPath)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取共享插件失败"))
-		return
-	}
-	defer srcFile.Close()
-
-	dstFile, err := os.Create(dstPath)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建插件文件失败"))
-		return
-	}
-	defer dstFile.Close()
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
+	if err := atomicCopyPluginFile(srcPath, dstPath); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("复制插件失败"))
 		return
 	}

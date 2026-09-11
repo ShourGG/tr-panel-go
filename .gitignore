@@ -39,3 +39,10 @@ vendor/
 
 # Local helper scripts
 check-anthropic-api.sh
+
+# Local QA scratch snapshots and generated one-off fixtures. Keep these out of
+# release commits while allowing the operator to retain them for local review.
+qa-wip*
+api-test-current.json
+go.tgz.sha256
+pelican-seaside-ride-*.html

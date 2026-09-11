@@ -1,9 +1,7 @@
 package api
 
 import (
-	"archive/tar"
 	"bufio"
-	"compress/gzip"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -39,7 +37,23 @@ var (
 	downloadingMods     = make(map[string]bool)
 	modDownloadProgress = make(map[string]*models.DownloadProgress)
 	downloadingMutex    sync.RWMutex
+	modFileRename       = os.Rename
+	modFileCopy         = io.Copy
+	modFileBackupRemove = os.Remove
+	// Keep the SteamCMD process injectable so failure and timeout paths can be
+	// exercised without downloading a real Workshop item in a contract test.
+	modSteamCMDCommandContext = exec.CommandContext
+	modSteamCMDTimeout        = 30 * time.Minute
+	modSteamCMDRetryAttempts  = 3
+	modSteamCMDRetryDelay     = func(attempt int) time.Duration {
+		return time.Duration(attempt) * 2 * time.Second
+	}
+	// Keep the production retention window at 15 seconds while allowing the
+	// disposable failure harness to verify cleanup without sleeping that long.
+	modProgressCleanupDelay = 15 * time.Second
 )
+
+var errModSteamCMDTimeout = errors.New("SteamCMD 下载超时")
 
 var workshopIDRegexp = regexp.MustCompile(`^\d{6,20}$`)
 
@@ -265,6 +279,27 @@ func (b *commandLogBuffer) LastRelevant() string {
 	return strings.TrimSpace(b.lines[len(b.lines)-1])
 }
 
+func (b *commandLogBuffer) SteamCMDFailure() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for i := len(b.lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(b.lines[i])
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "error!") ||
+			strings.Contains(lower, "download item") && strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "workshop") && strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "no subscription") ||
+			strings.Contains(lower, "not subscribed") {
+			return line
+		}
+	}
+	return ""
+}
+
 func buildModDownloadError(base string, err error, buffers ...*commandLogBuffer) string {
 	parts := []string{strings.TrimSpace(base)}
 	if err != nil {
@@ -291,6 +326,100 @@ func buildModDownloadError(base string, err error, buffers ...*commandLogBuffer)
 	}
 
 	return strings.Join(parts, " | ")
+}
+
+func isRetryableWorkshopSteamCMDFailure(err error, buffers ...*commandLogBuffer) bool {
+	parts := make([]string, 0, len(buffers)+1)
+	if err != nil {
+		parts = append(parts, err.Error())
+	}
+	for _, buffer := range buffers {
+		if buffer != nil {
+			parts = append(parts, buffer.LastRelevant())
+		}
+	}
+	text := strings.ToLower(strings.Join(parts, "\n"))
+	return strings.Contains(text, "i/o operation failed") ||
+		strings.Contains(text, "no connection") ||
+		strings.Contains(text, "connection reset") ||
+		strings.Contains(text, "connection timed out") ||
+		strings.Contains(text, "network is unreachable")
+}
+
+// runModSteamCMDCommand owns the process lifecycle for a Workshop download.
+// CommandContext kills a stuck SteamCMD process when ctx expires; waiting for
+// both scanners before returning keeps the diagnostic output deterministic.
+func runModSteamCMDCommand(
+	ctx context.Context,
+	steamcmdPath string,
+	args []string,
+	stdoutLog, stderrLog *commandLogBuffer,
+	onStarted func(),
+	onStdout, onStderr func(string),
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if modSteamCMDCommandContext == nil {
+		return errors.New("SteamCMD command factory is nil")
+	}
+
+	cmd := modSteamCMDCommandContext(ctx, steamcmdPath, args...)
+	if cmd == nil {
+		return errors.New("SteamCMD command factory returned nil command")
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("创建 SteamCMD 输出管道失败: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("创建 SteamCMD 错误管道失败: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if onStarted != nil {
+		onStarted()
+	}
+
+	var scanners sync.WaitGroup
+	readOutput := func(reader io.Reader, buffer *commandLogBuffer, callback func(string)) {
+		defer scanners.Done()
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if buffer != nil {
+				buffer.Add(line)
+			}
+			if callback != nil {
+				callback(line)
+			}
+		}
+	}
+	scanners.Add(2)
+	go readOutput(stdout, stdoutLog, onStdout)
+	go readOutput(stderr, stderrLog, onStderr)
+
+	// StdoutPipe and StderrPipe require every read to finish before Wait closes
+	// the pipes. Waiting in the opposite order can drop the child's final
+	// diagnostic line, which is especially easy to reproduce on Linux when the
+	// process writes to stderr immediately before exiting non-zero.
+	scanners.Wait()
+	waitErr := cmd.Wait()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %v", errModSteamCMDTimeout, ctx.Err())
+	}
+	if waitErr != nil {
+		return waitErr
+	}
+	if failure := stdoutLog.SteamCMDFailure(); failure != "" {
+		return fmt.Errorf("SteamCMD reported failure: %s", failure)
+	}
+	if failure := stderrLog.SteamCMDFailure(); failure != "" {
+		return fmt.Errorf("SteamCMD reported failure: %s", failure)
+	}
+	return nil
 }
 
 func clampProgress(progress int) int {
@@ -1108,7 +1237,7 @@ func InstallMod(c *gin.Context) {
 				log.Printf("下载任务异常退出: %v", r)
 				debug.PrintStack()
 				BroadcastModProgress(req.WorkshopID, "下载失败: "+buildModDownloadError("下载任务异常崩溃", fmt.Errorf("%v", r)))
-				scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
+				scheduleModProgressCleanup(req.WorkshopID, modProgressCleanupDelay)
 			}
 		}()
 		modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
@@ -1127,7 +1256,7 @@ func InstallMod(c *gin.Context) {
 				errMsg := fmt.Sprintf("SteamCMD 一键准备失败: %v", err)
 				log.Printf("%s", errMsg)
 				BroadcastModProgress(req.WorkshopID, "下载失败: "+errMsg)
-				scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
+				scheduleModProgressCleanup(req.WorkshopID, modProgressCleanupDelay)
 				return
 			}
 		}
@@ -1135,74 +1264,68 @@ func InstallMod(c *gin.Context) {
 		if runtime.GOOS == "windows" {
 			steamcmdPath = filepath.Join(config.DataDir, "steamcmd", "steamcmd.exe")
 		}
-		workshopDirs := []string{
-			filepath.Join(config.DataDir, "steamcmd", "steamapps", "workshop", "content", "1281930", req.WorkshopID),
-			filepath.Join("/root/Steam/steamapps/workshop/content/1281930", req.WorkshopID),
-			filepath.Join(os.Getenv("HOME"), "Steam/steamapps/workshop/content/1281930", req.WorkshopID),
-			filepath.Join(os.Getenv("HOME"), ".steam/steam/steamapps/workshop/content/1281930", req.WorkshopID),
+		workshopDirs := make([]string, 0, 4)
+		for _, workshopContentDir := range getSteamCMDWorkshopContentDirs() {
+			workshopDirs = append(workshopDirs, filepath.Join(workshopContentDir, req.WorkshopID))
 		}
-		cmd := exec.Command(steamcmdPath,
+		steamcmdArgs := []string{
 			"+@ShutdownOnFailedCommand", "1",
 			"+@NoPromptForPassword", "1",
 			"+login", "anonymous",
-			"+workshop_download_item", "1281930", req.WorkshopID,
+			"+workshop_download_item", TMODLOADER_APPID, req.WorkshopID,
 			"+quit",
-		)
-		stdoutLog := &commandLogBuffer{}
-		stderrLog := &commandLogBuffer{}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			log.Printf("创建输出管道失败: %v", err)
-			BroadcastModProgress(req.WorkshopID, "下载失败: "+buildModDownloadError("创建 SteamCMD 输出管道失败", err))
-			scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
-			return
 		}
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
-			log.Printf("创建错误管道失败: %v", err)
-			BroadcastModProgress(req.WorkshopID, "下载失败: "+buildModDownloadError("创建 SteamCMD 错误管道失败", err))
-			scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
-			return
-		}
-		if err := cmd.Start(); err != nil {
-			log.Printf("启动 SteamCMD 失败: %v", err)
-			BroadcastModProgress(req.WorkshopID, "下载失败: "+buildModDownloadError("启动 SteamCMD 失败", err))
-			scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
-			return
-		}
-		log.Printf("开始下载 MOD (WorkshopID: %s)", req.WorkshopID)
-		BroadcastModProgress(req.WorkshopID, "Downloading")
-		go func() {
-			scanner := bufio.NewScanner(stdout)
-			for scanner.Scan() {
-				line := scanner.Text()
-				stdoutLog.Add(line)
-				log.Printf("SteamCMD: %s", line)
-				if strings.Contains(line, "Downloading item") {
-					log.Printf("SteamCMD 开始下载 Workshop ID: %s", req.WorkshopID)
+		var stdoutLog, stderrLog *commandLogBuffer
+		var commandErr error
+		for attempt := 1; attempt <= modSteamCMDRetryAttempts; attempt++ {
+			stdoutLog = &commandLogBuffer{}
+			stderrLog = &commandLogBuffer{}
+			commandCtx, cancelCommand := context.WithTimeout(context.Background(), modSteamCMDTimeout)
+			log.Printf("等待 SteamCMD 完成（尝试 %d/%d）...", attempt, modSteamCMDRetryAttempts)
+			commandErr = runModSteamCMDCommand(
+				commandCtx,
+				steamcmdPath,
+				steamcmdArgs,
+				stdoutLog,
+				stderrLog,
+				func() {
+					log.Printf("开始下载 MOD (WorkshopID: %s)", req.WorkshopID)
 					BroadcastModProgress(req.WorkshopID, "Downloading")
-				}
-				if strings.Contains(line, "%") {
-					BroadcastModProgress(req.WorkshopID, line)
-				}
-				if strings.Contains(line, "Success") {
-					BroadcastModProgress(req.WorkshopID, "下载完成，正在安装...")
-				}
+				},
+				func(line string) {
+					log.Printf("SteamCMD: %s", line)
+					if strings.Contains(line, "Downloading item") {
+						log.Printf("SteamCMD 开始下载 Workshop ID: %s", req.WorkshopID)
+						BroadcastModProgress(req.WorkshopID, "Downloading")
+					}
+					if strings.Contains(line, "%") {
+						BroadcastModProgress(req.WorkshopID, line)
+					}
+					if strings.Contains(line, "Success") {
+						BroadcastModProgress(req.WorkshopID, "下载完成，正在安装...")
+					}
+				},
+				func(line string) {
+					log.Printf("SteamCMD (stderr): %s", line)
+				},
+			)
+			cancelCommand()
+			if commandErr == nil || attempt == modSteamCMDRetryAttempts || !isRetryableWorkshopSteamCMDFailure(commandErr, stderrLog, stdoutLog) {
+				break
 			}
-		}()
-		go func() {
-			scanner := bufio.NewScanner(stderr)
-			for scanner.Scan() {
-				line := scanner.Text()
-				stderrLog.Add(line)
-				log.Printf("SteamCMD (stderr): %s", line)
+			delay := modSteamCMDRetryDelay(attempt)
+			message := fmt.Sprintf("SteamCMD 临时下载失败，%s 后重试（%d/%d）", delay, attempt, modSteamCMDRetryAttempts)
+			log.Printf("%s: %s", message, buildModDownloadError("", commandErr, stderrLog, stdoutLog))
+			updateModProgressState(req.WorkshopID, req.Name, "downloading", message, 10)
+			BroadcastModProgress(req.WorkshopID, message)
+			if delay > 0 {
+				time.Sleep(delay)
 			}
-		}()
-		log.Printf("等待 SteamCMD 完成...")
-		if err := cmd.Wait(); err != nil {
-			log.Printf("SteamCMD 执行失败: %v", err)
-			BroadcastModProgress(req.WorkshopID, "下载失败: "+buildModDownloadError("SteamCMD 执行失败", err, stderrLog, stdoutLog))
-			scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
+		}
+		if commandErr != nil {
+			log.Printf("SteamCMD 执行失败: %v", commandErr)
+			BroadcastModProgress(req.WorkshopID, "下载失败: "+buildModDownloadError("SteamCMD 执行失败", commandErr, stderrLog, stdoutLog))
+			scheduleModProgressCleanup(req.WorkshopID, modProgressCleanupDelay)
 			return
 		}
 		log.Printf("SteamCMD 命令执行完成")
@@ -1210,6 +1333,7 @@ func InstallMod(c *gin.Context) {
 		updateModProgressState(req.WorkshopID, req.Name, "installing", "正在查找模组文件...", 88)
 		BroadcastModProgress(req.WorkshopID, "正在查找模组文件...")
 		foundMod := false
+		var lastInstallErr error
 		for _, workshopDir := range workshopDirs {
 			if _, err := os.Stat(workshopDir); err == nil {
 				log.Printf("在目录中查找MOD: %s", workshopDir)
@@ -1248,6 +1372,9 @@ func InstallMod(c *gin.Context) {
 				log.Printf("文件大小: %d bytes (%.2f MB)", fileInfo.Size(), float64(fileInfo.Size())/1024/1024)
 				if err := copyModFile(srcPath, dstPath); err != nil {
 					log.Printf("复制 MOD 文件失败: %v", err)
+					// Keep the most useful install error for the final progress
+					// record instead of replacing it with a vague missing-file error.
+					lastInstallErr = err
 					continue
 				}
 				log.Printf("复制成功")
@@ -1267,7 +1394,7 @@ func InstallMod(c *gin.Context) {
 				log.Printf("MOD %s 下载并安装成功 (文件: %s, 模组名: %s, WorkshopID: %s)",
 					req.Name, fileName, modName, req.WorkshopID)
 				BroadcastModProgress(req.WorkshopID, "Downloaded")
-				scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
+				scheduleModProgressCleanup(req.WorkshopID, modProgressCleanupDelay)
 				return
 			}
 			if foundMod {
@@ -1275,40 +1402,13 @@ func InstallMod(c *gin.Context) {
 			}
 		}
 		if !foundMod {
-			log.Printf("Workshop 下载目录未找到 MOD，尝试从本地 Steam 目录查找...")
-			workshopDirs := []string{
-				"C:/Program Files (x86)/Steam/steamapps/workshop/content/1281930",
-				"D:/Steam/steamapps/workshop/content/1281930",
-				"E:/Steam/steamapps/workshop/content/1281930",
+			log.Printf("Workshop 下载目录未找到 MOD: %s; candidates=%s", req.Name, strings.Join(workshopDirs, ", "))
+			failureMessage := "下载失败: 未找到 MOD 文件"
+			if lastInstallErr != nil {
+				failureMessage = "下载失败: MOD 文件安装失败: " + lastInstallErr.Error()
 			}
-			for _, workshopDir := range workshopDirs {
-				modSourceDir := filepath.Join(workshopDir, req.WorkshopID)
-				if _, err := os.Stat(modSourceDir); err == nil {
-					files, err := os.ReadDir(modSourceDir)
-					if err == nil {
-						for _, file := range files {
-							if strings.HasSuffix(file.Name(), ".tmod") {
-								srcPath := filepath.Join(modSourceDir, file.Name())
-								dstPath := filepath.Join(modDir, file.Name())
-								if err := copyModFile(srcPath, dstPath); err == nil {
-									foundMod = true
-									modName := strings.TrimSuffix(file.Name(), ".tmod")
-									enableModByName(modName)
-									BroadcastModProgress(req.WorkshopID, "Downloaded")
-									log.Printf("MOD %s 安装成功", req.Name)
-									scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
-									return
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		if !foundMod {
-			log.Printf("未找到 MOD 文件: %s", req.Name)
-			BroadcastModProgress(req.WorkshopID, "下载失败: 未找到 MOD 文件")
-			scheduleModProgressCleanup(req.WorkshopID, 15*time.Second)
+			BroadcastModProgress(req.WorkshopID, failureMessage)
+			scheduleModProgressCleanup(req.WorkshopID, modProgressCleanupDelay)
 			return
 		}
 	}()
@@ -1433,13 +1533,121 @@ func copyModFile(src, dst string) error {
 		return err
 	}
 	defer sourceFile.Close()
-	destFile, err := os.Create(dst)
+	sourceInfo, err := sourceFile.Stat()
 	if err != nil {
 		return err
 	}
-	defer destFile.Close()
-	_, err = destFile.ReadFrom(sourceFile)
-	return err
+	if !sourceInfo.Mode().IsRegular() {
+		return fmt.Errorf("MOD 源路径不是普通文件: %s", src)
+	}
+	expectedSize := sourceInfo.Size()
+	if expectedSize == 0 {
+		return fmt.Errorf("MOD 源文件为空: %s", src)
+	}
+
+	destDir := filepath.Dir(dst)
+	tempFile, err := os.CreateTemp(destDir, ".mod-copy-*")
+	if err != nil {
+		return err
+	}
+	tempPath := tempFile.Name()
+	removeTemp := true
+	defer func() {
+		_ = tempFile.Close()
+		if removeTemp {
+			_ = os.Remove(tempPath)
+		}
+	}()
+
+	bytesCopied, err := modFileCopy(tempFile, sourceFile)
+	if err != nil {
+		return err
+	}
+	// SteamCMD can leave a partially written artifact behind after a failed
+	// download. Refuse to install it instead of replacing a working MOD.
+	latestSourceInfo, statErr := sourceFile.Stat()
+	if statErr != nil {
+		return statErr
+	}
+	if bytesCopied != expectedSize || latestSourceInfo.Size() != expectedSize {
+		return fmt.Errorf("MOD 源文件在复制期间发生变化: expected=%d copied=%d current=%d", expectedSize, bytesCopied, latestSourceInfo.Size())
+	}
+	tempInfo, statErr := tempFile.Stat()
+	if statErr != nil {
+		return statErr
+	}
+	if tempInfo.Size() != expectedSize {
+		return fmt.Errorf("MOD 临时文件大小不一致: expected=%d actual=%d", expectedSize, tempInfo.Size())
+	}
+	if err := tempFile.Sync(); err != nil {
+		return err
+	}
+	if err := tempFile.Close(); err != nil {
+		return err
+	}
+	if err := replaceModFile(tempPath, dst); err != nil {
+		return err
+	}
+	removeTemp = false
+	return nil
+}
+
+// replaceModFile handles the Windows inability to rename over an existing
+// file while keeping the previous target available if the replacement fails.
+func replaceModFile(tempPath, dst string) error {
+	backupPath, err := backupExistingModFile(dst)
+	if err != nil {
+		return err
+	}
+
+	if err := modFileRename(tempPath, dst); err != nil {
+		if backupPath == "" {
+			return err
+		}
+		if restoreErr := modFileRename(backupPath, dst); restoreErr != nil {
+			return fmt.Errorf("replace mod file: %w; restore previous file: %v", err, restoreErr)
+		}
+		return err
+	}
+
+	if backupPath != "" {
+		if err := modFileBackupRemove(backupPath); err != nil {
+			// The new file is already installed. Keep the backup for manual
+			// recovery instead of reporting a false installation failure.
+			log.Printf("[WARN] 清理 MOD 旧文件备份失败 %s: %v", backupPath, err)
+		}
+	}
+	return nil
+}
+
+func backupExistingModFile(dst string) (string, error) {
+	info, err := os.Lstat(dst)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("MOD 目标路径是目录: %s", dst)
+	}
+
+	backupFile, err := os.CreateTemp(filepath.Dir(dst), ".mod-backup-*")
+	if err != nil {
+		return "", fmt.Errorf("create MOD backup path: %w", err)
+	}
+	backupPath := backupFile.Name()
+	if err := backupFile.Close(); err != nil {
+		_ = os.Remove(backupPath)
+		return "", fmt.Errorf("close MOD backup path: %w", err)
+	}
+	if err := os.Remove(backupPath); err != nil {
+		return "", fmt.Errorf("prepare MOD backup path: %w", err)
+	}
+	if err := modFileRename(dst, backupPath); err != nil {
+		return "", fmt.Errorf("backup existing MOD file: %w", err)
+	}
+	return backupPath, nil
 }
 func enableModByName(modName string) error {
 	modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
@@ -1596,165 +1804,5 @@ func UploadMod(c *gin.Context) {
 }
 func installSteamCMD() error {
 	steamcmdDir := filepath.Join(config.DataDir, "steamcmd")
-	if err := os.MkdirAll(steamcmdDir, 0755); err != nil {
-		return fmt.Errorf("创建 SteamCMD 目录失败: %v", err)
-	}
-	// A launcher can exist while SteamCMD is still self-updating. Only a successful
-	// +quit below may make the installation visible as ready to other requests.
-	_ = os.Remove(getSteamCMDReadyMarkerPath())
-	if runtime.GOOS == "linux" {
-		for _, name := range []string{"linux32", "linux64", "package", "steamcmd.sh", "steam.sh", "steam", "steamerrorreporter", "steamerrorreporter64"} {
-			_ = os.RemoveAll(filepath.Join(steamcmdDir, name))
-		}
-		steamcmdURL := "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz"
-		tarPath := filepath.Join(steamcmdDir, "steamcmd_linux.tar.gz")
-		log.Printf("下载 SteamCMD: %s", steamcmdURL)
-		resp, err := http.Get(steamcmdURL)
-		if err != nil {
-			return fmt.Errorf("下载 SteamCMD 失败: %v", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("下载 SteamCMD 失败: HTTP %d", resp.StatusCode)
-		}
-		out, err := os.Create(tarPath)
-		if err != nil {
-			return fmt.Errorf("创建文件失败: %v", err)
-		}
-		defer out.Close()
-		_, err = io.Copy(out, resp.Body)
-		if err != nil {
-			return fmt.Errorf("保存文件失败: %v", err)
-		}
-		log.Printf("解压 SteamCMD...")
-		tarFile, err := os.Open(tarPath)
-		if err != nil {
-			return fmt.Errorf("打开 tar 文件失败: %v", err)
-		}
-		defer tarFile.Close()
-		gzReader, err := gzip.NewReader(tarFile)
-		if err != nil {
-			return fmt.Errorf("创建 gzip reader 失败: %v", err)
-		}
-		defer gzReader.Close()
-		tarReader := tar.NewReader(gzReader)
-		for {
-			header, err := tarReader.Next()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return fmt.Errorf("读取 tar 失败: %v", err)
-			}
-			path := filepath.Join(steamcmdDir, header.Name)
-			if header.Typeflag == tar.TypeDir {
-				dirMode := header.FileInfo().Mode().Perm()
-				if dirMode == 0 {
-					dirMode = 0755
-				}
-				if err := os.MkdirAll(path, dirMode); err != nil {
-					return fmt.Errorf("创建目录失败: %v", err)
-				}
-				continue
-			}
-			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-				return fmt.Errorf("创建父目录失败: %v", err)
-			}
-			fileMode := header.FileInfo().Mode().Perm()
-			if fileMode == 0 {
-				fileMode = 0644
-			}
-			file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileMode)
-			if err != nil {
-				return fmt.Errorf("创建文件失败: %v", err)
-			}
-			_, err = io.Copy(file, tarReader)
-			file.Close()
-			if err != nil {
-				return fmt.Errorf("解压文件失败: %v", err)
-			}
-			if err := os.Chmod(path, fileMode); err != nil {
-				log.Printf("设置文件权限失败 %s: %v", path, err)
-			}
-			if strings.HasSuffix(header.Name, ".sh") ||
-				header.Name == "steamcmd" ||
-				strings.HasSuffix(header.Name, "/steamcmd") ||
-				strings.Contains(header.Name, "linux32/steamcmd") ||
-				strings.Contains(header.Name, "linux64/steamcmd") {
-				if err := os.Chmod(path, 0755); err != nil {
-					log.Printf("设置可执行权限失败 %s: %v", path, err)
-				}
-			}
-		}
-		os.Remove(tarPath)
-		linuxRuntimePath := filepath.Join(steamcmdDir, "linux32", "steamcmd")
-		if _, err := os.Stat(linuxRuntimePath); err != nil {
-			return fmt.Errorf("解压不完整，缺少运行文件: %s", linuxRuntimePath)
-		}
-		if err := os.Chmod(filepath.Join(steamcmdDir, "steamcmd.sh"), 0755); err != nil {
-			log.Printf("设置 steamcmd.sh 权限失败: %v", err)
-		}
-		if err := os.Chmod(linuxRuntimePath, 0755); err != nil {
-			log.Printf("设置 linux32/steamcmd 权限失败: %v", err)
-		}
-		log.Printf("初始化 SteamCMD...")
-		steamcmdPath := filepath.Join(steamcmdDir, "steamcmd.sh")
-		cmd := exec.Command(steamcmdPath, "+quit")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			errMsg := strings.TrimSpace(string(output))
-			if errMsg != "" {
-				return fmt.Errorf("初始化 SteamCMD 失败: %v | %s", err, errMsg)
-			}
-			return fmt.Errorf("初始化 SteamCMD 失败: %v", err)
-		}
-	} else if runtime.GOOS == "windows" {
-		for _, name := range []string{"steamcmd.exe", "steam.dll", "steamerrorreporter.exe", "steamerrorreporter64.exe", "Steam.dll"} {
-			_ = os.RemoveAll(filepath.Join(steamcmdDir, name))
-		}
-		steamcmdURL := "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip"
-		zipPath := filepath.Join(steamcmdDir, "steamcmd.zip")
-		log.Printf("下载 SteamCMD: %s", steamcmdURL)
-		resp, err := http.Get(steamcmdURL)
-		if err != nil {
-			return fmt.Errorf("下载 SteamCMD 失败: %v", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("下载 SteamCMD 失败: HTTP %d", resp.StatusCode)
-		}
-		out, err := os.Create(zipPath)
-		if err != nil {
-			return fmt.Errorf("创建文件失败: %v", err)
-		}
-		defer out.Close()
-		_, err = io.Copy(out, resp.Body)
-		if err != nil {
-			return fmt.Errorf("保存文件失败: %v", err)
-		}
-		cmd := exec.Command("powershell", "-Command",
-			fmt.Sprintf("Expand-Archive -Path '%s' -DestinationPath '%s' -Force", zipPath, steamcmdDir))
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("解压失败: %v", err)
-		}
-		os.Remove(zipPath)
-		log.Printf("初始化 SteamCMD...")
-		steamcmdPath := filepath.Join(steamcmdDir, "steamcmd.exe")
-		cmd = exec.Command(steamcmdPath, "+quit")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			errMsg := strings.TrimSpace(string(output))
-			if errMsg != "" {
-				return fmt.Errorf("初始化 SteamCMD 失败: %v | %s", err, errMsg)
-			}
-			return fmt.Errorf("初始化 SteamCMD 失败: %v", err)
-		}
-	} else {
-		return fmt.Errorf("不支持的操作系统: %s", runtime.GOOS)
-	}
-	if err := markSteamCMDReady(); err != nil {
-		return fmt.Errorf("写入 SteamCMD 就绪标记失败: %v", err)
-	}
-	log.Printf("SteamCMD 安装完成")
-	return nil
+	return installSteamCMDForRuntime(runtime.GOOS, steamcmdDir, defaultSteamCMDInstallHooks())
 }

@@ -36,6 +36,12 @@ func requiredTShockPluginRuntime() (string, string, error) {
 }
 
 func validateUploadedPluginForCurrentTShock(file *multipart.FileHeader) error {
+	if file == nil {
+		return fmt.Errorf("上传插件为空")
+	}
+	if _, err := validatePluginFileName(file.Filename); err != nil {
+		return fmt.Errorf("插件文件名无效: %s", file.Filename)
+	}
 	reader, err := file.Open()
 	if err != nil {
 		return fmt.Errorf("读取上传插件失败: %w", err)
@@ -53,11 +59,25 @@ func validateUploadedPluginForCurrentTShock(file *multipart.FileHeader) error {
 }
 
 func validatePluginFileForCurrentTShock(path string) error {
+	if _, err := validatePluginFileName(filepath.Base(path)); err != nil {
+		return fmt.Errorf("插件文件名无效: %s", filepath.Base(path))
+	}
+	if _, err := validateRegularPluginSource(path); err != nil {
+		return fmt.Errorf("读取插件文件失败: %w", err)
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("读取插件文件失败: %w", err)
 	}
 	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("读取插件文件失败: %w", err)
+	}
+	initialInfo, err := os.Lstat(path)
+	if err != nil || initialInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(initialInfo, openedInfo) {
+		return fmt.Errorf("插件文件在读取时发生变化: %s", path)
+	}
 
 	data, err := io.ReadAll(io.LimitReader(file, maxPluginFrameworkInspectionBytes+1))
 	if err != nil {
@@ -132,7 +152,10 @@ func validateEnabledTShockPlugins(pluginsDir string) error {
 		return fmt.Errorf("读取插件目录失败: %w", err)
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".dll") {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if _, nameErr := validatePluginFileName(entry.Name()); nameErr != nil {
 			continue
 		}
 		if err := validatePluginFileForCurrentTShock(filepath.Join(pluginsDir, entry.Name())); err != nil {
