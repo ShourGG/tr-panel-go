@@ -71,22 +71,20 @@ rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 htt
 
 ### 本地构建与发布
 
-仓库同时保存 Go 后端和可编辑的 `frontend/` 源码。 `web/dist` 是 Go 二进制实际嵌入的目录，`frontend/dist` 是同一产物的镜像；两者都是生成文件，不能手工修改。 `tools/build-release.ps1` 会在临时目录构建前端，逐文件校验后以带回滚副本的方式同步两份 dist，再生成 Linux `amd64` 单文件、`SHA256SUMS` 和构建清单。
+`web/dist` 是 Go 二进制嵌入的前端资源，`frontend/dist` 是同一产物的镜像。使用 `-PrepareFrontend` 生成并同步两份目录，再把它们与版本修改一起提交。正式打包从这个干净的提交重新构建前端，逐文件核对两份目录，然后生成 Linux `amd64` 单文件、`SHA256SUMS` 和构建清单。
 
-每个新版本必须先把 `frontend/package.json` 的 `version` 改成同一个版本号。不要复用已发布的 `v1.5.1-dev.23` 标签。完整的本地测试、构建、提交与 GitHub 发布顺序如下：
+先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本。准备好候选分支后执行以下命令。
 
 ```powershell
-$version = '1.5.1-dev.24'
-# 先将 frontend/package.json 中的 version 改为 $version
-.\tools\build-release.ps1 -Version "v$version"
-git add .
-git commit -m "release: v$version"
-git tag "v$version"
-git push origin main --tags
-.\tools\publish-release.ps1 -Version "v$version"
+$version = 'v1.5.1'
+.\tools\build-release.ps1 -Version $version -PrepareFrontend
+git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
+git commit -m "release: $version"
+.\tools\build-release.ps1 -Version $version
 ```
 
-构建脚本固定执行 `go test -count=1 ./...`、`go vet ./...`、`git diff --check`、`npm ci`、前端路由合同测试、完整 `npm audit`、Vite 生产构建、双 dist 哈希校验和 ELF 校验。 `publish-release.ps1` 只接受工作树干净、已推送且指向当前 `HEAD` 的新标签；它拒绝覆盖已有 GitHub Release，并上传 `terraria-panel`、`SHA256SUMS` 与 `build-manifest.json`。稳定版发布时加上 `-Stable`。
+GitHub 发布前，将验收通过的提交合入主分支。如果合入产生新提交，从最终提交重新打包。推送该提交和对应的新标签后，运行 `tools/publish-release.ps1 -Version $version`，稳定版额外传入 `-Stable`。发布脚本会核对远端标签、清单、校验和及二进制内嵌的提交，并拒绝覆盖已有 GitHub Release。
+
 
 ---
 

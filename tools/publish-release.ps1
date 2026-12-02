@@ -58,12 +58,57 @@ if ($tagCommit -ne $headCommit) {
     throw "Tag $Version must point at HEAD ($headCommit), but points at $tagCommit."
 }
 
-Invoke-Native "git" @("ls-remote", "--exit-code", "--tags", "origin", "refs/tags/$Version") | Out-Null
-
-$expectedChecksum = ((Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant() + "  terraria-panel")
+$binaryHash = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$expectedChecksum = "$binaryHash  terraria-panel"
 $publishedChecksum = (Get-Content -LiteralPath $checksumsPath -Raw).Trim()
 if ($publishedChecksum -ne $expectedChecksum) {
     throw "SHA256SUMS does not match the release binary. Rebuild the release candidate."
+}
+
+$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+if ($manifest.version -cne $Version -or $manifest.gitCommit -ne $tagCommit) {
+    throw "Build manifest version or Git commit does not match tag $Version ($tagCommit)."
+}
+if ($manifest.binarySha256 -ne $binaryHash) {
+    throw "Build manifest SHA-256 does not match the release binary."
+}
+$frontendIndexPath = Join-Path $repoRoot "web/dist/index.html"
+$frontendIndexHash = (Get-FileHash -LiteralPath $frontendIndexPath -Algorithm SHA256).Hash
+if ($manifest.frontendIndexSha256 -ne $frontendIndexHash) {
+    throw "Build manifest SHA-256 does not match web/dist/index.html at $tagCommit."
+}
+
+$buildVcs = @{}
+foreach ($line in (Invoke-Native "go" @("version", "-m", $binaryPath))) {
+    if ($line -match '^\s*build\s+(vcs\.(?:revision|modified))=(\S+)\s*$') {
+        $buildVcs[$Matches[1]] = $Matches[2]
+    }
+}
+if ($buildVcs["vcs.revision"] -ne $tagCommit -or $buildVcs["vcs.modified"] -cne "false") {
+    throw "Release binary must be built from a clean checkout of $tagCommit. Found vcs.revision='$($buildVcs["vcs.revision"])' and vcs.modified='$($buildVcs["vcs.modified"])'."
+}
+
+$remoteTagRef = "refs/tags/$Version"
+$remotePeeledTagRef = "$remoteTagRef^{}"
+$remoteTagLines = Invoke-Native "git" @(
+    "ls-remote", "--exit-code", "--tags",
+    "https://github.com/$repository.git", $remoteTagRef, $remotePeeledTagRef
+)
+$remoteTags = @{}
+foreach ($line in $remoteTagLines) {
+    if ($line -match '^([0-9a-f]+)\t(.*)$') {
+        $remoteTags[$Matches[2]] = $Matches[1]
+    }
+}
+if (-not $remoteTags.ContainsKey($remoteTagRef)) {
+    throw "Tag $Version does not exist in $repository."
+}
+$remoteTagCommit = $remoteTags[$remotePeeledTagRef]
+if (-not $remoteTagCommit) {
+    $remoteTagCommit = $remoteTags[$remoteTagRef]
+}
+if ($remoteTagCommit -ne $tagCommit) {
+    throw "Remote tag $Version in $repository points at $remoteTagCommit instead of $tagCommit."
 }
 
 & gh release view $Version --repo $repository *> $null
@@ -76,6 +121,7 @@ $flags = @(
     $binaryPath, $checksumsPath, $manifestPath,
     "--repo", $repository,
     "--title", "TR Panel $Version",
+    "--verify-tag",
     "--notes-file", $notesPath
 )
 if (-not $Stable) {

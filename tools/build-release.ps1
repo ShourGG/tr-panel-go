@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Version = "",
-    [string]$FrontendDir = ""
+    [string]$FrontendDir = "",
+    [switch]$PrepareFrontend
 )
 
 $ErrorActionPreference = "Stop"
@@ -59,7 +60,7 @@ if ($package.version -ne $versionNumber) {
 }
 
 $releaseDir = Join-Path $repoRoot "dist\release\$Version"
-if (Test-Path -LiteralPath $releaseDir) {
+if (-not $PrepareFrontend -and (Test-Path -LiteralPath $releaseDir)) {
     throw "Release directory already exists: $releaseDir. Refusing to overwrite a prior candidate."
 }
 
@@ -67,7 +68,16 @@ $binaryPath = Join-Path $releaseDir "terraria-panel"
 $checksumsPath = Join-Path $releaseDir "SHA256SUMS"
 $notesPath = Join-Path $releaseDir "release-notes.md"
 $manifestPath = Join-Path $releaseDir "build-manifest.json"
-$stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) "tr-panel-frontend-$versionNumber-$([Guid]::NewGuid().ToString('N'))"
+$tempRoot = (Resolve-Path -LiteralPath ([System.IO.Path]::GetTempPath())).Path
+$stagingDir = Join-Path $tempRoot "tr-panel-frontend-$([Guid]::NewGuid().ToString('N'))"
+
+if (-not $PrepareFrontend) {
+    $status = @(Invoke-Native "git" @("status", "--porcelain", "--untracked-files=all"))
+    if ($status.Count -ne 0) {
+        throw "Working tree is not clean. Run with -PrepareFrontend and commit the release inputs before building."
+    }
+    $gitCommit = (Invoke-Native "git" @("rev-parse", "HEAD")).Trim()
+}
 
 Write-Host "== TR Panel release build $Version ==" -ForegroundColor Cyan
 Write-Host "Repository: $repoRoot"
@@ -110,8 +120,14 @@ try {
         throw "Frontend build did not produce index.html in the isolated staging directory."
     }
 
-    Write-Host "[6/9] Transactional frontend synchronization" -ForegroundColor Yellow
-    & $syncScript -SourceDir $stagingDir
+    if ($PrepareFrontend) {
+        Write-Host "[6/9] Transactional frontend synchronization" -ForegroundColor Yellow
+        & $syncScript -SourceDir $stagingDir
+        Write-Host "Frontend prepared. Commit the source and both frontend bundles before running the release build."
+        return
+    }
+
+    Write-Host "[6/9] Verify committed frontend bundles" -ForegroundColor Yellow
     & $verifyScript -ExpectedDir $stagingDir
 
     Write-Host "[7/9] Linux amd64 build" -ForegroundColor Yellow
@@ -123,7 +139,7 @@ try {
         $env:CGO_ENABLED = "0"
         $env:GOOS = "linux"
         $env:GOARCH = "amd64"
-        Invoke-Native "go" @("build", "-trimpath", "-ldflags=-s -w -X terraria-panel/buildinfo.Version=$versionNumber", "-o", $binaryPath, ".") $repoRoot
+        Invoke-Native "go" @("build", "-buildvcs=true", "-trimpath", "-ldflags=-s -w -X terraria-panel/buildinfo.Version=$versionNumber", "-o", $binaryPath, ".") $repoRoot
     } finally {
         $env:CGO_ENABLED = $oldCgo
         $env:GOOS = $oldGoos
@@ -135,13 +151,17 @@ try {
     if ($bytes.Length -lt 4 -or $bytes[0] -ne 0x7f -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4c -or $bytes[3] -ne 0x46) {
         throw "Build output is not an ELF binary: $binaryPath"
     }
+    $buildInfo = (Invoke-Native "go" @("version", "-m", $binaryPath)) -join "`n"
+    if ($buildInfo -notmatch "(?m)^\s*build\s+vcs\.revision=$gitCommit\s*$" -or
+        $buildInfo -notmatch '(?m)^\s*build\s+vcs\.modified=false\s*$') {
+        throw "The binary must record commit $gitCommit and a clean worktree."
+    }
+    if ((Invoke-Native "git" @("rev-parse", "HEAD")).Trim() -ne $gitCommit -or
+        @(Invoke-Native "git" @("status", "--porcelain", "--untracked-files=all")).Count -ne 0) {
+        throw "The worktree changed during the build."
+    }
     $hash = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath $checksumsPath -Value "$hash  terraria-panel" -Encoding ascii
-
-    $gitCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "Unable to resolve the current Git commit."
-    }
     $frontendIndexHash = (Get-FileHash -LiteralPath (Join-Path $stagingDir "index.html") -Algorithm SHA256).Hash.ToLowerInvariant()
     $buildManifest = [ordered]@{
         version = $Version
@@ -169,6 +189,9 @@ try {
     Write-Host "Manifest: $manifestPath"
 } finally {
     if (Test-Path -LiteralPath $stagingDir) {
-        Remove-Item -LiteralPath $stagingDir -Recurse -Force
+        $resolvedStage = (Resolve-Path -LiteralPath $stagingDir).Path
+        if ((Split-Path -Parent $resolvedStage) -eq $tempRoot -and (Split-Path -Leaf $resolvedStage) -match '^tr-panel-frontend-[a-f0-9]{32}$') {
+            Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+        }
     }
 }
