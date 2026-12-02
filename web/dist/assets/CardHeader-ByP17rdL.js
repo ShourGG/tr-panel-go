@@ -1,1 +1,0 @@
-import{P as s,St as a,j as t,m as r,rt as e,v as o}from"./monaco-editor-0FacBris.js";import{n as l}from"./dist-DCjScUdf.js";var m=o({__name:"CardHeader",setup:o=>(o,m)=>(t(),r("div",{class:a(e(l)("flex flex-col space-y-1.5 p-6",o.$attrs.class??""))},[s(o.$slots,"default")],2))});export{m as t};

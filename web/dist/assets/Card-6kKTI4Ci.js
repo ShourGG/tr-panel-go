@@ -1,1 +1,0 @@
-import{P as s,St as a,j as r,m as o,rt as t,v as d}from"./monaco-editor-0FacBris.js";import{n as e}from"./dist-DCjScUdf.js";var i=d({__name:"Card",setup:d=>(d,i)=>(r(),o("div",{class:a(t(e)("rounded-lg border bg-card text-card-foreground shadow-sm transition-colors duration-150",d.$attrs.class??""))},[s(d.$slots,"default")],2))});export{i as t};

@@ -1,0 +1,1 @@
+function r(r){const t=Array.isArray(r)?r[0]:r;if("string"!=typeof t||!/^\d+$/.test(t))return;const e=Number(t);return Number.isSafeInteger(e)&&e>0?e:void 0}export{r as t};

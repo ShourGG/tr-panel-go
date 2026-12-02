@@ -1,0 +1,5 @@
+# Keep Vite inputs and generated bundles consistent across Git checkouts.
+/frontend/index.html text eol=lf
+/frontend/public/** text=auto eol=lf
+/frontend/dist/** -text
+/web/dist/** -text

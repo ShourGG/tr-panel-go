@@ -10,88 +10,7 @@
     
     <title>泰拉瑞亚服务器管理面板 v2.0</title>
     
-    <style>
-      /* 使用系统字体 */
-      * {
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
-      }
-      
-      /* 预加载背景 */
-      body {
-        margin: 0;
-        padding: 0;
-        background: linear-gradient(to bottom right, #f0f9ff, #e0f2fe, #f0f9ff);
-      }
-      
-      /* H形状预加载动画 */
-      .app-loader {
-        position: fixed;
-        top: 0;
-        left: 0;
-        width: 100%;
-        height: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: linear-gradient(to bottom right, #f0f9ff, #e0f2fe, #f0f9ff);
-        z-index: 9999;
-      }
-      
-      .loader-container {
-        display: flex;
-        gap: 10px;
-      }
-      
-      .loader-bar {
-        width: 8px;
-        height: 50px;
-        background: linear-gradient(180deg, #3b82f6, #8b5cf6);
-        border-radius: 4px;
-        animation: pulse 1.4s ease-in-out infinite;
-        box-shadow: 0 4px 12px rgba(59, 130, 246, 0.3);
-      }
-      
-      .loader-bar:nth-child(1) {
-        animation-delay: 0s;
-      }
-      
-      .loader-bar:nth-child(2) {
-        height: 25px;
-        align-self: center;
-        animation-delay: 0.2s;
-      }
-      
-      .loader-bar:nth-child(3) {
-        animation-delay: 0.4s;
-      }
-      
-      @keyframes pulse {
-        0%, 100% {
-          opacity: 0.4;
-          transform: scaleY(0.85);
-        }
-        50% {
-          opacity: 1;
-          transform: scaleY(1);
-        }
-      }
-      
-      /* 深色模式下的预加载 */
-      html.dark .app-loader {
-        background: linear-gradient(to bottom right, #0f172a, #1e293b, #0f172a);
-      }
-      
-      html.dark body {
-        background: linear-gradient(to bottom right, #0f172a, #1e293b, #0f172a);
-      }
-      
-      /* 加载完成后隐藏 */
-      .app-loader.loaded {
-        opacity: 0;
-        transition: opacity 0.3s ease;
-        pointer-events: none;
-      }
-    </style>
+    <style>*{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica Neue,sans-serif}body{background:linear-gradient(to bottom right,#f0f9ff,#e0f2fe,#f0f9ff);margin:0;padding:0}.app-loader{z-index:9999;background:linear-gradient(to bottom right,#f0f9ff,#e0f2fe,#f0f9ff);justify-content:center;align-items:center;width:100%;height:100%;display:flex;position:fixed;top:0;left:0}.loader-container{gap:10px;display:flex}.loader-bar{background:linear-gradient(#3b82f6,#8b5cf6);border-radius:4px;width:8px;height:50px;animation:1.4s ease-in-out infinite pulse;box-shadow:0 4px 12px #3b82f64d}.loader-bar:first-child{animation-delay:0s}.loader-bar:nth-child(2){align-self:center;height:25px;animation-delay:.2s}.loader-bar:nth-child(3){animation-delay:.4s}@keyframes pulse{0%,to{opacity:.4;transform:scaleY(.85)}50%{opacity:1;transform:scaleY(1)}}html.dark .app-loader,html.dark body{background:linear-gradient(to bottom right,#0f172a,#1e293b,#0f172a)}.app-loader.loaded{opacity:0;pointer-events:none;transition:opacity .3s}</style>
     
     <script>
       // 立即应用保存的主题，避免闪烁
@@ -102,11 +21,11 @@
         }
       })()
     </script>
-    <script type="module" crossorigin src="/assets/index-ChGqfjOj.js"></script>
-    <link rel="modulepreload" crossorigin href="/assets/monaco-editor-0FacBris.js">
-    <link rel="modulepreload" crossorigin href="/assets/vue-vendor-Dr4cOTP1.js">
-    <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-H_PjY6_i.js">
-    <link rel="modulepreload" crossorigin href="/assets/axios-DRIEb4lO.js">
+    <script type="module" crossorigin src="/assets/index-Dn02V4OA.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/monaco-editor-B4e7Y7oY.js">
+    <link rel="modulepreload" crossorigin href="/assets/vue-vendor-B8MoyswD.js">
+    <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-YfjEHqp5.js">
+    <link rel="modulepreload" crossorigin href="/assets/axios-Druw5jgU.js">
     <link rel="stylesheet" crossorigin href="/assets/index-B3Uvudde.css">
   </head>
   <body>
