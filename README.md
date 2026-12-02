@@ -69,6 +69,17 @@ rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 htt
 
 如果使用 GitHub 直连较慢，把 `--version` 后的标签换成已发布的版本即可；不要把 `80`、`443` 或已被其他程序占用的 `7500` 当作面板端口。
 
+### 新机一键初始化
+
+将本分支的 `tr.sh` 放到 Ubuntu 24.04 或 Debian 12 的 `amd64` 测试机上。先查看安装计划，再执行初始化。
+
+```bash
+bash ./tr.sh --init --check --port 8800 --steamcmd-deps
+sudo bash ./tr.sh --init --port 8800 --steamcmd-deps
+```
+
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.2`。在 Debian 12 上使用自动 .NET 安装需要包含该功能的面板版本。
+
 ### Debian 12
 
 在最小化 Debian 12（Bookworm）上，先以 root 安装脚本的依赖。

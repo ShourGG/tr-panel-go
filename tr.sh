@@ -417,25 +417,31 @@ check_root() {
 }
 
 validate_port() {
-    if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    if ! [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
         echo -e "${RED}错误: 端口必须是 1-65535 之间的数字${NC}"
         exit 2
+    fi
+    PORT=$((10#$PORT))
+}
+
+check_systemd_manager() {
+    if ! command -v systemctl >/dev/null 2>&1 || \
+       ! systemctl show --property=Version --value >/dev/null 2>&1; then
+        echo -e "${RED}错误：无法连接正在运行的 systemd 系统管理器。${NC}" >&2
+        return 1
     fi
 }
 
 check_install_requirements() {
     local tool
-    for tool in curl sha256sum systemctl; do
+    for tool in curl sha256sum; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             echo -e "${RED}错误：缺少 ${tool}。请在启用 systemd 的系统上安装 curl、ca-certificates 和 coreutils 后重试。${NC}" >&2
             return 1
         fi
     done
 
-    if ! systemctl show --property=Version --value >/dev/null 2>&1; then
-        echo -e "${RED}错误：无法连接正在运行的 systemd 系统管理器。${NC}" >&2
-        return 1
-    fi
+    check_systemd_manager
 }
 
 get_service_port() {
@@ -513,6 +519,106 @@ wait_for_service_health() {
         sleep 1
     done
     return 1
+}
+
+check_init_port() {
+    local listeners
+    if ! listeners=$(ss -H -ltn "sport = :$PORT"); then
+        echo '无法检查面板端口占用。' >&2
+        return 1
+    fi
+    if [ -n "$listeners" ]; then
+        printf '端口 %s 已被占用，请用 --port 指定其他端口。\n' "$PORT" >&2
+        return 1
+    fi
+}
+
+initialize_server() {
+    local check_only="$1" steamcmd_deps="$2"
+    local ID= VERSION_ID= PRETTY_NAME= package package_status existing_port init_lock
+    local existing_install=0
+    local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
+    local -a packages=(curl ca-certificates coreutils openssl iproute2) missing=()
+    local -a apt_opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+
+    validate_port
+    if [ -n "$VERSION_OVERRIDE" ] && ! validate_version_tag "$VERSION_OVERRIDE"; then
+        echo "无效的版本标签：$VERSION_OVERRIDE" >&2
+        return 2
+    fi
+    if [ -r /etc/os-release ]; then
+        . /etc/os-release
+    fi
+    case "$ID:$VERSION_ID:$(uname -m)" in
+        ubuntu:24.04:x86_64|debian:12:x86_64) ;;
+        *) echo '初始化支持 Ubuntu 24.04 和 Debian 12 的 x86_64 系统。' >&2; return 1 ;;
+    esac
+    check_systemd_manager || return 1
+    if ! command -v apt-get >/dev/null 2>&1 || ! command -v dpkg-query >/dev/null 2>&1; then
+        echo '初始化需要 apt-get 与 dpkg-query。' >&2
+        return 1
+    fi
+    if [ "$steamcmd_deps" = 1 ]; then
+        packages+=(libc6-i386 lib32gcc-s1 lib32stdc++6)
+    fi
+    for package in "${packages[@]}"; do
+        package_status=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)
+        if [ "$package_status" != installed ]; then
+            missing+=("$package")
+        fi
+    done
+
+    printf '系统 %s，systemd 可用，计划端口 %s。\n' "${PRETTY_NAME:-$ID $VERSION_ID}" "$PORT"
+    if [ "${#missing[@]}" -gt 0 ]; then
+        printf '待安装的依赖：%s\n' "${missing[*]}"
+    else
+        echo '所需依赖均已安装。'
+    fi
+
+    if [ "$check_only" != 1 ]; then
+        check_root
+        # Serialize package setup, the existence check, and initial service creation.
+        exec {init_lock}>/run/lock/tr-panel-init.lock || return 1
+        if ! flock -n "$init_lock"; then
+            echo '无法取得 TR Panel 初始化锁，请确认 flock 可用且没有其他初始化正在运行。' >&2
+            return 1
+        fi
+    fi
+
+    if [ -e "$INSTALL_DIR/tr-panel" ] || [ -d "$INSTALL_DIR/data" ] || \
+       systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1; then
+        existing_install=1
+        echo '检测到现有面板安装或数据。'
+    elif command -v ss >/dev/null 2>&1; then
+        check_init_port || return 1
+    elif [ "$check_only" = 1 ]; then
+        echo '安装 iproute2 后将检查端口占用。'
+    fi
+    if [ "$check_only" = 1 ]; then
+        return 0
+    fi
+
+    if [ "${#missing[@]}" -gt 0 ]; then
+        if ! apt-get "${apt_opts[@]}" update -qq -o APT::Update::Error-Mode=any || \
+           ! DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" -o DPkg::Lock::Timeout=60 \
+             install -y --no-install-recommends --no-remove "${missing[@]}"; then
+            echo '依赖安装失败，面板初始化已停止。' >&2
+            return 1
+        fi
+    fi
+
+    if [ "$existing_install" = 1 ]; then
+        existing_port=$(get_service_port "$service_file" 2>/dev/null || true)
+        if [[ "$existing_port" =~ ^[1-9][0-9]{0,4}$ ]] && wait_for_service_health 1 "$existing_port"; then
+            printf '面板已初始化并通过健康检查，监听端口 %s。\n' "$existing_port"
+            return 0
+        fi
+        echo '检测到已有面板文件或服务。请检查当前实例，恢复或更新时使用 --install。' >&2
+        return 1
+    fi
+
+    check_init_port || return 1
+    install_service
 }
 
 rollback_install() {
@@ -927,11 +1033,27 @@ uninstall() {
     fi
 }
 
-# 非交互安装：wget/curl 后直接执行 ./tr.sh --install --port 8800
-if [ "${1:-}" = "--install" ] || [ "${TR_PANEL_AUTO_INSTALL:-}" = "1" ]; then
+# 非交互初始化与安装
+if [ "${1:-}" = "--init" ] || [ "${1:-}" = "--install" ] || [ "${TR_PANEL_AUTO_INSTALL:-}" = "1" ]; then
+    init_mode=0
+    init_check=0
+    init_steamcmd_deps=0
+    [ "${1:-}" = "--init" ] && init_mode=1
     shift || true
     while [ "$#" -gt 0 ]; do
         case "$1" in
+            --check|--steamcmd-deps)
+                if [ "$init_mode" -ne 1 ]; then
+                    printf '%s 仅用于 --init。\n' "$1" >&2
+                    exit 2
+                fi
+                if [ "$1" = "--check" ]; then
+                    init_check=1
+                else
+                    init_steamcmd_deps=1
+                fi
+                shift
+                ;;
             --port)
                 if [ "$#" -lt 2 ]; then
                     echo -e "${RED}错误: --port 需要一个端口值${NC}"
@@ -982,6 +1104,10 @@ if [ "${1:-}" = "--install" ] || [ "${TR_PANEL_AUTO_INSTALL:-}" = "1" ]; then
                 ;;
         esac
     done
+    if [ "$init_mode" = 1 ]; then
+        initialize_server "$init_check" "$init_steamcmd_deps"
+        exit $?
+    fi
     install_service
     exit $?
 fi
