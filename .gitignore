@@ -16,7 +16,7 @@ terraria-panel
 
 # 日志
 *.log
-logs/
+/logs/
 
 # 数据库
 *.db
