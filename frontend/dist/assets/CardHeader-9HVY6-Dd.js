@@ -1,1 +1,0 @@
-import{A as s,N as a,m as t,nt as e,v as o,xt as r}from"./monaco-editor-B4e7Y7oY.js";import{n as l}from"./dist-DCjScUdf.js";var m=o({__name:"CardHeader",setup:o=>(o,m)=>(s(),t("div",{class:r(e(l)("flex flex-col space-y-1.5 p-6",o.$attrs.class??""))},[a(o.$slots,"default")],2))});export{m as t};
