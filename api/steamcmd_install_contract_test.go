@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -62,6 +63,83 @@ func steamCMDInstallTestHooks(t *testing.T, goos string, client *http.Client, ur
 		return command
 	}
 	return hooks
+}
+
+func TestSteamCMDInitializationPackageURLFallback(t *testing.T) {
+	const packageURL = "https://client-update.akamai.steamstatic.com/"
+	testCases := []struct {
+		name     string
+		goos     string
+		cdn      string
+		wantArgs [][]string
+	}{
+		{
+			name:     "default keeps native routing",
+			goos:     "linux",
+			wantArgs: [][]string{{"+quit"}},
+		},
+		{
+			name:     "Linux option falls back after first failure",
+			goos:     "linux",
+			cdn:      "akamai",
+			wantArgs: [][]string{{"-overridepackageurl", packageURL, "+quit"}, {"+quit"}},
+		},
+		{
+			name:     "Windows keeps native routing",
+			goos:     "windows",
+			cdn:      "akamai",
+			wantArgs: [][]string{{"+quit"}},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Setenv("STEAMCMD_UPDATE_CDN", testCase.cdn)
+			stageDir := t.TempDir()
+			launcherPath := filepath.Join(stageDir, "fixture-launcher")
+			hooks := steamCMDInstallTestHooks(t, testCase.goos, nil, nil, "success")
+			if testCase.cdn == "" && hooks.initializationPackageURL != "" {
+				t.Fatalf("default initialization package URL = %q, want empty", hooks.initializationPackageURL)
+			}
+			runSuccess := hooks.commandContext
+			runFailure := steamCMDInstallTestHooks(t, testCase.goos, nil, nil, "failure").commandContext
+			hooks.initializationRetryDelay = func(int) time.Duration { return 0 }
+
+			var attempts int
+			var command *exec.Cmd
+			hooks.commandContext = func(ctx context.Context, path string, args ...string) *exec.Cmd {
+				if path != launcherPath {
+					t.Fatalf("launcher = %q, want %q", path, launcherPath)
+				}
+				if command != nil && command.Dir != stageDir {
+					t.Fatalf("failed attempt working directory = %q, want %q", command.Dir, stageDir)
+				}
+				if attempts >= len(testCase.wantArgs) {
+					t.Fatalf("unexpected invocation %d with args %q", attempts+1, args)
+				}
+				if want := testCase.wantArgs[attempts]; !slices.Equal(args, want) {
+					t.Fatalf("invocation %d args = %q, want %q", attempts+1, args, want)
+				}
+				attempts++
+				if attempts < len(testCase.wantArgs) {
+					command = runFailure(ctx, path, args...)
+				} else {
+					command = runSuccess(ctx, path, args...)
+				}
+				return command
+			}
+
+			if err := runSteamCMDInitialization(testCase.goos, stageDir, launcherPath, hooks); err != nil {
+				t.Fatalf("initialize SteamCMD: %v", err)
+			}
+			if attempts != len(testCase.wantArgs) {
+				t.Fatalf("invocations = %d, want %d", attempts, len(testCase.wantArgs))
+			}
+			if command.Dir != stageDir {
+				t.Fatalf("successful attempt working directory = %q, want %q", command.Dir, stageDir)
+			}
+		})
+	}
 }
 
 func TestInstallSteamCMDPublishesInitializedCandidateAndPreservesWorkshopData(t *testing.T) {

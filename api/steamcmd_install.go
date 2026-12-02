@@ -24,6 +24,7 @@ const (
 	steamCMDInstallerMaxDownloadSize = 128 << 20
 	steamCMDInstallerMaxExpandedSize = 1 << 30
 	steamCMDInstallerMaxEntries      = 20000
+	steamCMDAkamaiUpdateURL          = "https://client-update.akamai.steamstatic.com/"
 )
 
 var errSteamCMDInstallerIdleTimeout = errors.New("SteamCMD installer body read idle timeout")
@@ -36,6 +37,7 @@ type steamCMDInstallHooks struct {
 	idleTimeout              time.Duration
 	retryDelay               func(int) time.Duration
 	commandContext           func(context.Context, string, ...string) *exec.Cmd
+	initializationPackageURL string
 	initializationAttempts   int
 	initializationTimeout    time.Duration
 	initializationRetryDelay func(int) time.Duration
@@ -51,8 +53,13 @@ func defaultSteamCMDInstallHooks() steamCMDInstallHooks {
 	transport.TLSHandshakeTimeout = 30 * time.Second
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	transport.ExpectContinueTimeout = 30 * time.Second
+	var initializationPackageURL string
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("STEAMCMD_UPDATE_CDN")), "akamai") {
+		initializationPackageURL = steamCMDAkamaiUpdateURL
+	}
 	return steamCMDInstallHooks{
-		httpClient: &http.Client{Transport: transport},
+		initializationPackageURL: initializationPackageURL,
+		httpClient:               &http.Client{Transport: transport},
 		installerURLs: map[string][]string{
 			"linux": {
 				"https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz",
@@ -120,7 +127,7 @@ func installSteamCMDForRuntime(goos, targetDir string, hooks steamCMDInstallHook
 	}
 
 	log.Printf("初始化 SteamCMD 隔离候选...")
-	if err := runSteamCMDInitialization(stageDir, launcherPath, hooks); err != nil {
+	if err := runSteamCMDInitialization(goos, stageDir, launcherPath, hooks); err != nil {
 		return err
 	}
 	if err := validateStagedSteamCMD(goos, launcherPath, runtimePath); err != nil {
@@ -664,12 +671,19 @@ func validateStagedSteamCMD(goos, launcherPath, runtimePath string) error {
 	return nil
 }
 
-func runSteamCMDInitialization(stageDir, launcherPath string, hooks steamCMDInstallHooks) error {
+func runSteamCMDInitialization(goos, stageDir, launcherPath string, hooks steamCMDInstallHooks) error {
 	failures := make([]string, 0, hooks.initializationAttempts)
 	for attempt := 1; attempt <= hooks.initializationAttempts; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), hooks.initializationTimeout)
-		command := hooks.commandContext(ctx, launcherPath, "+quit")
+		args := []string{"+quit"}
+		if goos == "linux" && attempt == 1 && hooks.initializationPackageURL != "" {
+			args = []string{"-overridepackageurl", hooks.initializationPackageURL, "+quit"}
+			log.Printf("SteamCMD 首次自更新使用 Valve Akamai 节点")
+		}
+		command := hooks.commandContext(ctx, launcherPath, args...)
 		command.Dir = stageDir
+		command.WaitDelay = 5 * time.Second
+		configureSteamCMDInitializationCommand(command)
 		output, commandErr := command.CombinedOutput()
 		contextErr := ctx.Err()
 		cancel()
