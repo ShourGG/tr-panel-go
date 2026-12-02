@@ -105,6 +105,8 @@
 > [!IMPORTANT]
 > **系统要求**：Linux `amd64`，支持 **Ubuntu 24.04 LTS** 和 **Debian 12**，需运行 systemd。请勿将 `80`、`443` 或已被其他服务占用的端口用作面板端口。
 
+最小化 Debian 12 请先在 root shell 中运行 `apt-get update && apt-get install -y bash curl ca-certificates coreutils`。如使用 `wget` 下载安装脚本，还需安装 `wget`。
+
 ### 方式一：交互式安装脚本（推荐）
 
 **使用 `wget`：**
@@ -134,23 +136,16 @@ rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 htt
 
 ### 新机一键初始化
 
-将上文下载的 `tr.sh` 放到 Ubuntu 24.04 或 Debian 12 的 `amd64` 服务器上。先查看安装计划，再执行初始化。
+将上文下载的 `tr.sh` 放到 Ubuntu 24.04 或 Debian 12 的 `amd64` 服务器上。先查看安装计划，再在 root shell 中执行初始化（也可使用 sudo）。
 
 ```bash
 bash ./tr.sh --init --check --port 8800 --steamcmd-deps
-sudo bash ./tr.sh --init --port 8800 --steamcmd-deps
+bash ./tr.sh --init --port 8800 --steamcmd-deps
 ```
 
 `--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.2`。
 
 ### Debian 12
-
-在最小化 Debian 12（Bookworm）上，先以 root 安装脚本的依赖。
-
-```bash
-apt-get update
-apt-get install -y bash curl ca-certificates coreutils
-```
 
 原版服务端无需安装系统 .NET。面板从 Microsoft 的 Debian 12 软件源按需安装 TShock 5 的 .NET 6、TShock 6 的 .NET 9 和 tModLoader 的 .NET 8。TShock 的“修复 .NET 环境”会重装目标运行时及所需的启动组件，并保留其他 .NET 运行时。网络需要能访问 Debian 和 Microsoft 软件源，以及所选游戏服务端的下载站点。使用 Workshop 时还需访问 Steam 下载服务。
 
