@@ -25,17 +25,42 @@ export function getDownloadingMods() {
   })
 }
 
+export interface SteamCMDSetupStatus {
+  running: boolean
+  step: number
+  total: number
+  stepName: string
+  done: boolean
+  success: boolean
+  error: string
+}
+
+export interface SteamCMDStatus {
+  os: string
+  installed: boolean
+  launcher_exists?: boolean
+  ready?: boolean
+  needs_repair?: boolean
+  deps_installed: boolean
+  deps_commands?: string[]
+  downloaded_mods: number
+  path: string
+  message?: string
+  setup?: SteamCMDSetupStatus
+}
+
 export function getSteamCMDStatus() {
-  return api({
+  return api<{ success: boolean; data: SteamCMDStatus }>({
     url: '/steamcmd/status',
-    method: 'get'
+    method: 'get',
+    timeout: 10000
   })
 }
 
 export function installSteamCMD() {
-  return api({
+  return api<{ success: boolean; data?: SteamCMDSetupStatus }>({
     url: '/steamcmd/install',
     method: 'post',
-    timeout: 300000
+    timeout: 10000
   })
 }

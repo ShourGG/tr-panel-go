@@ -85,16 +85,22 @@
         <AlertTriangle class="mx-auto h-12 w-12 text-amber-500 mb-4" />
         <h2 class="text-xl font-bold mb-2">{{ t('workshop.workshopUnavailable') }}</h2>
         <p class="text-muted-foreground mb-6">{{ t('workshop.workshopUnavailableDesc') }}</p>
-        <div class="flex justify-center gap-3">
+        <p v-if="installingSteamCMD" role="status" class="mb-4 text-sm text-muted-foreground">
+          {{ setup?.stepName || t('install.preparing') }}
+          <span v-if="setup?.total" class="ml-1 font-mono">{{ setup.step }}/{{ setup.total }}</span>
+        </p>
+        <p v-if="setupError || statusError" role="alert" class="mb-4 whitespace-pre-wrap break-words text-sm text-destructive">{{ setupError || statusError }}</p>
+        <div class="flex flex-wrap justify-center gap-3">
           <Button @click="handleGoInstallPage">
             <Wrench class="mr-2 h-4 w-4" />
             {{ t('workshop.goToInstall') }}
           </Button>
-          <Button variant="outline" v-if="workshopState.steamcmd === 'ready'" @click="installSteamCMD">
-            <Download class="mr-2 h-4 w-4" />
-            {{ t('workshop.installSteamCMD') }}
+          <Button v-if="statusKnown" variant="outline" :disabled="installingSteamCMD || statusLoading" @click="startSteamCMDSetup">
+            <Loader2 v-if="installingSteamCMD" class="mr-2 h-4 w-4 animate-spin" />
+            <Download v-else class="mr-2 h-4 w-4" />
+            {{ installingSteamCMD ? t('install.installingSteamcmd') : t('install.installSteamcmd') }}
           </Button>
-          <Button variant="outline" @click="loadWorkshopRequirements">
+          <Button variant="outline" :disabled="statusLoading" @click="loadSteamCMDStatus">
             <RefreshCw class="mr-2 h-4 w-4" />
             {{ t('workshop.recheck') }}
           </Button>
@@ -324,7 +330,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
-import { ref, reactive, onMounted, onUnmounted, computed } from 'vue'
+import { ref, watch, onUnmounted, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Search, Loader2, RefreshCw, AlertTriangle, Wrench, Download, CheckCircle, Globe, Info, X, Eye, ThumbsUp, ThumbsDown } from 'lucide-vue-next'
@@ -338,8 +344,9 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 
 
 
-import { queryMods, getDownloadingMods, getSteamCMDStatus, installSteamCMD } from '@/api/workshop'
+import { queryMods, getDownloadingMods } from '@/api/workshop'
 import { downloadMod, getModsLibrary } from '@/api/modConfig'
+import { useSteamCMDSetup } from '@/shared/composables/useSteamCMDSetup'
 
 interface ModDownloadState {
   id: string
@@ -348,13 +355,6 @@ interface ModDownloadState {
   progress: number
   message: string
   startTime?: string
-}
-
-interface WorkshopStatus {
-  installed: boolean
-  depsInstalled: boolean
-  depsCommands: string[]
-  os: string
 }
 
 const { t } = useI18n()
@@ -377,74 +377,30 @@ const mods = ref<any[]>([])
 const downloadingMods = ref(new Set<string>())
 const installedMods = ref(new Set<string>())
 const downloadStates = ref<Record<string, ModDownloadState>>({})
-const installingSteamCMD = ref(false)
 const showFilterInfo = ref(true)
 const shownFailedMessages = new Map<string, string>()
 let installedModsRequestInFlight = false
 let downloadingModsRequestInFlight = false
 
-const workshopState = ref({ steamcmd: '' })
-
-const workshopStatus = reactive<WorkshopStatus>({
-  installed: false,
-  depsInstalled: true,
-  depsCommands: [],
-  os: 'linux'
-})
-
-const workshopBlocked = computed(() => !workshopStatus.installed || !workshopStatus.depsInstalled)
+const { steamcmdStatus, statusLoading, statusKnown, statusError, steamcmdReady, setup, setupError,
+  installingSteamCMD, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
+const workshopBlocked = computed(() => !steamcmdReady.value)
 
 const workshopRequirementMessage = computed(() => {
-  if (!workshopStatus.depsInstalled) {
+  if (!statusKnown.value || installingSteamCMD.value) return ''
+  if (!steamcmdStatus.value.depsInstalled) {
     return t('workshop.missingDepsMsg')
   }
-  if (!workshopStatus.installed) {
-    return t('workshop.noSteamcmdMsg')
+  if (!steamcmdStatus.value.installed) {
+    return steamcmdStatus.value.detail || t('workshop.noSteamcmdMsg')
   }
   return ''
 })
 
 const getModId = (mod: any) => String(mod.publishedfileid || mod.id)
 
-const loadWorkshopRequirements = async () => {
-  try {
-    const res = await getSteamCMDStatus()
-    if (res.success && res.data) {
-      workshopStatus.installed = !!res.data.installed
-      workshopStatus.depsInstalled = res.data.deps_installed !== false
-      workshopStatus.depsCommands = Array.isArray(res.data.deps_commands) ? res.data.deps_commands : []
-      workshopStatus.os = res.data.os || 'linux'
-      workshopState.value.steamcmd = workshopStatus.installed ? 'ready' : 'unready'
-    }
-  } catch (error) {
-    workshopStatus.installed = false
-    workshopStatus.depsInstalled = true
-    workshopStatus.depsCommands = []
-    console.error('加载 SteamCMD 状态失败:', error)
-  }
-}
-
 const handleGoInstallPage = () => {
   router.push('/install?focus=steamcmd')
-}
-
-const handleInstallSteamCMD = async () => {
-  installingSteamCMD.value = true
-  try {
-    const res = await installSteamCMD()
-    if (res.success) {
-      message.success(res.message || t('workshop.steamcmdInstallSuccess'))
-      await loadWorkshopRequirements()
-      if (!workshopBlocked.value) {
-        ensureRefreshTimer()
-        await Promise.all([loadMods(), loadInstalledMods(), loadDownloadingMods()])
-      }
-    }
-  } catch (error) {
-    console.error('安装 SteamCMD 失败:', error)
-  } finally {
-    installingSteamCMD.value = false
-  }
 }
 
 const loadMods = async () => {
@@ -745,13 +701,13 @@ const ensureRefreshTimer = () => {
   }
 }
 
-onMounted(() => {
-  ;(async () => {
-    await loadWorkshopRequirements()
-    if (!workshopBlocked.value) {
-      await Promise.all([loadMods(), loadInstalledMods(), loadDownloadingMods()])
-    }
-  })()
+watch(steamcmdReady, async (ready) => {
+  if (!ready) {
+    stopRefreshTimer()
+    return
+  }
+  await Promise.all([loadMods(), loadInstalledMods(), loadDownloadingMods()])
+  ensureRefreshTimer()
 })
 
 onUnmounted(() => {

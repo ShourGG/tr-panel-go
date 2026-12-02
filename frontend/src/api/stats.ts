@@ -34,6 +34,10 @@ export interface TrendData {
   activePlayers: number[]
   totalPlayTime: number[]
 }
+export interface TrendQuery {
+  range: `${number}${'h' | 'd' | 'w' | 'm'}`
+  granularity: 'hour' | 'day' | 'week' | 'month'
+}
 export interface RoomDistribution {
   roomId: number
   roomName: string
@@ -88,11 +92,11 @@ export function getPlayerList(
     params: { page, pageSize, sortBy, order, search }
   })
 }
-export function getTrends(days: number = 7) {
+export function getTrends(params: TrendQuery) {
   return api<ApiResponse<TrendData>>({
     url: '/stats/trends',
     method: 'get',
-    params: { days }
+    params
   })
 }
 export function getDistribution() {

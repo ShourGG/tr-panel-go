@@ -37,11 +37,16 @@
 
       <div v-if="uploading" class="mt-4">
         <div class="flex items-center justify-between text-xs text-muted-foreground mb-1">
-          <span>{{ t('mods.uploading') }}</span>
+          <span role="status">{{ uploadSent ? t('mods.processingUpload') : t('mods.uploading') }}</span>
+          <span v-if="!uploadSent && uploadPercent !== undefined">{{ uploadPercent }}%</span>
         </div>
-        <div class="h-1.5 w-full bg-secondary rounded-full overflow-hidden">
-          <div class="h-full bg-primary rounded-full animate-pulse w-full"></div>
-        </div>
+        <progress
+          v-if="!uploadSent"
+          class="block h-2 w-full accent-primary"
+          :aria-label="t('mods.uploading')"
+          :value="uploadPercent"
+          :max="100"
+        ></progress>
       </div>
     </div>
 
@@ -80,6 +85,8 @@ const { t } = useI18n()
 
 const visible = ref(props.open)
 const uploading = ref(false)
+const uploadPercent = ref<number>()
+const uploadSent = ref(false)
 const selectedFile = ref<File | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const isDragging = ref(false)
@@ -148,6 +155,7 @@ const handleDrop = (event: DragEvent) => {
 }
 
 const handleOk = async () => {
+  if (uploading.value) return
   if (!selectedFile.value) {
     message.warning(t('mods.selectFileFirst'))
     return
@@ -155,7 +163,13 @@ const handleOk = async () => {
 
   try {
     uploading.value = true
-    const res = await uploadMod(selectedFile.value)
+    uploadPercent.value = undefined
+    uploadSent.value = false
+    const res = await uploadMod(selectedFile.value, ({ loaded, total }) => {
+      if (!total) return
+      uploadPercent.value = Math.min(100, Math.floor((loaded / total) * 100))
+      uploadSent.value = loaded >= total
+    })
     if (res.success) {
       message.success(t('mods.uploadSuccess'))
       visible.value = false

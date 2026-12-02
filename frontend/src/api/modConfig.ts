@@ -1,3 +1,4 @@
+import type { AxiosProgressEvent } from 'axios'
 import api from './client'
 export function getModProfiles() {
   return api({
@@ -64,12 +65,11 @@ export function deleteMod(modName: string) {
   })
 }
 
-export function uploadMod(file: File) {
+export function uploadMod(file: File, onUploadProgress?: (event: AxiosProgressEvent) => void) {
   const formData = new FormData()
   formData.append('file', file)
   return api.post('/mods/upload', formData, {
-    headers: {
-      'Content-Type': 'multipart/form-data'
-    }
+    headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress
   })
 }

@@ -9,11 +9,12 @@
         <select
           v-model="timeRange"
           class="h-10 min-w-36 rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-          @change="loadData"
+          :aria-label="t('stats.trendRange')"
+          @change="loadTrend"
         >
-          <option value="today">{{ t('stats.today') }}</option>
-          <option value="7d">{{ t('stats.last7d') }}</option>
-          <option value="30d">{{ t('stats.last30d') }}</option>
+          <option v-for="range in trendRanges" :key="range.range" :value="range">
+            {{ t(range.label) }} · {{ t(`stats.trendGranularity.${range.granularity}`) }}
+          </option>
         </select>
         <Button variant="outline" :loading="loading" @click="loadData">
           <RefreshCw class="w-4 h-4 mr-2" />
@@ -87,7 +88,8 @@
             <p class="text-xs text-muted-foreground mt-1">{{ t('stats.activityChartHint') }}</p>
           </div>
           <div class="text-sm text-muted-foreground">
-            {{ t('stats.periodPlaytime') }}: <span class="font-semibold text-foreground">{{ formatDuration(trendTotalPlaytime) }}</span>
+            {{ t('stats.periodPlaytime') }}:
+            <span class="font-semibold text-foreground">{{ trendLoading || !trendData.length ? '—' : formatDuration(trendTotalPlaytime) }}</span>
           </div>
         </div>
       </CardHeader>
@@ -102,7 +104,7 @@
             <Loader2 class="w-8 h-8 animate-spin text-primary" />
           </div>
           <div v-else-if="trendData.length === 0" class="absolute inset-0 flex items-center justify-center text-muted-foreground">
-            {{ t('stats.noTrendData') }}
+            {{ t(trendError ? 'stats.trendLoadFailed' : 'stats.noTrendData') }}
           </div>
         </div>
       </CardContent>
@@ -410,18 +412,28 @@ import {
   type PlayerSession,
   type RoomDistribution,
   type StatsOverview,
-  type TrendData
+  type TrendQuery
 } from '@/api/stats'
 
 const { t, locale } = useI18n()
 
 const loading = ref(false)
 const trendLoading = ref(false)
+const trendError = ref(false)
 const rankingLoading = ref(false)
 const distributionLoading = ref(false)
 const playerLoading = ref(false)
 const sessionLoading = ref(false)
-const timeRange = ref('today')
+const trendRanges: Array<TrendQuery & { label: string }> = [
+  { range: '1d', granularity: 'day', label: 'stats.today' },
+  { range: '24h', granularity: 'hour', label: 'stats.last24h' },
+  { range: '7d', granularity: 'day', label: 'stats.last7d' },
+  { range: '30d', granularity: 'day', label: 'stats.last30d' },
+  { range: '8w', granularity: 'week', label: 'stats.last8w' },
+  { range: '12m', granularity: 'month', label: 'stats.last12m' }
+]
+const timeRange = ref(trendRanges[0])
+let trendRequestId = 0
 const rankingType = ref('playtime')
 
 const overview = reactive<StatsOverview>({
@@ -462,7 +474,7 @@ const formatDate = (value?: string) => {
 }
 
 const formatDuration = (seconds: number) => {
-  if (!seconds || seconds < 60) return t('stats.lessThanMinute')
+  if (seconds < 60) return t('stats.durationSeconds', { seconds: Math.max(0, Math.floor(seconds)) })
   const minutes = Math.floor(seconds / 60)
   const hours = Math.floor(minutes / 60)
   const days = Math.floor(hours / 24)
@@ -501,30 +513,33 @@ const formatRankingValue = (item: PlayerRanking) => {
   return item.valueStr ? formatDate(item.valueStr) : '-'
 }
 
-const timeRangeToDays = (range: string) => {
-  if (range === 'today') return 1
-  if (range === '30d') return 30
-  return 7
-}
-
 const loadOverview = async () => {
   const response = await getStatsOverview()
   if (response.success && response.data) Object.assign(overview, response.data)
 }
 
 const loadTrend = async () => {
+  const requestId = ++trendRequestId
   trendLoading.value = true
+  trendError.value = false
+  trendData.value = []
   try {
-    const response = await getTrends(timeRangeToDays(timeRange.value))
-    const data: TrendData | undefined = response.success ? response.data : undefined
+    const { range, granularity } = timeRange.value
+    const response = await getTrends({ range, granularity })
+    if (requestId !== trendRequestId) return
+    const data = response.success ? response.data : undefined
     trendData.value = (data?.dates || []).map((date, index) => ({
       date,
-      activePlayers: data?.activePlayers?.[index] || 0,
-      totalPlayTime: data?.totalPlayTime?.[index] || 0
+      activePlayers: data?.activePlayers[index] ?? 0,
+      totalPlayTime: data?.totalPlayTime[index] ?? 0
     }))
+  } catch {
+    if (requestId === trendRequestId) trendError.value = true
   } finally {
-    trendLoading.value = false
+    if (requestId === trendRequestId) trendLoading.value = false
   }
+  await nextTick()
+  if (requestId === trendRequestId) updateTrendChart()
 }
 
 const loadRankings = async () => {
@@ -578,7 +593,7 @@ const loadData = async () => {
   try {
     await Promise.all([loadOverview(), loadTrend(), loadRankings(), loadDistribution(), loadPlayers()])
     await nextTick()
-    updateCharts()
+    updateDistributionChart()
   } catch (error: any) {
     message.error(error?.message || t('stats.loadFailed'))
   } finally {
@@ -667,7 +682,7 @@ const updateTrendChart = () => {
       data: trendData.value.map(item => item.date),
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: textColor, fontSize: 11 }
+      axisLabel: { color: textColor, fontSize: 11, hideOverlap: true }
     },
     yAxis: [
       {
@@ -678,7 +693,8 @@ const updateTrendChart = () => {
       },
       {
         type: 'value',
-        axisLabel: { color: textColor, fontSize: 11, formatter: (value: number) => `${value.toFixed(1)}h` },
+        minInterval: 1,
+        axisLabel: { color: textColor, fontSize: 11, formatter: formatDuration },
         splitLine: { show: false }
       }
     ],
@@ -687,18 +703,19 @@ const updateTrendChart = () => {
         name: t('stats.activePlayers'),
         type: 'line',
         smooth: true,
-        showSymbol: false,
+        showSymbol: trendData.value.length === 1,
         data: trendData.value.map(item => item.activePlayers),
         lineStyle: { width: 3 },
         areaStyle: { opacity: 0.12 }
       },
       {
-        name: t('stats.playtimeHours'),
+        name: t('stats.playtime'),
         type: 'line',
         yAxisIndex: 1,
         smooth: true,
-        showSymbol: false,
-        data: trendData.value.map(item => item.totalPlayTime / 3600),
+        showSymbol: trendData.value.length === 1,
+        data: trendData.value.map(item => item.totalPlayTime),
+        tooltip: { valueFormatter: (value: unknown) => formatDuration(Number(value)) },
         lineStyle: { width: 2, type: 'dashed' }
       }
     ]
@@ -739,11 +756,6 @@ const updateDistributionChart = () => {
   })
 }
 
-const updateCharts = () => {
-  updateTrendChart()
-  updateDistributionChart()
-}
-
 const resizeCharts = () => {
   trendChart?.resize()
   distributionChart?.resize()
@@ -755,6 +767,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  trendRequestId++
   window.removeEventListener('resize', resizeCharts)
   trendChart?.dispose()
   distributionChart?.dispose()

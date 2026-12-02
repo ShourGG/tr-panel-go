@@ -2,8 +2,8 @@
   <div class="page-view install-page">
     <PageHeader :title="t('install.title')" :description="t('install.subtitle')">
       <template #actions>
-        <Button variant="default" :disabled="loading || installingSteamCMD" @click="handleRefreshAll" class="w-full sm:w-auto">
-          <RefreshCw class="w-4 h-4 mr-2" :class="{ 'animate-spin': loading || installingSteamCMD }" />
+        <Button variant="default" :disabled="loading || statusLoading" @click="handleRefreshAll" class="w-full sm:w-auto">
+          <RefreshCw class="w-4 h-4 mr-2" :class="{ 'animate-spin': loading || statusLoading }" />
           {{ t('install.refreshStatus') }}
         </Button>
         <Button variant="secondary" :disabled="!steamcmdReady" @click="goToWorkshop" class="w-full sm:w-auto">
@@ -25,7 +25,7 @@
       </div>
       <div class="surface-panel status-tile p-5 text-foreground flex flex-col">
         <span class="text-sm text-muted-foreground mb-1">{{ t('install.workshopLabel') }}</span>
-        <strong class="text-2xl font-semibold mb-1" :class="steamcmdReady ? 'text-green-500' : 'text-amber-500'">{{ steamcmdReady ? t('install.wsAvailable') : t('install.wsNotReady') }}</strong>
+        <strong class="text-2xl font-semibold mb-1" :class="steamcmdReady ? 'text-green-500' : 'text-amber-500'">{{ steamcmdReady ? t('install.wsAvailable') : steamcmdStatusLabel }}</strong>
         <small class="text-xs text-muted-foreground">{{ workshopStateText }}</small>
       </div>
       <div class="surface-panel status-tile p-5 text-foreground flex flex-col">
@@ -42,6 +42,11 @@
             <div class="eyebrow text-[11px] tracking-widest uppercase text-muted-foreground font-bold mb-2">SERVER TARGETS</div>
             <h2 class="text-xl font-bold mb-2">{{ t('install.serverTargets') }}</h2>
             <p class="text-sm text-muted-foreground">{{ t('install.serverTargetsDesc') }}</p>
+          </div>
+
+          <div class="mb-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-semibold text-destructive">
+            <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{{ t('install.guideMutualDesc') }}</span>
           </div>
 
           <div class="install-list grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -171,7 +176,8 @@
                     ></div>
                   </div>
                   
-                  <p class="text-xs text-muted-foreground mt-2 truncate">{{ progress[game.key]?.message }}</p>
+                  <p class="mt-2 whitespace-pre-wrap break-words text-xs text-muted-foreground">{{ progress[game.key]?.message }}</p>
+                  <p v-if="isTShockRuntimeInstallStage(game.key)" class="mt-1 text-xs text-muted-foreground">{{ t('install.runtimeStageNote') }}</p>
                 </div>
               </div>
 
@@ -271,12 +277,12 @@
 
           <div class="status-box bg-background/60 border border-border rounded-2xl p-4 mb-6">
             <span class="status-pill px-3 py-1 rounded-full text-xs font-medium border inline-block mb-3" :class="steamcmdReady ? 'bg-green-500/10 text-green-600 border-green-500/20' : 'bg-amber-500/10 text-amber-600 border-amber-500/20'">
-              {{ steamcmdReady ? t('install.steamcmdReady') : t('install.steamcmdNotReady') }}
+              {{ steamcmdStatusLabel }}
             </span>
             <p class="text-sm text-muted-foreground leading-relaxed">{{ workshopStateText }}</p>
           </div>
 
-          <div class="check-list flex flex-col gap-4 mb-6">
+          <div v-if="statusKnown" class="check-list flex flex-col gap-4 mb-6">
             <div class="check-item flex gap-3" :class="steamcmdStatus.depsInstalled ? 'opacity-100' : 'opacity-70'">
               <CheckCircle2 v-if="steamcmdStatus.depsInstalled" class="w-5 h-5 text-green-500 shrink-0 mt-0.5" />
               <Circle v-else class="w-5 h-5 text-muted-foreground shrink-0 mt-0.5" />
@@ -290,7 +296,7 @@
               <Circle v-else class="w-5 h-5 text-muted-foreground shrink-0 mt-0.5" />
               <div>
                 <strong class="text-sm font-medium block mb-1">{{ t('install.steamcmdProgram') }}</strong>
-                <p class="text-xs text-muted-foreground leading-relaxed">{{ steamcmdStatus.installed ? t('install.steamcmdInstalledDesc') : t('install.steamcmdNotInstalledDesc') }}</p>
+                <p class="text-xs text-muted-foreground leading-relaxed">{{ steamcmdStatus.installed ? t('install.steamcmdInstalledDesc') : steamcmdStatus.detail || t('install.steamcmdNotInstalledDesc') }}</p>
               </div>
             </div>
             <div class="check-item flex gap-3" :class="steamcmdReady ? 'opacity-100' : 'opacity-70'">
@@ -303,7 +309,7 @@
             </div>
           </div>
 
-          <div class="side-meta grid grid-cols-2 gap-3 mb-6">
+          <div v-if="statusKnown" class="side-meta grid grid-cols-2 gap-3 mb-6">
             <div class="bg-background/60 border border-border rounded-xl p-3">
               <span class="block text-[10px] text-muted-foreground uppercase tracking-wider mb-1">{{ t('install.metaSystem') }}</span>
               <strong class="block text-sm truncate">{{ steamcmdStatus.os }}</strong>
@@ -322,58 +328,33 @@
             </div>
           </div>
 
-          <div v-if="steamcmdStatus.path" class="path-box bg-background/60 border border-border rounded-xl p-4 mb-6 text-xs font-mono break-all text-muted-foreground leading-relaxed" :title="steamcmdStatus.path">
+          <div v-if="statusKnown && steamcmdStatus.path" class="path-box bg-background/60 border border-border rounded-xl p-4 mb-6 text-xs font-mono break-all text-muted-foreground leading-relaxed" :title="steamcmdStatus.path">
             {{ steamcmdStatus.path }}
           </div>
           
-          <div v-if="!steamcmdStatus.depsInstalled && steamcmdStatus.depsCommands.length > 0" class="command-box bg-background/60 border border-border rounded-xl p-4 mb-6">
-            <div class="flex items-center justify-between mb-3">
-              <div class="text-xs font-medium text-primary">{{ t('install.missingDeps') }}</div>
-              <Button size="sm" variant="default" :disabled="installingDeps" @click="handleInstallDeps" class="h-7 text-xs px-3">
-                <Loader2 v-if="installingDeps" class="w-3 h-3 mr-1 animate-spin" />
-                {{ installingDeps ? t('install.installingDeps') : t('install.installDeps') }}
-              </Button>
+          <div v-if="installingSteamCMD" role="status" class="mb-4 rounded-lg border border-border bg-background/60 p-3 text-sm">
+            <div class="flex items-start justify-between gap-2">
+              <span>{{ setup?.stepName || t('install.preparing') }}</span>
+              <span v-if="setup?.total" class="shrink-0 font-mono text-muted-foreground">{{ setup.step }}/{{ setup.total }}</span>
             </div>
+          </div>
 
-            <!-- 进度条 -->
-            <div v-if="installingDeps || depsStatus.done" class="mb-3 space-y-2">
-              <div class="flex items-center justify-between text-xs">
-                <span class="text-muted-foreground">
-                  <Loader2 v-if="installingDeps && !depsStatus.done" class="w-3 h-3 inline animate-spin mr-1" />
-                  {{ depsStatus.stepName || t('install.preparing') }}
-                </span>
-                <span class="font-mono text-muted-foreground">{{ depsStatus.step }}/{{ depsStatus.total }}</span>
-              </div>
-              <div class="h-2 w-full bg-secondary/30 rounded-full overflow-hidden">
-                <div
-                  class="h-full rounded-full transition-all duration-500"
-                  :class="depsStatus.success ? 'bg-green-500' : depsStatus.error ? 'bg-red-500' : 'bg-primary'"
-                  :style="{ width: depsStatus.total ? `${(depsStatus.step / depsStatus.total) * 100}%` : '0%' }"
-                ></div>
-              </div>
-              <div v-if="depsStatus.done && depsStatus.success" class="inline-flex items-center gap-1.5 text-xs text-green-500 font-medium">
-                <CheckCircle2 class="w-3 h-3" />
-                {{ t('install.depsComplete') }}
-              </div>
-              <div v-if="depsStatus.done && depsStatus.error" class="inline-flex items-center gap-1.5 text-xs text-red-500">
-                <AlertCircle class="w-3 h-3" />
-                {{ depsStatus.error }}
-              </div>
-            </div>
+          <p v-if="setupError" role="alert" class="mb-4 whitespace-pre-wrap break-words rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{{ setupError }}</p>
 
+          <div v-if="statusKnown && !steamcmdStatus.depsInstalled && steamcmdStatus.depsCommands.length > 0" class="command-box bg-background/60 border border-border rounded-xl p-4 mb-6">
             <details class="text-xs text-muted-foreground">
-              <summary class="cursor-pointer select-none hover:text-foreground">{{ t('install.viewCommands') }}</summary>
+              <summary class="cursor-pointer select-none hover:text-foreground">{{ t('install.missingDeps') }} · {{ t('install.viewCommands') }}</summary>
               <pre class="mt-2 m-0 font-mono whitespace-pre-wrap break-all leading-relaxed">{{ steamcmdStatus.depsCommands.join('\n') }}</pre>
             </details>
           </div>
 
           <div class="side-actions">
             <Button
-              v-if="steamcmdStatus.depsInstalled && !steamcmdStatus.installed"
+              v-if="statusKnown && !steamcmdReady"
               variant="default"
               class="w-full py-5"
-              :disabled="installingSteamCMD"
-              @click="handleInstallSteamCMD"
+              :disabled="installingSteamCMD || statusLoading"
+              @click="startSteamCMDSetup"
             >
               <Loader2 v-if="installingSteamCMD" class="w-5 h-5 mr-2 animate-spin" />
               {{ installingSteamCMD ? t('install.installingSteamcmd') : t('install.installSteamcmd') }}
@@ -539,13 +520,11 @@ import Dialog from '@/components/ui/dialog/Dialog.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 
 import { getGameInfo, installGame, repairGameRuntime, uninstallGame, updateGame } from '@/api/install'
-import { getSteamCMDStatus, installSteamCMD } from '@/api/workshop'
-import api from '@/api/client'
 import { useServerMode } from '@/shared/composables/useServerMode'
+import { useSteamCMDSetup } from '@/shared/composables/useSteamCMDSetup'
 import { buildAuthenticatedWebSocketUrl } from '@/shared/lib/websocket'
 
 type GameType = 'vanilla' | 'tmodloader' | 'tshock5' | 'tshock6'
-interface SteamCMDStatusState { os: string; installed: boolean; depsInstalled: boolean; depsCommands: string[]; downloadedMods: number; path: string }
 interface VersionOption { code: string; version: string; downloadUrl: string; recommended: boolean; terrariaVersion?: string; publishedAt?: string; prerelease?: boolean }
 interface RuntimeHealthState { healthy: boolean; needsRepair: boolean; issueType: string; message: string; runtimeVersion: string; detectedDotnet?: string; detectedRoot?: string; runtimes?: string; repairSuggestion?: string }
 interface GameInstallInfo {
@@ -572,9 +551,8 @@ const uninstallSimpleDialog = reactive({ visible: false, type: 'vanilla' as Game
 const uninstallTShockDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', mode: 'full' })
 const pluginModeDialog = reactive({ visible: false })
 
-const steamcmdStatus = ref<SteamCMDStatusState>({ os: 'linux', installed: false, depsInstalled: true, depsCommands: [], downloadedMods: 0, path: '' })
-const installingSteamCMD = ref(false)
-const steamcmdReady = computed(() => steamcmdStatus.value.installed && steamcmdStatus.value.depsInstalled)
+const { steamcmdStatus, statusLoading, statusKnown, statusError, steamcmdReady, setup, setupError,
+  installingSteamCMD, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
 const gameInfo = ref<GameInfoState>({
   vanilla: { installed: false, version: '1.4.5.6', size: '-', path: '' },
   tmodloader: { installed: false, version: '-', size: '-', path: '' },
@@ -600,7 +578,18 @@ const gameCards = computed(() => [
 ])
 const installedGameCount = computed(() => gameCards.value.filter((item) => item.info.installed).length)
 const activeInstallCount = computed(() => [...Object.values(installing.value), ...Object.values(updating.value), ...Object.values(repairing.value)].filter(Boolean).length)
-const workshopStateText = computed(() => !steamcmdStatus.value.depsInstalled ? t('install.workshopMissingDeps') : !steamcmdStatus.value.installed ? t('install.workshopNoSteamcmd') : t('install.workshopAllReady'))
+const steamcmdStatusLabel = computed(() => {
+  if (!statusKnown.value) return t(statusError.value ? 'install.steamcmdStatusUnknown' : 'install.preparing')
+  if (installingSteamCMD.value) return t('install.installingSteamcmd')
+  return t(steamcmdReady.value ? 'install.steamcmdReady' : 'install.steamcmdNotReady')
+})
+const workshopStateText = computed(() => {
+  if (!statusKnown.value) return statusError.value || t('install.steamcmdChecking')
+  if (installingSteamCMD.value) return t('install.steamcmdSetupDesc')
+  if (steamcmdReady.value) return t('install.workshopAllReady')
+  if (!steamcmdStatus.value.depsInstalled) return t('install.workshopMissingDeps')
+  return steamcmdStatus.value.detail || t('install.workshopNoSteamcmd')
+})
 
 const vanillaVersionOptions = computed(() => gameInfo.value.vanilla.availableVersions || [])
 const tmodloaderVersionOptions = computed(() => gameInfo.value.tmodloader.availableVersions || [])
@@ -646,91 +635,6 @@ const syncActiveTasks = (tasks?: Partial<Record<GameType, ActiveGameTask>>) => {
     repairing.value[type] = task?.action === 'repair'
     progress.value[type] = task ? { percent: task.progress || 0, status: 'active', message: task.message || t('install.taskRunningMsg'), action: task.action } : null
   })
-}
-
-const loadSteamCMDStatus = async () => {
-  try {
-    const res = await getSteamCMDStatus()
-    if (res.success && res.data) {
-      steamcmdStatus.value = {
-        os: res.data.os || 'linux', installed: !!res.data.installed, depsInstalled: res.data.deps_installed !== false,
-        depsCommands: Array.isArray(res.data.deps_commands) ? res.data.deps_commands : [], downloadedMods: Number(res.data.downloaded_mods || 0), path: res.data.path || ''
-      }
-    }
-  } catch (error: any) { message.error(error.message || t('install.loadSteamcmdFailed')) }
-}
-
-const handleInstallSteamCMD = async () => {
-  installingSteamCMD.value = true
-  try {
-    const res = await installSteamCMD()
-    if (res.success) { message.success(res.message || t('install.steamcmdInstallSuccess')); await loadSteamCMDStatus() }
-  } finally { installingSteamCMD.value = false }
-}
-
-const installingDeps = ref(false)
-const depsStatus = ref({ step: 0, total: 3, stepName: '', done: false, success: false, error: '' })
-let depsPollingTimer: any = null
-
-const pollDepsStatus = async () => {
-  try {
-    const res = await api.get('/steamcmd/install-deps-status')
-    const d = (res as any).data || {}
-    depsStatus.value = {
-      step: d.step || 0,
-      total: d.total || 3,
-      stepName: d.stepName || '',
-      done: !!d.done,
-      success: !!d.success,
-      error: d.error || ''
-    }
-    if (d.running) {
-      installingDeps.value = true
-    }
-    if (d.done) {
-      installingDeps.value = false
-      stopDepsPolling()
-      if (d.success) {
-        message.success(t('install.depsInstallSuccess'))
-        await loadSteamCMDStatus()
-      }
-    }
-  } catch { /* ignore */ }
-}
-
-const startDepsPolling = () => {
-  stopDepsPolling()
-  depsPollingTimer = setInterval(pollDepsStatus, 1500)
-}
-
-const stopDepsPolling = () => {
-  if (depsPollingTimer) { clearInterval(depsPollingTimer); depsPollingTimer = null }
-}
-
-const handleInstallDeps = async () => {
-  installingDeps.value = true
-  depsStatus.value = { step: 0, total: 3, stepName: t('install.preparing'), done: false, success: false, error: '' }
-  try {
-    await api.post('/steamcmd/install-deps')
-    startDepsPolling()
-  } catch (error: any) {
-    message.error(error.message || t('install.depsInstallFailed'))
-    installingDeps.value = false
-  }
-}
-
-const checkDepsInstallOnLoad = async () => {
-  try {
-    const res = await api.get('/steamcmd/install-deps-status')
-    const d = (res as any).data || {}
-    if (d.running) {
-      installingDeps.value = true
-      depsStatus.value = { step: d.step || 0, total: d.total || 3, stepName: d.stepName || '', done: false, success: false, error: '' }
-      startDepsPolling()
-    } else if (d.done && !d.success && d.error) {
-      depsStatus.value = { step: d.step || 0, total: d.total || 3, stepName: d.stepName || '', done: true, success: false, error: d.error }
-    }
-  } catch { /* ignore */ }
 }
 
 const loadGameInfo = async () => {
@@ -877,7 +781,8 @@ const getCardNote = (game: (typeof gameCards.value)[number]) => {
   return t('install.upToDate')
 }
 const getCardNoteClass = (type: GameType) => {
-  if (getConflictText(type) || hasRuntimeRepairIssue(type)) return 'bg-amber-500/10 text-amber-600 dark:text-amber-500'
+  if (getConflictText(type)) return 'border border-destructive/30 bg-destructive/10 text-destructive text-sm font-semibold'
+  if (hasRuntimeRepairIssue(type)) return 'bg-amber-500/10 text-amber-600 dark:text-amber-500'
   if (installing.value[type] || updating.value[type] || repairing.value[type] || isActionLocked(type) || (gameInfo.value[type].installed && gameInfo.value[type].updateAvailable)) return 'bg-primary/10 text-primary-foreground dark:text-primary'
   if (gameInfo.value[type].installed) return 'bg-green-500/10 text-green-600 dark:text-green-500'
   return 'bg-muted/50 text-muted-foreground'
@@ -886,6 +791,11 @@ const isInstallDisabled = (type: GameType) => Boolean(getConflictText(type) || i
 const getInstallButtonText = (type: GameType, gameName: string) => getConflictText(type) ? t('install.uninstallConflict') : hasRuntimeRepairIssue(type) ? t('install.repairDotnetBtn') : isActionLocked(type) ? t('install.taskRunningBtn') : installing.value[type] ? t('install.installingBtn') : `安装 ${gameName}`
 const getUpdateButtonText = (info: GameInstallInfo) => info.installedVersion ? `更新到 ${info.latestVersion || info.releaseVersion || info.version || '最新版'}` : t('install.overlayUpdate')
 const getProgressTitle = (type: GameType) => progress.value[type]?.action === 'update' ? t('install.progressUpdate') : progress.value[type]?.action === 'repair' ? t('install.progressRepair') : t('install.progressInstall')
+const isTShockRuntimeInstallStage = (type: GameType) => {
+  const task = progress.value[type]
+  return (type === 'tshock5' || type === 'tshock6') && task?.status === 'active' &&
+    task.action === 'install' && task.percent >= 91 && task.percent < 94
+}
 const getRuntimeText = (game: (typeof gameCards.value)[number]) => game.key === 'vanilla' ? t('install.native') : game.info.requiresNet ? `.NET ${game.info.requiresNet}` : '-'
 const getTerrariaText = (game: (typeof gameCards.value)[number]) => game.key === 'vanilla' ? selectedVanillaVersionLabel.value : game.key === 'tmodloader' ? (selectedTModLoaderVersion.value?.terrariaVersion || game.info.terrariaVersion || '-') : (game.info.terrariaVersion || '-')
 const getPublishedAtText = (game: (typeof gameCards.value)[number]) => {
@@ -946,10 +856,8 @@ const connectWebSocket = () => {
 
 onMounted(() => {
   loadGameInfo()
-  loadSteamCMDStatus()
   connectWebSocket()
-  checkDepsInstallOnLoad()
   if (route.query.focus === 'steamcmd') { nextTick(() => { steamcmdCardRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }) }) }
 })
-onUnmounted(() => { if (ws) { ws.close(); ws = null }; stopDepsPolling() })
+onUnmounted(() => { if (ws) { ws.close(); ws = null } })
 </script>
