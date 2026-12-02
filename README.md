@@ -43,7 +43,7 @@
 
 ## 快速安装
 
-> **系统要求：** Ubuntu 24.04+（低版本可能出现 GLIBC 兼容性报错）
+> **系统要求：** Linux `amd64`，Ubuntu 24.04 或 Debian 12，需要正在运行的 systemd。Debian 12 的 .NET 自动配置需要包含此分支改动的版本。
 
 **快速安装（wget）**
 
@@ -68,6 +68,17 @@ rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 htt
 ```
 
 如果使用 GitHub 直连较慢，把 `--version` 后的标签换成已发布的版本即可；不要把 `80`、`443` 或已被其他程序占用的 `7500` 当作面板端口。
+
+### Debian 12
+
+在最小化 Debian 12（Bookworm）上，先以 root 安装脚本的依赖。
+
+```bash
+apt-get update
+apt-get install -y bash curl ca-certificates coreutils
+```
+
+原版服务端无需安装系统 .NET。面板从 Microsoft 的 Debian 12 软件源按需安装 TShock 5 的 .NET 6、TShock 6 的 .NET 9 和 tModLoader 的 .NET 8。TShock 的“修复 .NET 环境”会重装目标运行时及所需的启动组件，并保留其他 .NET 运行时。网络需要能访问 Debian 和 Microsoft 软件源，以及所选游戏服务端的下载站点。使用 Workshop 时还需访问 Steam 下载服务。
 
 ### 本地构建与发布
 

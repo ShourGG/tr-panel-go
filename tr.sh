@@ -423,6 +423,21 @@ validate_port() {
     fi
 }
 
+check_install_requirements() {
+    local tool
+    for tool in curl sha256sum systemctl; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo -e "${RED}错误：缺少 ${tool}。请在启用 systemd 的系统上安装 curl、ca-certificates 和 coreutils 后重试。${NC}" >&2
+            return 1
+        fi
+    done
+
+    if ! systemctl show --property=Version --value >/dev/null 2>&1; then
+        echo -e "${RED}错误：无法连接正在运行的 systemd 系统管理器。${NC}" >&2
+        return 1
+    fi
+}
+
 get_service_port() {
     local service_file="$1"
     sed -n 's/^Environment="PORT=\([0-9][0-9]*\)"$/\1/p' "$service_file" | head -n 1
@@ -444,7 +459,7 @@ service_owns_health_port() {
         return $?
     fi
 
-    # Minimal Ubuntu images may omit ss; correlate the listening socket inode
+    # Minimal Linux images may omit ss; correlate the listening socket inode
     # with the systemd MainPID directly through procfs in that case.
     local port_hex table local_addr state inode fd
     printf -v port_hex '%04X' "$health_port"
@@ -470,14 +485,14 @@ panel_health_response() {
     # New releases expose a storage-independent probe outside the login and
     # general API rate limiters. Keep the check-users fallback so a failed
     # upgrade can still prove that an older restored binary is healthy.
-    response=$(curl -fsS --max-time 2 "http://127.0.0.1:${health_port}/api/health" 2>/dev/null || true)
+    response=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${health_port}/api/health" 2>/dev/null || true)
     if printf '%s' "$response" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' && \
        printf '%s' "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' && \
        printf '%s' "$response" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"tr-panel"'; then
         return 0
     fi
 
-    response=$(curl -fsS --max-time 2 "http://127.0.0.1:${health_port}/api/auth/check-users" 2>/dev/null) || return 1
+    response=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${health_port}/api/auth/check-users" 2>/dev/null) || return 1
 
     # The root page is an embedded HTML shell and can be served by any HTTP
     # process.  Require the public JSON probe's stable response contract so a
@@ -502,10 +517,21 @@ wait_for_service_health() {
 
 rollback_install() {
     local restored_port=""
+    local restored_binary
     echo -e "${RED}安装后的健康检查失败，开始恢复旧版本...${NC}"
     if [ -n "$BACKUP_BINARY" ] && [ -f "$BACKUP_BINARY" ]; then
-        cp -f "$BACKUP_BINARY" "$INSTALL_DIR/tr-panel"
-        chmod +x "$INSTALL_DIR/tr-panel"
+        # The failed candidate may still be running. Replacing its inode
+        # avoids writing to an executable with ETXTBSY.
+        if ! restored_binary=$(mktemp "$INSTALL_DIR/tr-panel.restore.XXXXXX"); then
+            echo -e "${RED}错误：无法创建回滚临时文件。${NC}" >&2
+            return 1
+        fi
+        if ! cp "$BACKUP_BINARY" "$restored_binary" || ! chmod +x "$restored_binary" || \
+            ! mv -f "$restored_binary" "$INSTALL_DIR/tr-panel"; then
+            rm -f "$restored_binary"
+            echo -e "${RED}错误：无法恢复旧版本二进制。${NC}" >&2
+            return 1
+        fi
     else
         rm -f "$INSTALL_DIR/tr-panel"
     fi
@@ -593,7 +619,7 @@ show_menu() {
     # 检查脚本更新
     check_script_update
     
-    echo -e "${YELLOW}系统要求: Ubuntu 24+ (低版本可能出现 GLIBC 版本报错)${NC}"
+    echo -e "${YELLOW}系统要求：Linux x86_64，Ubuntu 24.04 或 Debian 12，启用 systemd。${NC}"
     echo -e "${BLUE}更新通道: ${UPDATE_CHANNEL}${NC}"
     echo ""
     echo "————————————————————————————————————————"
@@ -624,6 +650,7 @@ show_menu() {
 install_service() {
     check_root
     validate_port
+    check_install_requirements || return 1
     load_update_channel
     BACKUP_BINARY=""
     BACKUP_SERVICE=""
@@ -749,6 +776,7 @@ restart_service() {
 # 更新面板
 update_panel() {
     check_root
+    check_install_requirements || return 1
     BACKUP_CHANNEL=""
     ROLLBACK_CHANNEL_STATE=0
     CHANNEL_FILE_WAS_PRESENT=0
@@ -955,7 +983,7 @@ if [ "${1:-}" = "--install" ] || [ "${TR_PANEL_AUTO_INSTALL:-}" = "1" ]; then
         esac
     done
     install_service
-    exit 0
+    exit $?
 fi
 
 # 主循环
