@@ -44,15 +44,17 @@
         }"
       >
         <!-- Card Header -->
-        <CardHeader class="pb-3 relative z-10 flex flex-row items-start justify-between">
-          <div>
-            <div class="flex items-center gap-2 mb-1">
+        <CardHeader class="pb-3 relative z-10 flex flex-row items-start justify-between gap-3">
+          <div class="min-w-0 flex-1">
+            <CardTitle class="text-base font-bold tracking-tight truncate mb-2" :title="room.name">
+              {{ room.name }}
+            </CardTitle>
+            <div class="flex items-center gap-2 flex-wrap">
               <Badge :variant="getTypeBadgeVariant(room.serverType)">{{ getServerTypeText(room.serverType) }}</Badge>
               <Badge variant="outline" class="font-mono text-[10px]">{{ room.port }}</Badge>
             </div>
-
           </div>
-          <div class="absolute right-4 top-4">
+          <div class="shrink-0">
              <Badge :variant="getStatusBadgeVariant(room.status)" class="gap-1.5 rounded-sm capitalize">
                <span class="w-1.5 h-1.5 rounded-full" :class="getStatusDotClass(room.status)"></span>
                {{ getRoomStatusLabel(room.status) }}
@@ -372,6 +374,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -621,7 +624,12 @@ const handleCreateSharedWorld = async () => {
 }
 
 const handleDelete = async (room: any) => {
-  if (!window.confirm(t('rooms.deleteConfirm'))) return
+  const confirmed = await confirmDialog({
+    title: t('rooms.delete'),
+    description: t('rooms.deleteConfirm'),
+    variant: 'destructive',
+  })
+  if (!confirmed) return
   try {
     await deleteRoom(room.id)
     message.success(t('common.success'))

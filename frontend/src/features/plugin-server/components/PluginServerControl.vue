@@ -86,6 +86,7 @@ import CardHeader from '@/components/ui/card/CardHeader.vue'
 import CardTitle from '@/components/ui/card/CardTitle.vue'
 import CardContent from '@/components/ui/card/CardContent.vue'
 import Button from '@/components/ui/button/Button.vue'
+import { confirmDialog } from '@/components/ui/confirm'
 
 interface Props {
   pluginServer: PluginServer | null
@@ -104,14 +105,14 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 
-const handleStop = () => {
-  if (confirm(t('pluginServer.confirmStop'))) {
+const handleStop = async () => {
+  if (await confirmDialog({ title: t('pluginServer.stopBtn'), description: t('pluginServer.confirmStop'), variant: 'destructive' })) {
     emit('stop')
   }
 }
 
-const handleRestart = () => {
-  if (confirm(t('pluginServer.confirmRestart'))) {
+const handleRestart = async () => {
+  if (await confirmDialog({ description: t('pluginServer.confirmRestart') })) {
     emit('restart')
   }
 }

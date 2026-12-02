@@ -234,6 +234,7 @@ import { computed, ref, reactive, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { RefreshCw, Plus, Unlock, Loader2 } from 'lucide-vue-next'
 import { getTShockBans, addTShockBan, removeTShockBan, type TShockBan } from '@/api/tshockDb'
 
@@ -339,7 +340,7 @@ const handleAdd = async () => {
 }
 
 const handleUnban = async (record: TShockBan) => {
-  if (!confirm(t('pluginServer.confirmUnban'))) return
+  if (!(await confirmDialog({ description: t('pluginServer.confirmUnban') }))) return
   try {
     const res = await removeTShockBan(record.ticketNumber, roomId.value)
     if (res.success) {

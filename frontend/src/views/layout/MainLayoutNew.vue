@@ -433,6 +433,7 @@ import {
   XCircle
 } from 'lucide-vue-next'
 import Dialog from '@/components/ui/dialog/Dialog.vue'
+import { confirmDialog } from '@/components/ui/confirm'
 import api from '@/api/client'
 import { getUpdateInfo } from '@/api/system'
 // Modal.confirm 适配待接入，当前先使用标准 alert/confirm 和自定义输入弹窗。
@@ -558,7 +559,7 @@ const confirmSwitchPanelMode = async (targetMode: 'rooms' | 'plugin-server') => 
     ? t('dashboard.switchToPluginMsg') 
     : t('dashboard.switchToRoomMsg')
     
-  if (window.confirm(msg)) {
+  if (await confirmDialog({ title: modeSwitchLabel.value, description: msg })) {
     const success = await switchMode(targetMode)
     if (success) {
       showMobileMenu.value = false
@@ -567,8 +568,8 @@ const confirmSwitchPanelMode = async (targetMode: 'rooms' | 'plugin-server') => 
   }
 }
 
-const handleLogout = () => {
-  if (window.confirm(t('profile.signOutConfirm'))) {
+const handleLogout = async () => {
+  if (await confirmDialog({ title: t('profile.signOut'), description: t('profile.signOutConfirm'), variant: 'destructive' })) {
     removeToken()
     removeUserInfo()
     router.push('/login')

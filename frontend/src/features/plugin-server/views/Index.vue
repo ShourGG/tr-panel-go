@@ -123,6 +123,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -397,7 +398,7 @@ const restartServer = async () => {
 
 const handleToggle = async (plugin: Plugin) => {
   if (pluginServer.value?.status === 'running') {
-    if (!confirm(t('pluginServer.toggleConfirmRunning'))) {
+    if (!(await confirmDialog({ description: t('pluginServer.toggleConfirmRunning') }))) {
       return
     }
   }
@@ -421,13 +422,11 @@ const handleToggle = async (plugin: Plugin) => {
 }
 
 const confirmDeletePlugin = async (plugin: Plugin) => {
-  if (!confirm(t('pluginServer.confirmDeleteGlobal', { name: plugin.name }))) {
+  const description = pluginServer.value?.status === 'running'
+    ? `${t('pluginServer.confirmDeleteGlobal', { name: plugin.name })}\n${t('pluginServer.confirmForceDelete')}`
+    : t('pluginServer.confirmDeleteGlobal', { name: plugin.name })
+  if (!(await confirmDialog({ title: t('pluginServer.deleteAction'), description, variant: 'destructive' }))) {
     return
-  }
-  if (pluginServer.value?.status === 'running') {
-    if (!confirm(t('pluginServer.confirmForceDelete'))) {
-      return
-    }
   }
   
   try {
@@ -443,8 +442,8 @@ const confirmDeletePlugin = async (plugin: Plugin) => {
   }
 }
 
-const handleStop = () => {
-  if (confirm(t('pluginServer.confirmForceStop'))) {
+const handleStop = async () => {
+  if (await confirmDialog({ title: t('pluginServer.stopBtn'), description: t('pluginServer.confirmForceStop'), variant: 'destructive' })) {
     stopServer()
   }
 }

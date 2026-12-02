@@ -80,6 +80,7 @@ import { Play, Square, RefreshCw, Terminal, Settings } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import Button from '@/components/ui/button/Button.vue'
 import Badge from '@/components/ui/badge/Badge.vue'
+import { confirmDialog } from '@/components/ui/confirm'
 
 defineProps<{
   status: string
@@ -100,14 +101,14 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 
-const handleStop = () => {
-  if (confirm(t('pluginServer.confirmStop'))) {
+const handleStop = async () => {
+  if (await confirmDialog({ title: t('pluginServer.stopBtn'), description: t('pluginServer.confirmStop'), variant: 'destructive' })) {
     emit('stop')
   }
 }
 
-const handleRestart = () => {
-  if (confirm(t('pluginServer.confirmRestart'))) {
+const handleRestart = async () => {
+  if (await confirmDialog({ description: t('pluginServer.confirmRestart') })) {
     emit('restart')
   }
 }

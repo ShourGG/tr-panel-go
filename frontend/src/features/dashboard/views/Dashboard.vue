@@ -7,19 +7,21 @@
       <!-- 1. Server Status & TPS -->
       <Card class="col-span-1 md:col-span-2 lg:col-span-2 relative overflow-hidden bg-card/40 backdrop-blur-md">
         <CardContent class="p-6 h-full flex flex-col justify-between relative z-10">
-          <div class="flex justify-between items-start">
-            <div>
+          <div class="flex justify-between items-start gap-4">
+            <div class="min-w-0">
               <div class="flex items-center gap-2 mb-2">
                 <div class="w-2 h-2 rounded-full" :class="globalServerStatusDotClass"></div>
                 <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider">
                   {{ globalServerStatusLabel }}
                 </span>
               </div>
-              <div class="text-4xl font-bold tracking-tight mb-1">
-                <span>{{ t('monitor.totalMemory') }}: {{ formatSize(stats.totalMemory) }}</span> 
+              <div class="flex items-baseline gap-2 mb-1">
+                <span class="text-4xl font-bold tracking-tight">{{ activeRoomsCount }}</span>
+                <span class="text-base font-medium text-muted-foreground">/ {{ rooms.length }} {{ t('dashboard.serverInstances') }}</span>
               </div>
-              <div class="text-xs text-muted-foreground">
-                {{ stats.tps === null ? '-' : 'TPS: ' + stats.tps }}
+              <div class="text-xs text-muted-foreground flex items-center gap-2">
+                <span>{{ t('monitor.totalMemory') }}: {{ formatSize(stats.totalMemory) }}</span>
+                <span v-if="stats.tps !== null">· TPS: {{ stats.tps }}</span>
               </div>
             </div>
             
@@ -271,6 +273,7 @@ import { getSystemInfo } from '@/api/system'
 import { getRecentActivities } from '@/api/log'
 import { getPlayers } from '@/api/player'
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 
 const formatSize = (bytes: number) => {
   if (!bytes) return '0 B'
@@ -491,6 +494,7 @@ const getServerTypeText = (type: string) => {
   return map[type] || type
 }
 const isRoomActive = (status: string) => status === 'running' || status === 'preparing'
+const activeRoomsCount = computed(() => rooms.value.filter((room) => isRoomActive(room.status)).length)
 const getRoomStatusLabel = (status: string) => {
   if (status === 'preparing') return t('dashboard.preparing')
   if (status === 'running') return t('dashboard.running')
@@ -663,7 +667,7 @@ const handleGlobalAction = async (action: RoomAction) => {
   }
 
   if (action === 'start' && rooms.value.length === 0) {
-    if (confirm(t('dashboard.noRooms'))) {
+    if (await confirmDialog({ title: t('rooms.createRoom'), description: t('dashboard.noRooms') })) {
       router.push('/rooms')
     }
     return

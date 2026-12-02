@@ -228,6 +228,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { ref, reactive, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { 
@@ -341,7 +342,7 @@ const handleClone = (profile: any) => {
 }
 
 const handleDelete = async (profile: any) => {
-  if (confirm(`${t('common.delete')} "${profile.name}"?`)) {
+  if (await confirmDialog({ title: t('common.delete'), description: `${t('common.delete')} "${profile.name}"?`, variant: 'destructive' })) {
     try {
       await deleteModProfile(profile.id)
       message.success(t('common.success'))
@@ -409,7 +410,7 @@ const removeMod = (modName: string) => {
 }
 
 const handleDeleteMod = async (mod: any) => {
-  if (confirm(`${t('mods.deleteModConfirm')} "${mod.name}"?`)) {
+  if (await confirmDialog({ title: t('common.delete'), description: `${t('mods.deleteModConfirm')} "${mod.name}"?`, variant: 'destructive' })) {
     try {
       await deleteMod(mod.name)
       message.success(t('common.success'))
