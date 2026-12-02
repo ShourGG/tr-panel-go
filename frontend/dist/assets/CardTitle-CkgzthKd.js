@@ -1,1 +1,0 @@
-import{A as s,N as a,m as t,nt as o,v as r,xt as e}from"./monaco-editor-B4e7Y7oY.js";import{n as i}from"./dist-DCjScUdf.js";var n=r({__name:"CardTitle",setup:r=>(r,n)=>(s(),t("h3",{class:e(o(i)("font-semibold leading-none tracking-tight",r.$attrs.class??""))},[a(r.$slots,"default")],2))});export{n as t};

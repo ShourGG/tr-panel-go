@@ -939,6 +939,18 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 	fmt.Printf("[检测] 文件头(hex): % X\n", header[:16])
 	fmt.Printf("[检测] 文件头(ascii): %q\n", string(header[:16]))
 	fmt.Printf("[检测] 最终判断 - ZIP: %v, TAR: %v\n", isZip, isTar)
+	extractStart, extractDone, nestedExtract := 65, 80, 82
+	if gameType == "tmodloader" && runtime.GOOS == "linux" {
+		// The DLL used to detect installation becomes visible during extraction.
+		// Require the runtime before creating it in the live directory.
+		sendProgress("检查并安装 .NET 8.0 运行时", 90)
+		if err := installDotNet8(gameType); err != nil {
+			_ = os.Remove(tempFile)
+			sendError(fmt.Sprintf(".NET 8.0 自动安装失败: %v", err))
+			return
+		}
+		extractStart, extractDone, nestedExtract = 95, 96, 97
+	}
 	var downloadFile string
 	if isZip {
 		downloadFile = filepath.Join(targetDir, "download.zip")
@@ -953,7 +965,7 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 		os.Rename(tempFile, downloadFile)
 		fmt.Println("[格式] 未知格式，尝试作为 ZIP 处理")
 	}
-	sendProgress("开始解压文件", 65)
+	sendProgress("开始解压文件", extractStart)
 	if isZip {
 		fmt.Println("[解压] 使用 ZIP 解压")
 		if err := unzipFile(downloadFile, targetDir); err != nil {
@@ -975,7 +987,7 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 			}
 		}
 	}
-	sendProgress("解压完成", 80)
+	sendProgress("解压完成", extractDone)
 	fmt.Println("[验证] 检查解压后的文件...")
 	extractedFiles, err := os.ReadDir(targetDir)
 	if err == nil {
@@ -994,7 +1006,7 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 			}
 		}
 		if nestedArchive != "" {
-			sendProgress("发现嵌套压缩包，继续解压", 82)
+			sendProgress("发现嵌套压缩包，继续解压", nestedExtract)
 			fmt.Printf("[嵌套解压] 解压文件: %s\n", nestedArchive)
 			if strings.HasSuffix(strings.ToLower(nestedArchive), ".tar") {
 				if err := extractTarFile(nestedArchive, targetDir); err != nil {
@@ -1058,12 +1070,12 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 			return
 		}
 	} else if gameType == "tmodloader" {
-		sendProgress("配置tModLoader", 90)
 		if runtime.GOOS == "linux" {
+			sendProgress("配置 tModLoader", 98)
 			startScript := filepath.Join(targetDir, "start-tModLoaderServer.sh")
 			os.Chmod(startScript, 0755)
-			sendProgress("检查.NET运行时", 95)
-			installDotNetIfNeeded(gameType)
+		} else {
+			sendProgress("配置 tModLoader", 90)
 		}
 		if err := writeInstalledVersionMarker(gameType, targetDir, resolvedVersion); err != nil {
 			sendError(fmt.Sprintf("写入版本标记失败: %v", err))
@@ -1395,6 +1407,18 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 	}
 
 	health := assessDotNetRuntimeHealth(targetRuntime)
+	info, repoName, repoErr := detectSupportedDotNetRepo()
+	if repoName == debianDotNetRepo && !health.Healthy {
+		if err := installDebianDotNetRuntime(gameType, "repair", targetRuntime); err != nil {
+			sendError(err.Error())
+			return
+		}
+		sendRepairComplete(gameType, fmt.Sprintf(".NET %s 环境修复成功", targetRuntime), continueInstall)
+		if continueInstall {
+			installGameServer(gameType)
+		}
+		return
+	}
 	if !health.NeedsRepair {
 		sendProgress(fmt.Sprintf(".NET %s 环境正常，不需要修复", targetRuntime), 100)
 		sendRepairComplete(gameType, "当前 .NET 环境正常，不需要修复", continueInstall)
@@ -1404,9 +1428,8 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 		return
 	}
 
-	info, repoName, err := detectSupportedUbuntuRepo()
-	if err != nil {
-		sendError(fmt.Sprintf("当前系统暂不支持自动修复：%v", err))
+	if repoErr != nil {
+		sendError(fmt.Sprintf("当前系统暂不支持自动修复：%v", repoErr))
 		return
 	}
 
@@ -1651,13 +1674,6 @@ func checkDotNetVersion() (bool, string, error) {
 }
 func installDotNet8(gameType string) error {
 	return installDotNetRuntime(gameType, "8.0")
-}
-func installDotNetIfNeeded(gameType string) {
-	if err := installDotNet8(gameType); err != nil {
-		fmt.Printf("[.NET安装] 自动安装失败: %v\n", err)
-		fmt.Println("[.NET安装] 请手动执行以下命令安装:")
-		fmt.Printf("  %s\n", buildManualDotNetInstallCommand("8.0", ""))
-	}
 }
 
 func resolveGamePackageSpec(gameType string) (GamePackageSpec, error) {
@@ -2116,8 +2132,10 @@ func finalizePreparedGameFiles(gameType, targetDir, versionCode, resolvedVersion
 		sendProgress("配置 tModLoader 运行环境", 82)
 		if runtime.GOOS == "linux" {
 			_ = os.Chmod(filepath.Join(targetDir, "start-tModLoaderServer.sh"), 0755)
-			sendProgress("检查 .NET 8 运行时", 88)
-			installDotNetIfNeeded(gameType)
+			sendProgress("检查并安装 .NET 8.0 运行时", 88)
+			if err := installDotNetRuntimeForAction(gameType, "update", "8.0"); err != nil {
+				return fmt.Errorf(".NET 8.0 自动安装失败: %w", err)
+			}
 		}
 	case "tshock5", "tshock6":
 		sendProgress("配置 TShock 运行环境", 82)
@@ -2747,9 +2765,12 @@ func assessDotNetRuntimeHealth(runtimeVersion string) DotNetRuntimeHealth {
 	dotnetPath, err := exec.LookPath("dotnet")
 	if err != nil {
 		health.Healthy = false
-		health.NeedsRepair = false
 		health.IssueType = "missing-dotnet"
 		health.Message = fmt.Sprintf("未找到 dotnet 命令，需要先安装 .NET %s", runtimeVersion)
+		if _, repo, _ := detectSupportedDotNetRepo(); repo == debianDotNetRepo && isDotNetRuntimePackageInstalled(runtimeVersion) {
+			health.NeedsRepair = true
+			health.Message = fmt.Sprintf("检测到 .NET %s 包已安装，但未找到 dotnet 命令，请先修复 .NET 环境。", runtimeVersion)
+		}
 		return health
 	}
 	health.DetectedDotnet = dotnetPath
@@ -2776,16 +2797,13 @@ func assessDotNetRuntimeHealth(runtimeVersion string) DotNetRuntimeHealth {
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() && strings.HasPrefix(entry.Name(), runtimeVersion) {
+			if entry.IsDir() && matchesDotNetRuntimeVersion(entry.Name(), runtimeVersion) {
 				altRuntimeLocations = append(altRuntimeLocations, filepath.Join(candidate, entry.Name()))
 			}
 		}
 	}
 
-	pkgOutput, _ := runCommandWithOutput("dpkg-query", "-W", "-f=${Status}", "dotnet-runtime-"+runtimeVersion)
-	packageInstalled := strings.Contains(pkgOutput, "install ok installed")
-
-	if len(altRuntimeLocations) > 0 || packageInstalled {
+	if len(altRuntimeLocations) > 0 || isDotNetRuntimePackageInstalled(runtimeVersion) {
 		health.Healthy = false
 		health.NeedsRepair = true
 		health.IssueType = "mixed-packages"
@@ -2803,61 +2821,78 @@ func assessDotNetRuntimeHealth(runtimeVersion string) DotNetRuntimeHealth {
 	return health
 }
 
+func isDotNetRuntimePackageInstalled(runtimeVersion string) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	output, err := runCommandWithOutput("dpkg-query", "-W", "-f=${Status}", "dotnet-runtime-"+runtimeVersion)
+	return err == nil && strings.TrimSpace(output) == "install ok installed"
+}
+
 func installDotNetRuntime(gameType, runtimeVersion string) error {
+	return installDotNetRuntimeForAction(gameType, "install", runtimeVersion)
+}
+
+func installDotNetRuntimeForAction(gameType, action, runtimeVersion string) error {
+	sendProgress := func(message string, progress int) {
+		sendGameRuntimeProgress(gameType, action, message, progress)
+	}
+	runStep := func(progress int, label, command string, args ...string) (string, error) {
+		return runPackageManagerCommandWithRetryForAction(gameType, action, progress, label, command, args...)
+	}
 	fmt.Printf("[.NET %s] 开始检测...\n", runtimeVersion)
 	health := assessDotNetRuntimeHealth(runtimeVersion)
 	if health.NeedsRepair {
 		return fmt.Errorf("%s | repair=required", health.Message)
 	}
-	hasRuntime, runtimesOutput, err := checkSpecificDotNetRuntime(runtimeVersion)
-	if err == nil && hasRuntime {
+	if health.Healthy {
 		fmt.Printf("[.NET %s] 已安装，跳过\n", runtimeVersion)
-		sendInstallProgress(gameType, fmt.Sprintf("已安装 .NET %s", runtimeVersion), 93)
+		sendProgress(fmt.Sprintf("已安装 .NET %s", runtimeVersion), 93)
 		return nil
 	}
 
-	if err != nil {
-		fmt.Printf("[.NET %s] 运行时检测失败: %v\n", runtimeVersion, err)
-	} else {
-		fmt.Printf("[.NET %s] 未检测到目标运行时，当前已安装:\n%s\n", runtimeVersion, runtimesOutput)
-	}
+	fmt.Printf("[.NET %s] %s\n", runtimeVersion, health.Message)
 
-	info, repoName, err := detectSupportedUbuntuRepo()
+	info, repoName, err := detectSupportedDotNetRepo()
 	if err != nil {
 		errMsg := fmt.Sprintf("当前系统暂不支持自动安装 .NET %s: %v", runtimeVersion, err)
-		sendInstallProgress(gameType, errMsg, 93)
+		sendProgress(errMsg, 93)
 		return fmt.Errorf("%s | 手动安装：%s", errMsg, buildManualDotNetInstallCommand(runtimeVersion, ""))
 	}
 
+	if repoName == debianDotNetRepo {
+		return installDebianDotNetRuntime(gameType, action, runtimeVersion)
+	}
+
 	systemLabel := fmt.Sprintf("%s %s", strings.ToLower(info.ID), info.VersionID)
-	sendInstallProgress(gameType, fmt.Sprintf("检测到系统 %s，准备安装 .NET %s", systemLabel, runtimeVersion), 91)
+	sendProgress(fmt.Sprintf("检测到系统 %s，准备安装 .NET %s", systemLabel, runtimeVersion), 91)
 	fmt.Printf("[.NET %s] 检测到系统: %s, 使用源: %s\n", runtimeVersion, systemLabel, repoName)
 
-	sendInstallProgress(gameType, "正在准备 Ubuntu .NET 源...", 91)
-	if output, stepErr := runPackageManagerCommandWithRetry(gameType, 91, "安装 software-properties-common", "apt-get", "install", "-y", "software-properties-common"); stepErr != nil {
+	sendProgress("正在准备 Ubuntu .NET 源...", 91)
+	if output, stepErr := runStep(91, "安装 software-properties-common", "apt-get", "install", "-y", "software-properties-common"); stepErr != nil {
 		return fmt.Errorf("安装 software-properties-common 失败 | system=%s | repo=%s | output=%s | manual=%s",
 			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
 	}
 
-	if output, stepErr := runPackageManagerCommandWithRetry(gameType, 91, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", "ppa:dotnet/backports"); stepErr != nil {
+	if output, stepErr := runStep(91, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", repoName); stepErr != nil {
 		return fmt.Errorf("添加 Ubuntu .NET backports 源失败 | system=%s | repo=%s | output=%s | manual=%s",
 			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
 	}
 
-	sendInstallProgress(gameType, fmt.Sprintf("已添加 %s 源，更新软件包列表...", repoName), 92)
-	if output, stepErr := runPackageManagerCommandWithRetry(gameType, 92, "更新软件包列表", "apt-get", "update", "-qq"); stepErr != nil {
+	sendProgress(fmt.Sprintf("已添加 %s 源，更新软件包列表...", repoName), 92)
+	if output, stepErr := runStep(92, "更新软件包列表", "apt-get", "update", "-qq"); stepErr != nil {
 		return fmt.Errorf("apt-get update 失败 | system=%s | repo=%s | output=%s | manual=%s",
 			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
 	}
 
-	sendInstallProgress(gameType, fmt.Sprintf("正在安装 .NET %s Runtime...", runtimeVersion), 92)
-	output, stepErr := runPackageManagerCommandWithRetry(gameType, 92, fmt.Sprintf("安装 .NET %s Runtime", runtimeVersion), "apt-get", "install", "-y", "dotnet-runtime-"+runtimeVersion)
+	sendProgress(fmt.Sprintf("正在安装 .NET %s Runtime...", runtimeVersion), 92)
+	output, stepErr := runStep(92, fmt.Sprintf("安装 .NET %s Runtime", runtimeVersion), "apt-get", "install", "-y", "dotnet-runtime-"+runtimeVersion)
 	if stepErr != nil {
 		return fmt.Errorf("安装 .NET %s 失败 | system=%s | repo=%s | output=%s | manual=%s",
 			runtimeVersion, systemLabel, repoName, strings.TrimSpace(string(output)), buildManualDotNetInstallCommand(runtimeVersion, repoName))
 	}
 
-	hasRuntime, runtimesOutput, err = checkSpecificDotNetRuntime(runtimeVersion)
+	hasRuntime, runtimesOutput, err := checkSpecificDotNetRuntime(runtimeVersion)
 	if err != nil {
 		return fmt.Errorf("安装后验证 .NET %s 失败 | system=%s | repo=%s | err=%v | manual=%s",
 			runtimeVersion, systemLabel, repoName, err, buildManualDotNetInstallCommand(runtimeVersion, repoName))
@@ -2868,7 +2903,7 @@ func installDotNetRuntime(gameType, runtimeVersion string) error {
 	}
 
 	fmt.Printf("[.NET %s] 安装成功\n", runtimeVersion)
-	sendInstallProgress(gameType, fmt.Sprintf(".NET %s 安装成功", runtimeVersion), 93)
+	sendProgress(fmt.Sprintf(".NET %s 安装成功", runtimeVersion), 93)
 	return nil
 }
 
@@ -2876,30 +2911,48 @@ func checkSpecificDotNetRuntime(runtimeVersion string) (bool, string, error) {
 	cmd := exec.Command("dotnet", "--list-runtimes")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return false, "", err
+		return false, string(output), err
 	}
 	outputStr := string(output)
-	return strings.Contains(outputStr, "Microsoft.NETCore.App "+runtimeVersion), outputStr, nil
+	return hasDotNetRuntime(outputStr, runtimeVersion), outputStr, nil
 }
 
-func detectSupportedUbuntuRepo() (LinuxDistroInfo, string, error) {
+func hasDotNetRuntime(output, runtimeVersion string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "Microsoft.NETCore.App" && matchesDotNetRuntimeVersion(fields[1], runtimeVersion) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesDotNetRuntimeVersion(version, required string) bool {
+	return version == required || strings.HasPrefix(version, required+".")
+}
+
+func detectSupportedDotNetRepo() (LinuxDistroInfo, string, error) {
 	info, err := detectLinuxDistroInfo()
 	if err != nil {
 		return LinuxDistroInfo{}, "", err
 	}
 
-	if strings.ToLower(info.ID) != "ubuntu" {
-		return info, "", fmt.Errorf("仅支持 Ubuntu 22.04/24.04，当前系统为 %s %s", info.ID, info.VersionID)
-	}
+	repo, err := dotNetRepoForDistro(info)
+	return info, repo, err
+}
 
-	switch info.VersionID {
-	case "22.04":
-		return info, "ppa:dotnet/backports", nil
-	case "24.04":
-		return info, "ppa:dotnet/backports", nil
-	default:
-		return info, "", fmt.Errorf("仅支持 Ubuntu 22.04/24.04，当前版本为 %s", info.VersionID)
+func dotNetRepoForDistro(info LinuxDistroInfo) (string, error) {
+	switch strings.ToLower(info.ID) {
+	case "debian":
+		if info.VersionID == "12" {
+			return debianDotNetRepo, nil
+		}
+	case "ubuntu":
+		if info.VersionID == "22.04" || info.VersionID == "24.04" {
+			return "ppa:dotnet/backports", nil
+		}
 	}
+	return "", fmt.Errorf("仅支持 Debian 12 和 Ubuntu 22.04/24.04，当前系统为 %s %s", info.ID, info.VersionID)
 }
 
 func detectLinuxDistroInfo() (LinuxDistroInfo, error) {
@@ -2941,8 +2994,15 @@ func runCommandWithOutput(name string, args ...string) (string, error) {
 	return string(output), err
 }
 
-func runPackageManagerCommandWithRetry(gameType string, progress int, stepLabel string, name string, args ...string) (string, error) {
-	return runPackageManagerCommandWithRetryForAction(gameType, "install", progress, stepLabel, name, args...)
+func sendGameRuntimeProgress(gameType, action, message string, progress int) {
+	switch action {
+	case "repair":
+		sendRepairProgress(gameType, message, progress)
+	case "update":
+		sendUpdateProgress(gameType, message, progress)
+	default:
+		sendInstallProgress(gameType, message, progress)
+	}
 }
 
 func runPackageManagerCommandWithRetryForAction(gameType, action string, progress int, stepLabel string, name string, args ...string) (string, error) {
@@ -2979,11 +3039,7 @@ func runPackageManagerCommandWithRetryForAction(gameType, action string, progres
 				waiting = false
 			case <-ticker.C:
 				message := fmt.Sprintf("%s 正在执行，已等待 %s", stepLabel, time.Since(startedAt).Round(time.Second))
-				if action == "repair" {
-					sendRepairProgress(gameType, message, progress)
-				} else {
-					sendInstallProgress(gameType, message, progress)
-				}
+				sendGameRuntimeProgress(gameType, action, message, progress)
 			}
 		}
 		ticker.Stop()
@@ -3005,11 +3061,7 @@ func runPackageManagerCommandWithRetryForAction(gameType, action string, progres
 			return lastOutput, lastErr
 		}
 
-		if action == "repair" {
-			sendRepairProgress(gameType, fmt.Sprintf("%s：检测到 apt 正在被占用，等待后重试（%d/%d）", stepLabel, attempt, maxRetries), progress)
-		} else {
-			sendInstallProgress(gameType, fmt.Sprintf("%s：检测到 apt 正在被占用，等待后重试（%d/%d）", stepLabel, attempt, maxRetries), progress)
-		}
+		sendGameRuntimeProgress(gameType, action, fmt.Sprintf("%s：检测到 apt 正在被占用，等待后重试（%d/%d）", stepLabel, attempt, maxRetries), progress)
 		fmt.Printf("[包管理器锁] %s 被占用，%s %v，%d 秒后重试（%d/%d）\n", stepLabel, name, args, int(retryDelay.Seconds()), attempt, maxRetries)
 		time.Sleep(retryDelay)
 	}
@@ -3040,7 +3092,13 @@ func isPackageManagerLockError(output string) bool {
 
 func buildManualDotNetInstallCommand(runtimeVersion, repoName string) string {
 	if repoName == "" {
-		repoName = "ppa:dotnet/backports"
+		_, repoName, _ = detectSupportedDotNetRepo()
+	}
+	if repoName == debianDotNetRepo {
+		return fmt.Sprintf("按照 https://learn.microsoft.com/dotnet/core/install/linux-debian 添加 Debian 12 Microsoft 软件源，然后执行 sudo apt-get update && sudo apt-get install -y dotnet-runtime-%s", runtimeVersion)
+	}
+	if repoName == "" {
+		return fmt.Sprintf("请按 https://learn.microsoft.com/dotnet/core/install/linux 的发行版说明安装 .NET %s", runtimeVersion)
 	}
 	return fmt.Sprintf("sudo apt-get install -y software-properties-common && sudo add-apt-repository -y %s && sudo apt-get update && sudo apt-get install -y dotnet-runtime-%s", repoName, runtimeVersion)
 }

@@ -1,0 +1,1 @@
+.custom-scrollbar[data-v-b7133788]::-webkit-scrollbar{width:4px}.custom-scrollbar[data-v-b7133788]::-webkit-scrollbar-track{background:0 0}.custom-scrollbar[data-v-b7133788]::-webkit-scrollbar-thumb{background-color:hsl(var(--border));border-radius:9999px}.custom-scrollbar[data-v-b7133788]:hover::-webkit-scrollbar-thumb{background-color:hsl(var(--muted-foreground) / .3)}

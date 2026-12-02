@@ -39,7 +39,7 @@
 [![JWT](https://img.shields.io/badge/Auth-JWT%20%2B%20Ticket-E11D48?style=flat-square&logo=jsonwebtokens&logoColor=white)](#可选下载直出加速)
 [![Monaco](https://img.shields.io/badge/Editor-Monaco%20Editor-007ACC?style=flat-square)](#技术栈)
 [![ECharts](https://img.shields.io/badge/Charts-ECharts%206-AA344D?style=flat-square)](#技术栈)
-[![Platform](https://img.shields.io/badge/OS-Ubuntu%2024.04%2B%20%7C%20Linux%20amd64-E95420?style=flat-square&logo=ubuntu&logoColor=white)](#快速安装)
+[![Platform](https://img.shields.io/badge/OS-Ubuntu%2024.04%20%7C%20Debian%2012%20amd64-E95420?style=flat-square&logo=ubuntu&logoColor=white)](#快速安装)
 
 <!-- Row 4: Live GitHub Metrics -->
 [![Stars](https://img.shields.io/github/stars/ShourGG/tr-panel-go?style=flat-square&logo=github&color=FACC15&label=Stars)](https://github.com/ShourGG/tr-panel-go/stargazers)
@@ -103,7 +103,9 @@
 ## 🚀 快速安装
 
 > [!IMPORTANT]
-> **系统要求**：Linux `amd64`，推荐 **Ubuntu 24.04 LTS+**（低版本系统可能因游戏服务端依赖出现 GLIBC 兼容性问题）。请勿将 `80`、`443` 或已被其他服务占用的端口用作面板端口。
+> **系统要求**：Linux `amd64`，支持 **Ubuntu 24.04 LTS** 和 **Debian 12**，需运行 systemd。请勿将 `80`、`443` 或已被其他服务占用的端口用作面板端口。
+
+最小化 Debian 12 请先在 root shell 中运行 `apt-get update && apt-get install -y bash curl ca-certificates coreutils`。如使用 `wget` 下载安装脚本，还需安装 `wget`。
 
 ### 方式一：交互式安装脚本（推荐）
 
@@ -131,6 +133,23 @@ rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 htt
 
 > [!TIP]
 > 国内服务器已自动优先尝试 `ghfast.top` 加速源，失败后自动回退 GitHub 直连；把 `--version` 后的版本号替换为 [Releases](https://github.com/ShourGG/tr-panel-go/releases) 中任意已发布版本即可。
+
+### 新机一键初始化
+
+将上文下载的 `tr.sh` 放到 Ubuntu 24.04 或 Debian 12 的 `amd64` 服务器上。先查看安装计划，再在 root shell 中执行初始化（也可使用 sudo）。
+
+```bash
+bash ./tr.sh --init --check --port 8800 --steamcmd-deps
+bash ./tr.sh --init --port 8800 --steamcmd-deps
+```
+
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.2`。
+
+### Debian 12
+
+原版服务端无需安装系统 .NET。面板从 Microsoft 的 Debian 12 软件源按需安装 TShock 5 的 .NET 6、TShock 6 的 .NET 9 和 tModLoader 的 .NET 8。TShock 的“修复 .NET 环境”会重装目标运行时及所需的启动组件，并保留其他 .NET 运行时。网络需要能访问 Debian 和 Microsoft 软件源，以及所选游戏服务端的下载站点。使用 Workshop 时还需访问 Steam 下载服务。
+
+Linux 上 SteamCMD 首次自更新较慢时，可在面板进程环境或工作目录的 `.env` 中设置 `STEAMCMD_UPDATE_CDN=akamai`。使用安装脚本部署时，工作目录为 `/opt/tr-panel`。重启面板后再准备 SteamCMD，首次尝试将使用 Valve 的 Akamai 更新源，失败后自动使用 SteamCMD 默认源重试。此设置仅用于 SteamCMD 初始化的自更新阶段。
 
 ### 脚本管理菜单一览
 

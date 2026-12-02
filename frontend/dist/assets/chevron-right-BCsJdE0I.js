@@ -1,0 +1,1 @@
+import{D as t}from"./index-CjPv1ZL5.js";var h=t("ChevronRightIcon",[["path",{d:"m9 18 6-6-6-6",key:"mthhwq"}]]);export{h as t};
