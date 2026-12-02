@@ -180,8 +180,6 @@ const formatDateTime = (dateStr: string, mobile = false): string => {
 }
 
 const handleDelete = (plugin: Plugin) => {
-  if (confirm(t('pluginServer.confirmDeletePlugin', { name: plugin.name }))) {
-    emit('delete', plugin)
-  }
+  emit('delete', plugin)
 }
 </script>

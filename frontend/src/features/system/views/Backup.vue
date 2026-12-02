@@ -348,6 +348,7 @@ import {
 } from 'lucide-vue-next'
 
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { getRooms } from '@/api/room'
 import {
   analyzeBackup,
@@ -511,7 +512,7 @@ const handleFileUploadChange = async (event: Event) => {
 }
 
 const handleDelete = async (backup: BackupSummary) => {
-  if (!window.confirm(t('backup.deleteConfirm', { name: backup.name }))) {
+  if (!(await confirmDialog({ title: t('common.delete'), description: t('backup.deleteConfirm', { name: backup.name }), variant: 'destructive' }))) {
     return
   }
 
@@ -592,7 +593,7 @@ const handleRestore = async () => {
   const confirmMessage = restoreCheckResult.value.requiresForce
     ? t('backup.forceRestoreConfirm', { id: selectedRestoreRoom.value.id })
     : t('backup.restoreConfirm', { id: selectedRestoreRoom.value.id })
-  if (!window.confirm(confirmMessage)) {
+  if (!(await confirmDialog({ title: t('backup.restore'), description: confirmMessage, variant: restoreCheckResult.value.requiresForce ? 'destructive' : 'default' }))) {
     return
   }
 

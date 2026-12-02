@@ -54,6 +54,13 @@ const close = () => {
   emit('close')
 }
 
+const handleKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'Escape' && props.modelValue) {
+    event.preventDefault()
+    close()
+  }
+}
+
 // Lock body scroll when modal is open
 watch(() => props.modelValue, (val) => {
   if (val) {
@@ -64,12 +71,14 @@ watch(() => props.modelValue, (val) => {
 })
 
 onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
   if (props.modelValue) {
     document.body.style.overflow = 'hidden'
   }
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown)
   document.body.style.overflow = ''
 })
 </script>

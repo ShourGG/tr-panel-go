@@ -210,6 +210,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -378,7 +379,7 @@ const loadFiles = async () => {
 
 const selectFile = async (path: string) => {
   if (path === selectedPath.value) return
-  if (dirty.value && !confirm(t('pluginServer.pcUnsavedConfirm'))) return
+  if (dirty.value && !(await confirmDialog({ description: t('pluginServer.pcUnsavedConfirm') }))) return
   await loadContent(path)
 }
 

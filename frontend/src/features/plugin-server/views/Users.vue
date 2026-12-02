@@ -336,6 +336,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { Copy, Plus, RefreshCw, Loader2, Search, AlertCircle, Info, SearchX } from 'lucide-vue-next'
 
 import Button from '@/components/ui/button/Button.vue'
@@ -511,8 +512,8 @@ const showEditModal = (record: TShockUser) => {
   editModalVisible.value = true
 }
 
-const confirmDelete = (record: TShockUser) => {
-  if (window.confirm(t('pluginServer.confirmDeleteUser', { name: record.username }))) {
+const confirmDelete = async (record: TShockUser) => {
+  if (await confirmDialog({ title: t('common.delete'), description: t('pluginServer.confirmDeleteUser', { name: record.username }), variant: 'destructive' })) {
     handleDelete(record)
   }
 }

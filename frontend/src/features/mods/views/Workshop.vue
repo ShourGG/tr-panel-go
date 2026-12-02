@@ -330,6 +330,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { ref, watch, onUnmounted, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -543,12 +544,12 @@ const handleDownloadMod = async (mod: any) => {
     return
   }
   if (mod.mod_type === 'unknown') {
-    if (confirm(t('workshop.confirmUnknownMod', { title: mod.title }))) {
+    if (await confirmDialog({ description: t('workshop.confirmUnknownMod', { title: mod.title }) })) {
       await performDownload(mod, modId)
     }
     return
   }
-  if (confirm(t('workshop.confirmDownload', { title: mod.title }))) {
+  if (await confirmDialog({ description: t('workshop.confirmDownload', { title: mod.title }) })) {
     await performDownload(mod, modId)
   }
 }

@@ -1,84 +1,147 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/.github/terraria-logo.png" width="80" alt="TR Panel Logo" />
+<a href="https://github.com/ShourGG/tr-panel-go">
+  <img src=".github/terraria-logo.png" width="96" height="96" alt="TR Panel Go Logo" />
+</a>
 
 # TR Panel Go
 
-**轻量、高性能的泰拉瑞亚服务器管理面板**
+### 轻量、高性能、面向自部署的泰拉瑞亚全栈 Web 管理面板
 
-*基于 Go 构建 · 单文件部署 · 面向自部署*
-
-<br/>
-
-[![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org)
-[![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey?style=for-the-badge)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/ShourGG/tr-panel-go?style=for-the-badge&color=brightgreen&logo=github)](https://github.com/ShourGG/tr-panel-go/releases)
-
-[![Stars](https://img.shields.io/github/stars/ShourGG/tr-panel-go?style=flat-square&logo=github&label=Stars)](https://github.com/ShourGG/tr-panel-go/stargazers)
-[![Forks](https://img.shields.io/github/forks/ShourGG/tr-panel-go?style=flat-square&logo=github&label=Forks)](https://github.com/ShourGG/tr-panel-go/network)
-[![Issues](https://img.shields.io/github/issues/ShourGG/tr-panel-go?style=flat-square&logo=github&label=Issues)](https://github.com/ShourGG/tr-panel-go/issues)
-[![Last Commit](https://img.shields.io/github/last-commit/ShourGG/tr-panel-go?style=flat-square&logo=github&label=Last%20Commit)](https://github.com/ShourGG/tr-panel-go/commits)
-[![Code Size](https://img.shields.io/github/languages/code-size/ShourGG/tr-panel-go?style=flat-square&label=Code%20Size)](https://github.com/ShourGG/tr-panel-go)
-[![Top Language](https://img.shields.io/github/languages/top/ShourGG/tr-panel-go?style=flat-square)](https://github.com/ShourGG/tr-panel-go)
+*基于 Go 1.24 + Vue 3 构建 · 单文件零依赖部署 · 原版 / tModLoader / TShock 5 & 6 三端通吃*
 
 <br/>
 
-[快速安装](#快速安装) · [界面预览](#界面预览) · [功能特性](#功能特性) · [技术栈](#技术栈) · [问题反馈](https://github.com/ShourGG/tr-panel-go/issues)
+<!-- Row 1: Release, Downloads & License -->
+[![Release](https://img.shields.io/github/v/release/ShourGG/tr-panel-go?style=for-the-badge&logo=github&color=22C55E&label=Release)](https://github.com/ShourGG/tr-panel-go/releases/latest)
+[![Pre-Release](https://img.shields.io/github/v/release/ShourGG/tr-panel-go?include_prereleases&style=for-the-badge&logo=github&color=0EA5E9&label=Latest%20Tag)](https://github.com/ShourGG/tr-panel-go/releases)
+[![Downloads](https://img.shields.io/github/downloads/ShourGG/tr-panel-go/total?style=for-the-badge&logo=icloud&logoColor=white&color=6366F1&label=Downloads)](https://github.com/ShourGG/tr-panel-go/releases)
+[![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-64748B?style=for-the-badge&logo=creativecommons&logoColor=white)](LICENSE)
+
+<!-- Row 2: Tech Stack Badges -->
+[![Go](https://img.shields.io/badge/Go-1.24+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev/)
+[![Gin](https://img.shields.io/badge/Gin-Web%20Framework-008ECF?style=for-the-badge&logo=gin&logoColor=white)](https://gin-gonic.com/)
+[![Vue 3](https://img.shields.io/badge/Vue-3.4-4FC08D?style=for-the-badge&logo=vuedotjs&logoColor=white)](https://vuejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Vite](https://img.shields.io/badge/Vite-8.x-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vite.dev/)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind-3.x-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
+[![SQLite](https://img.shields.io/badge/SQLite-3%20WAL-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+
+<!-- Row 3: Ecosystem & Capabilities -->
+[![Vanilla](https://img.shields.io/badge/Terraria-Vanilla-10B981?style=flat-square&logo=steam&logoColor=white)](#功能全景)
+[![tModLoader](https://img.shields.io/badge/Mod-tModLoader-8B5CF6?style=flat-square&logo=steam&logoColor=white)](#功能全景)
+[![TShock](https://img.shields.io/badge/Plugin-TShock%205%20%26%206-F59E0B?style=flat-square&logo=dotnet&logoColor=white)](#功能全景)
+[![SteamCMD](https://img.shields.io/badge/Workshop-SteamCMD-1B2838?style=flat-square&logo=steam&logoColor=white)](#功能全景)
+[![Single Binary](https://img.shields.io/badge/Deploy-Single%20Binary%20~15MB-0284C7?style=flat-square&logo=linux&logoColor=white)](#快速安装)
+[![WebSocket](https://img.shields.io/badge/Logs-WebSocket%20%3C50ms-14B8A6?style=flat-square)](#性能基准)
+[![i18n](https://img.shields.io/badge/i18n-中文%20%2F%20English-EC4899?style=flat-square)](#核心亮点)
+[![Theme](https://img.shields.io/badge/Theme-Light%20%2F%20Dark%20%2F%20Auto-334155?style=flat-square)](#核心亮点)
+[![JWT](https://img.shields.io/badge/Auth-JWT%20%2B%20Ticket-E11D48?style=flat-square&logo=jsonwebtokens&logoColor=white)](#可选下载直出加速)
+[![Monaco](https://img.shields.io/badge/Editor-Monaco%20Editor-007ACC?style=flat-square)](#技术栈)
+[![ECharts](https://img.shields.io/badge/Charts-ECharts%206-AA344D?style=flat-square)](#技术栈)
+[![Platform](https://img.shields.io/badge/OS-Ubuntu%2024.04%20%7C%20Debian%2012%20amd64-E95420?style=flat-square&logo=ubuntu&logoColor=white)](#快速安装)
+
+<!-- Row 4: Live GitHub Metrics -->
+[![Stars](https://img.shields.io/github/stars/ShourGG/tr-panel-go?style=flat-square&logo=github&color=FACC15&label=Stars)](https://github.com/ShourGG/tr-panel-go/stargazers)
+[![Forks](https://img.shields.io/github/forks/ShourGG/tr-panel-go?style=flat-square&logo=github&color=38BDF8&label=Forks)](https://github.com/ShourGG/tr-panel-go/network/members)
+[![Watchers](https://img.shields.io/github/watchers/ShourGG/tr-panel-go?style=flat-square&logo=github&color=A78BFA&label=Watchers)](https://github.com/ShourGG/tr-panel-go/watchers)
+[![Open Issues](https://img.shields.io/github/issues/ShourGG/tr-panel-go?style=flat-square&logo=github&color=FB923C&label=Issues)](https://github.com/ShourGG/tr-panel-go/issues)
+[![Closed Issues](https://img.shields.io/github/issues-closed/ShourGG/tr-panel-go?style=flat-square&logo=github&color=4ADE80&label=Closed)](https://github.com/ShourGG/tr-panel-go/issues?q=is%3Aissue+is%3Aclosed)
+[![Pull Requests](https://img.shields.io/github/issues-pr/ShourGG/tr-panel-go?style=flat-square&logo=github&color=818CF8&label=PRs)](https://github.com/ShourGG/tr-panel-go/pulls)
+[![Last Commit](https://img.shields.io/github/last-commit/ShourGG/tr-panel-go?style=flat-square&logo=git&logoColor=white&color=10B981&label=Last%20Commit)](https://github.com/ShourGG/tr-panel-go/commits/main)
+[![Commit Activity](https://img.shields.io/github/commit-activity/m/ShourGG/tr-panel-go?style=flat-square&color=0EA5E9&label=Commits%2FMonth)](https://github.com/ShourGG/tr-panel-go/graphs/commit-activity)
+[![Repo Size](https://img.shields.io/github/repo-size/ShourGG/tr-panel-go?style=flat-square&color=64748B&label=Repo%20Size)](https://github.com/ShourGG/tr-panel-go)
+[![Code Size](https://img.shields.io/github/languages/code-size/ShourGG/tr-panel-go?style=flat-square&color=06B6D4&label=Code%20Size)](https://github.com/ShourGG/tr-panel-go)
+[![Top Language](https://img.shields.io/github/languages/top/ShourGG/tr-panel-go?style=flat-square&color=00ADD8)](https://github.com/ShourGG/tr-panel-go)
+[![Maintained](https://img.shields.io/badge/Maintained-Yes-22C55E?style=flat-square)](https://github.com/ShourGG/tr-panel-go/graphs/commit-activity)
+
+<br/>
+
+**[✨ 核心亮点](#核心亮点) · [🚀 快速安装](#快速安装) · [🖼️ 界面预览](#界面预览) · [🧩 功能全景](#功能全景) · [🛠️ 技术栈](#技术栈) · [⚡ 性能基准](#性能基准) · [📦 构建与发布](#本地构建与发布) · [💬 问题反馈](https://github.com/ShourGG/tr-panel-go/issues)**
 
 </div>
 
 ---
 
-## 项目简介
+## ✨ 核心亮点
 
-**TR Panel Go** 是一款专为泰拉瑞亚游戏服务器设计的 Web 管理面板，提供可视化界面和 Go 后端服务。
+**TR Panel Go** 是一款专为泰拉瑞亚（Terraria）开服玩家与服主打造的一体化 Web 管理面板，将 Vue 3 前端完整内嵌进单一 Go 二进制中，兼顾极致性能与开箱即用体验。
 
-- **高性能**：Go 原生并发，API 响应 ~100ms，页面加载 ~78ms
-- **零依赖部署**：前端静态资源内嵌进单一可执行文件，`wget` 即装即用
-- **双模式支持**：原版泰拉瑞亚房间管理 + TShock 插件服模式无缝切换
-- **国际化**：完整中英文双语界面
-- **版本自检**：面板与脚本均支持自动检测新版本并提示更新
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h4>⚡ 单文件零依赖部署</h4>
+      静态编译纯 Go 二进制（约 15MB），完整内嵌前端资源，无需 Node.js / Docker / 外部数据库，一条命令即可落地 systemd 服务。
+    </td>
+    <td width="33%" valign="top">
+      <h4>🎮 三端通吃 · 双模式切换</h4>
+      同时支持 <b>原版 Terraria</b>、<b>tModLoader 模组服</b> 与 <b>TShock 5 / 6 插件服</b>；一键在「多房间模式」与「插件服模式」之间切换。
+    </td>
+    <td width="33%" valign="top">
+      <h4>🧩 创意工坊 & 插件生态</h4>
+      内置 SteamCMD 一键部署、创意工坊搜索下载、模组配置组管理、TShock 插件热管理、Monaco 可视化改配置与数据库直连。
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <h4>📡 低延迟实时控制台</h4>
+      基于 PTY 与 WebSocket 的实时终端流（延迟 &lt;50ms），支持 ANSI 彩色日志、实时过滤搜索与直接下发服务端命令。
+    </td>
+    <td width="33%" valign="top">
+      <h4>🛡️ 运维自动化与安全</h4>
+      内置 Cron 定时任务（自动备份/重启/清理/广播）、在线文件管理、短时下载票据、反代限流保护与 SQLite WAL 事务恢复。
+    </td>
+    <td width="33%" valign="top">
+      <h4>🌐 双语界面 · 亮暗双主题</h4>
+      原生支持 <b>简体中文 / English</b> 无缝切换、亮色 / 暗色 / 跟随系统三态主题，以及面板与安装脚本的自动版本检测更新。
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 快速安装
+## 🚀 快速安装
 
-> **系统要求：** Linux `amd64`，Ubuntu 24.04 或 Debian 12，需要正在运行的 systemd。Debian 12 的 .NET 自动配置需要包含此分支改动的版本。
+> [!IMPORTANT]
+> **系统要求**：Linux `amd64`，支持 **Ubuntu 24.04 LTS** 和 **Debian 12**，需运行 systemd。请勿将 `80`、`443` 或已被其他服务占用的端口用作面板端口。
 
-**快速安装（wget）**
+### 方式一：交互式安装脚本（推荐）
+
+**使用 `wget`：**
 
 ```bash
 wget -O tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh && chmod +x tr.sh && ./tr.sh
 ```
 
-**快速安装（curl）**
+**使用 `curl`：**
 
 ```bash
 curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh && chmod +x tr.sh && ./tr.sh
 ```
 
-运行后选择 **`[0] 下载并启动`**，默认访问端口：**`8800`**
+运行后选择 **`[0] 下载并启动`**，默认访问地址：`http://你的服务器IP:8800`。
 
-**服务器非交互一键安装**
+### 方式二：服务器非交互一键安装
 
-发布后可以直接执行下面一条命令。它会下载指定版本、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机 HTTP 检查后再报告成功：
+直接指定版本并自动下载、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机健康检查后返回成功：
 
 ```bash
 rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://ghfast.top/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.2
 ```
 
-如果使用 GitHub 直连较慢，把 `--version` 后的标签换成已发布的版本即可；不要把 `80`、`443` 或已被其他程序占用的 `7500` 当作面板端口。
+> [!TIP]
+> 国内服务器已自动优先尝试 `ghfast.top` 加速源，失败后自动回退 GitHub 直连；把 `--version` 后的版本号替换为 [Releases](https://github.com/ShourGG/tr-panel-go/releases) 中任意已发布版本即可。
 
 ### 新机一键初始化
 
-将本分支的 `tr.sh` 放到 Ubuntu 24.04 或 Debian 12 的 `amd64` 测试机上。先查看安装计划，再执行初始化。
+将上文下载的 `tr.sh` 放到 Ubuntu 24.04 或 Debian 12 的 `amd64` 服务器上。先查看安装计划，再执行初始化。
 
 ```bash
 bash ./tr.sh --init --check --port 8800 --steamcmd-deps
 sudo bash ./tr.sh --init --port 8800 --steamcmd-deps
 ```
 
-`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.2`。在 Debian 12 上使用自动 .NET 安装需要包含该功能的面板版本。
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.2`。
 
 ### Debian 12
 
@@ -93,100 +156,115 @@ apt-get install -y bash curl ca-certificates coreutils
 
 Linux 上 SteamCMD 首次自更新较慢时，可在面板进程环境或工作目录的 `.env` 中设置 `STEAMCMD_UPDATE_CDN=akamai`。使用安装脚本部署时，工作目录为 `/opt/tr-panel`。重启面板后再准备 SteamCMD，首次尝试将使用 Valve 的 Akamai 更新源，失败后自动使用 SteamCMD 默认源重试。此设置仅用于 SteamCMD 初始化的自更新阶段。
 
-### 本地构建与发布
+### 脚本管理菜单一览
 
-`web/dist` 是 Go 二进制嵌入的前端资源，`frontend/dist` 是同一产物的镜像。使用 `-PrepareFrontend` 生成并同步两份目录，再把它们与版本修改一起提交。正式打包从这个干净的提交重新构建前端，逐文件核对两份目录，然后生成 Linux `amd64` 单文件、`SHA256SUMS` 和构建清单。
-
-先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本。准备好候选分支后执行以下命令。
-
-```powershell
-$version = 'v1.5.2'
-.\tools\build-release.ps1 -Version $version -PrepareFrontend
-git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
-git commit -m "release: $version"
-.\tools\build-release.ps1 -Version $version
+```text
+[0]  下载并启动服务     [1]  启动服务
+[2]  停止服务          [3]  重启服务
+[4]  更新面板          [5]  强制更新
+[6]  更新脚本          [7]  查看状态
+[8]  查看日志          [9]  修改端口
+[10] 卸载面板          [11] 退出
 ```
 
-GitHub 发布前，将验收通过的提交合入主分支。如果合入产生新提交，从最终提交重新打包。推送该提交和对应的新标签后，运行 `tools/publish-release.ps1 -Version $version`，稳定版额外传入 `-Stable`。发布脚本会核对远端标签、清单、校验和及二进制内嵌的提交，并拒绝覆盖已有 GitHub Release。
-
+> [!NOTE]
+> 脚本每次启动会自动检测自身与面板是否有新版本，有更新时会给出醒目提示。
 
 ---
 
-## 界面预览
+## 🖼️ 界面预览
 
 <table>
   <tr>
-    <td align="center"><b>登录界面</b></td>
-    <td align="center"><b>仪表盘</b></td>
+    <td align="center" width="50%"><b>🔐 登录界面</b></td>
+    <td align="center" width="50%"><b>📊 仪表盘（房间模式 · v1.5.2）</b></td>
   </tr>
   <tr>
-    <td><img src=".github/login.png" alt="登录页面"/></td>
+    <td><img src=".github/login.png" alt="登录界面"/></td>
     <td><img src=".github/dashboard.png" alt="仪表盘"/></td>
   </tr>
   <tr>
-    <td align="center"><b>插件服务器管理</b></td>
-    <td align="center"><b>安装脚本菜单</b></td>
+    <td align="center" width="50%"><b>🔌 插件服务器管理（TShock 模式）</b></td>
+    <td align="center" width="50%"><b>🖥️ 安装脚本管理菜单</b></td>
   </tr>
   <tr>
-    <td><img src=".github/plugin-server.png" alt="插件服务器"/></td>
-    <td><img src=".github/script-menu.png" alt="脚本菜单"/></td>
+    <td><img src=".github/plugin-server.png" alt="插件服务器管理"/></td>
+    <td><img src=".github/script-menu.png" alt="安装脚本菜单"/></td>
   </tr>
 </table>
 
 ---
 
-## 功能特性
+## 🧩 功能全景
 
-### 服务器管理
-- 多房间实例创建、启停控制与状态监控
-- WebSocket 实时日志推送，延迟 <50ms
-- TShock 版本自动检测与适配
-
-### 玩家管理
-- 在线玩家列表与实时状态
-- 会话记录、历史统计、活动审计
-- 踢出、封禁等管理操作
-
-### 插件生态
-- 插件安装、卸载、热重载
-- 插件配置文件可视化编辑（Monaco Editor）
-- TShock 数据库直连管理
-
-### 系统功能
-- 在线文件管理器（上传 / 下载 / 编辑 / 删除）
-- 自动备份与恢复
-- 定时任务调度（cron 表达式）
-- CPU / 内存 / 磁盘 / 网络实时监控图表
+| 功能域 | 核心能力 |
+|---|---|
+| **🏠 多房间与游戏管理** | 原版 / tModLoader / TShock 房间创建与启停控制 · 自定义世界大小 / 难度 / 邪恶类型 / 种子 · 现有世界导入与共享世界管理 · 一键安装/更新/卸载各版本服务端与 .NET 运行时修复 |
+| **👥 玩家与统计分析** | 在线玩家实时列表与 IP 展示 · 玩家会话历史与活动审计日志 · 踢出 / 封禁 / 解封命令 Outbox 事务追踪 · 支持 **小时 / 日 / 周 / 月** 颗粒度的游玩趋势与活跃排行图表 |
+| **🧩 模组与创意工坊** | SteamCMD + 32 位运行库一键准备 · Steam 创意工坊在线搜索与下载 · 本地 MOD 上传（实时传输进度与服务端校验反馈） · 多套模组配置组（Profile）自由切换 |
+| **🔌 TShock 插件服生态** | TShock 5 / 6 自动检测与兼容提示 · 插件上传、启用/禁用、卸载 · Monaco Editor 在线可视化编辑核心配置与插件配置 · TShock 数据库直连管理（用户 / 封禁 / 领地 / 传送点） |
+| **🛠️ 运维工具与系统监控** | WebSocket 实时面板日志与服务端终端 · 在线文件管理器（上传 / 下载 / 压缩解压 / 重命名 / 在线编辑） · 手动与自动世界备份及恢复前校验 · Cron 定时任务调度 · CPU / 内存 / 磁盘 / 网络实时图表 |
 
 ---
 
-## 技术栈
+## 🛠️ 技术栈
 
-| 层级 | 技术 |
-|------|------|
-| 后端语言 | Go 1.21+ |
-| Web 框架 | Gin |
-| 实时通信 | gorilla/websocket |
-| 数据库 | SQLite 3 |
-| 认证 | JWT Token |
-| 任务调度 | robfig/cron |
-| 前端框架 | Vue 3 + TypeScript |
-| UI 组件 | Tailwind CSS + shadcn/ui |
-| 代码编辑器 | Monaco Editor |
-| 图表 | ECharts |
+| 层级 | 核心技术 | 说明 |
+|---|---|---|
+| **后端语言** | ![Go](https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go&logoColor=white) | 原生高并发、`CGO_ENABLED=0` 静态编译单文件 |
+| **Web 与实时通信** | ![Gin](https://img.shields.io/badge/Gin-1.9-008ECF?style=flat-square&logo=gin&logoColor=white) ![WebSocket](https://img.shields.io/badge/gorilla-websocket-14B8A6?style=flat-square) | RESTful API、PTY 进程管理、低延迟日志推送 |
+| **数据与调度** | ![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat-square&logo=sqlite&logoColor=white) ![Cron](https://img.shields.io/badge/robfig-cron%20v3-F59E0B?style=flat-square) | 纯 Go SQLite 驱动（零 CGO 依赖）、事务安全恢复、定时调度 |
+| **安全与认证** | ![JWT](https://img.shields.io/badge/JWT-v5-E11D48?style=flat-square&logo=jsonwebtokens&logoColor=white) | JWT 登录鉴权、IP 限流、短时下载票据、路径越界防护 |
+| **前端框架** | ![Vue 3](https://img.shields.io/badge/Vue-3.4-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white) ![TS](https://img.shields.io/badge/TypeScript-5.x-3178C6?style=flat-square&logo=typescript&logoColor=white) ![Vite](https://img.shields.io/badge/Vite-8.x-646CFF?style=flat-square&logo=vite&logoColor=white) | Composition API、Pinia 状态管理、Vue Router、Vue I18n |
+| **样式与可视化** | ![Tailwind](https://img.shields.io/badge/Tailwind%20CSS-3.x-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white) ![ECharts](https://img.shields.io/badge/ECharts-6.x-AA344D?style=flat-square) ![Monaco](https://img.shields.io/badge/Monaco-Editor-007ACC?style=flat-square) | shadcn 风格组件原语、实时性能与统计图表、专业配置代码编辑器 |
+
+<details>
+<summary><b>📂 点击展开项目目录结构</b></summary>
+
+```text
+tr-panel-go/
+├── main.go              # Go 服务主入口（//go:embed all:web/dist）
+├── api/                 # HTTP / WebSocket 路由、房间/玩家/插件/工坊/文件安全接口与契约测试
+├── db/                  # SQLite WAL 初始化与数据库迁移脚本
+├── storage/             # 持久化数据访问层
+├── services/            # 日志监听统计、TShock 配置与插件服服务
+├── scheduler/           # Cron 定时任务调度器与执行器
+├── roomcoord/           # 房间进程并发协调与跨进程锁
+├── websocket/           # 实时广播中心
+├── middleware/          # JWT 鉴权与请求限流中间件
+├── frontend/            # Vue 3 + TypeScript + Vite 前端源码与路由契约测试
+├── web/dist/            # Go 二进制实际内嵌的前端构建产物
+├── tools/               # 本地测试、构建、哈希校验与 GitHub Release 发布脚本
+└── tr.sh                # Linux 一键安装与服务管理脚本
+```
+
+</details>
 
 ---
 
-## 可选：下载直出加速
+## ⚡ 性能基准
 
-如果面板部署在反向代理后面，只有代理的实际地址可以配置到 `TRUSTED_PROXIES`，例如
-`TRUSTED_PROXIES=127.0.0.1,::1`。未配置时面板不信任客户端提交的
-`X-Forwarded-For`，限流按 TCP 对端地址计算，避免伪造请求头绕过 IP 限流。
+| 指标 | 实测表现 |
+|---|---|
+| API 平均响应时间 | `~100 ms` |
+| 页面首次加载 | `~78 ms` |
+| LCP（最大内容渲染） | `~105 ms` |
+| WebSocket 实时日志延迟 | `< 50 ms` |
+| 数据库查询优化幅度 | `50% – 80%` |
+| 单文件打包体积（含完整前端） | `~15 MB` |
 
-面板默认可以直接由 Go 进程完成备份下载、文件下载。  
-如果你前面还有 Nginx，也可以开启 `X-Accel-Redirect`，让备份 zip 和文件管理里的普通文件由 Nginx 直出，减轻 Go 进程压力。
+---
 
-`.env` 示例：
+## ⚙️ 可选：下载直出加速
+
+<details>
+<summary><b>点击展开反向代理与 Nginx <code>X-Accel-Redirect</code> 配置示例</b></summary>
+
+如果面板部署在反向代理后面，只有代理的实际地址可以配置到 `TRUSTED_PROXIES`（例如 `TRUSTED_PROXIES=127.0.0.1,::1`）。未配置时面板不信任客户端提交的 `X-Forwarded-For`，限流按 TCP 对端地址计算，避免伪造请求头绕过 IP 限流。
+
+面板默认由 Go 进程直接完成备份和文件下载；如果前面有 Nginx，也可开启 `X-Accel-Redirect` 让普通文件与备份 zip 由 Nginx 直出：
+
+**`.env` 示例：**
 
 ```bash
 DOWNLOAD_TICKET_TTL=90
@@ -196,7 +274,7 @@ DOWNLOAD_ACCEL_BACKUP_PREFIX=/__downloads/backups
 DOWNLOAD_ACCEL_DATA_PREFIX=/__downloads/data
 ```
 
-Nginx 示例：
+**Nginx 示例：**
 
 ```nginx
 location /__downloads/backups/ {
@@ -210,60 +288,64 @@ location /__downloads/data/ {
 }
 ```
 
-说明：
+- 不配 Nginx 也能正常下载，面板会自动回退到 Go 直出；
+- 目录打包下载、动态 zip 仍走 Go 流式输出；
+- 下载链接使用短时票据，不再把长期登录 token 直接挂在 URL 上。
 
-- 不配 Nginx 也能正常下载，面板会自动回退到 Go 直出
-- 目录打包下载、动态 zip 下载仍然走 Go 流式输出
-- 下载链接改为短时票据，不再把长期登录 token 直接挂在 URL 上
-
----
-
-## 性能基准
-
-| 指标 | 数值 |
-|------|------|
-| API 平均响应时间 | ~100ms |
-| 页面首次加载 | ~78ms |
-| LCP（最大内容渲染） | ~105ms |
-| 数据库查询优化幅度 | 50–80% |
-| 打包产物大小 | ~15MB（含完整前端） |
+</details>
 
 ---
 
-## 脚本管理菜单
+## 📦 本地构建与发布
 
-```
-[0]  下载并启动服务     [1]  启动服务
-[2]  停止服务          [3]  重启服务
-[4]  更新面板          [5]  强制更新
-[6]  更新脚本          [7]  查看状态
-[8]  查看日志          [9]  修改端口
-[10] 卸载面板          [11] 退出
+<details>
+<summary><b>点击展开完整本地构建、校验与 GitHub Release 发布流程</b></summary>
+
+`web/dist` 是 Go 二进制嵌入的前端资源，`frontend/dist` 是同一产物的镜像。使用 `-PrepareFrontend` 生成并同步两份目录，再把它们与版本修改一起提交；正式打包会从干净提交重新构建前端、逐文件核对两份目录哈希，再生成 Linux `amd64` 单文件、`SHA256SUMS` 和 `build-manifest.json`。
+
+先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本，再执行：
+
+```powershell
+$version = 'v1.5.2'
+.\tools\build-release.ps1 -Version $version -PrepareFrontend
+git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
+git commit -m "release: $version"
+.\tools\build-release.ps1 -Version $version
 ```
 
-> 脚本会在每次启动时自动检测自身是否有新版本，有更新时醒目提示。
+推送合并后的提交和标签，运行 `.\tools\publish-release.ps1 -Version $version`（稳定版加 `-Stable`）即可自动校验标签、清单、SHA-256 并创建 GitHub Release。
+
+</details>
 
 ---
 
-## 开源协议
+## 📈 Star History
 
-本项目采用 [CC BY-NC 4.0](LICENSE) 协议。
-
-- 允许个人学习、非商业使用与二次分发
-- **禁止商业使用** — 不得用于盈利项目或商业产品
-
----
-
-## 作者
-
-由 **[ShourGG](https://github.com/ShourGG)** 独立开发与维护。
-
-如果这个项目对你有帮助，欢迎点个 Star 支持。
+<div align="center">
+  <a href="https://star-history.com/#ShourGG/tr-panel-go&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ShourGG/tr-panel-go&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ShourGG/tr-panel-go&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=ShourGG/tr-panel-go&type=Date" width="680" />
+    </picture>
+  </a>
+</div>
 
 ---
+
+## 📄 开源协议与作者
+
+本项目采用 **[CC BY-NC 4.0](LICENSE)** 协议开源：
+
+- ✅ 允许个人学习、非商业使用与署名二次分发
+- ❌ **禁止商业使用** — 不得用于盈利项目或商业产品
+
+由 **[ShourGG](https://github.com/ShourGG)** 独立开发与维护。如果这个项目帮到了你，欢迎点一个 ⭐ **Star** 支持！
 
 <div align="center">
 
-[回到顶部](#tr-panel-go)
+<br/>
+
+[![Back to Top](https://img.shields.io/badge/⬆%20回到顶部-TR%20Panel%20Go-0284C7?style=for-the-badge)](#tr-panel-go)
 
 </div>

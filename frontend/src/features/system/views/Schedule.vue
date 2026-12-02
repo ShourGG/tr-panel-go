@@ -192,6 +192,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { ref, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Clock, Plus, Trash2, Edit2, Play, Loader2 } from 'lucide-vue-next'
@@ -404,7 +405,7 @@ const handleSave = async () => {
 }
 
 const handleDelete = async (item: ScheduledTask) => {
-  if (confirm(t('schedule.deleteConfirm', { name: item.name }))) {
+  if (await confirmDialog({ title: t('common.delete'), description: t('schedule.deleteConfirm', { name: item.name }), variant: 'destructive' })) {
     try {
       const res = await deleteTask(item.id)
       if (res.success) {
@@ -434,7 +435,7 @@ const handleToggleStatus = async (item: ScheduledTask, newValue: boolean) => {
 }
 
 const handleRunNow = async (item: ScheduledTask) => {
-  if (confirm(t('schedule.runConfirm', { name: item.name }))) {
+  if (await confirmDialog({ description: t('schedule.runConfirm', { name: item.name }) })) {
     try {
       const res = await executeTask(item.id)
       if (res.success) {

@@ -291,6 +291,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { ref, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
@@ -423,7 +424,7 @@ const handleFileUpload = async (file: File) => {
 }
 
 const handleDelete = async (record: any) => {
-  if (confirm(t('roomPlugins.confirmDelete', { name: record.name }))) {
+  if (await confirmDialog({ title: t('common.delete'), description: t('roomPlugins.confirmDelete', { name: record.name }), variant: 'destructive' })) {
     try {
       const data = await deleteRoomPlugin(roomId.value, record.name)
       message.success(data.message || t('roomPlugins.deleteSuccess'))

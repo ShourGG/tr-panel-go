@@ -420,6 +420,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
@@ -900,7 +901,7 @@ const handleVisualSave = async (newConfig: any) => {
 
 const handleReload = async () => {
   try {
-    if (confirm(t('pluginServer.cfgReloadConfirm'))) {
+    if (await confirmDialog({ description: t('pluginServer.cfgReloadConfirm') })) {
       const res = await restartPluginServer()
       if (res.success) {
         message.success(t('pluginServer.cfgReloadSent'))

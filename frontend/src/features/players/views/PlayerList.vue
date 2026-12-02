@@ -236,6 +236,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Search } from 'lucide-vue-next'
@@ -405,8 +406,8 @@ const loadAllPlayers = async (options: { silent?: boolean } = {}) => {
   }
 }
 
-const handleKick = (player: any) => {
-  if (confirm(`${t('common.kick')} ${player.name}?`)) {
+const handleKick = async (player: any) => {
+  if (await confirmDialog({ title: t('common.kick'), description: `${t('common.kick')} ${player.name}?`, variant: 'destructive' })) {
     kickPlayer(player.id).then(res => {
       if (res.success) {
         message.success(t('common.success'))
@@ -443,7 +444,7 @@ const handleBanSubmit = async () => {
 }
 
 const handleUnban = async (player: any) => {
-  if (confirm(`${t('common.unban')} ${player.name}?`)) {
+  if (await confirmDialog({ title: t('common.unban'), description: `${t('common.unban')} ${player.name}?` })) {
     try {
       const res = await unbanPlayer(player.id)
       if (res.success) {

@@ -225,6 +225,7 @@
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
+import { confirmDialog } from '@/components/ui/confirm'
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { 
@@ -430,7 +431,7 @@ const handleFileChange = async (e: any) => {
 }
 
 const handleDelete = async (file: FileItem) => {
-  if (!window.confirm(`确定要删除 ${file.isDirectory ? '文件夹' : '文件'} "${file.name}" 吗？`)) return
+  if (!(await confirmDialog({ title: t('common.delete'), description: `确定要删除 ${file.isDirectory ? '文件夹' : '文件'} "${file.name}" 吗？`, variant: 'destructive' }))) return
   try {
     const filePath = currentPath.value ? `${currentPath.value}/${file.name}` : file.name
     const res = await deleteFile(filePath)
@@ -501,7 +502,7 @@ const handleExtract = async (file: FileItem) => {
       return
     }
 
-    if (!window.confirm(t('files.overwriteExtractConfirm', { name: file.name }))) return
+    if (!(await confirmDialog({ description: t('files.overwriteExtractConfirm', { name: file.name }), variant: 'destructive' }))) return
     try {
       await extractFile(filePath, true)
       message.success(t('files.extractSuccess'))
