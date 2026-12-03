@@ -23,6 +23,8 @@ func TestCreateRoomDefaultsWorldFile(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cleanup := setupRoomWorldFileTest(t)
 	defer cleanup()
+	isolateRoomGameServers(t)
+	writeRoomVanillaCore(t)
 
 	router := gin.New()
 	router.POST("/api/rooms", CreateRoom)

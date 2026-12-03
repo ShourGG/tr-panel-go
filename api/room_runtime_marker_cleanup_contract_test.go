@@ -64,6 +64,8 @@ func TestCreateRoomReportsPendingWhenRuntimeMarkerCleanupFails(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cleanup := setupRoomWorldFileTest(t)
 	defer cleanup()
+	isolateRoomGameServers(t)
+	writeRoomVanillaCore(t)
 
 	// A fresh SQLite database allocates the first room ID as 1. Seed the
 	// previous generation receipt before creating that room to exercise ID
