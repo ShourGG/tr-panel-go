@@ -128,11 +128,11 @@ curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh &
 直接指定版本并自动下载、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机健康检查后返回成功：
 
 ```bash
-rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://ghfast.top/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.2
+rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.2
 ```
 
 > [!TIP]
-> 国内服务器已自动优先尝试 `ghfast.top` 加速源，失败后自动回退 GitHub 直连；把 `--version` 后的版本号替换为 [Releases](https://github.com/ShourGG/tr-panel-go/releases) 中任意已发布版本即可。
+> 安装命令优先从 `gh-proxy.org` 获取脚本，获取失败时使用 GitHub 直连。安装脚本在查询版本、下载发布包或校验失败时会尝试其他镜像。`--version` 可指定 [Releases](https://github.com/ShourGG/tr-panel-go/releases) 中的版本，省略时查询最新正式版。
 
 ### 新机一键初始化
 
