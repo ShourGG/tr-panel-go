@@ -96,7 +96,7 @@
       <Card class="col-span-1 bg-card/40 backdrop-blur-md">
         <CardContent class="p-6 h-full flex flex-col justify-between">
           <div class="flex justify-between items-start mb-4">
-            <div class="text-sm font-medium text-muted-foreground">{{ t('dashboard.serverInstances') }}</div>
+            <div class="text-sm font-medium text-muted-foreground">{{ t('dashboard.resourceUsage') }}</div>
             <div class="p-2 rounded-md bg-secondary/10 text-secondary-foreground">
               <Cpu class="w-5 h-5" />
             </div>
@@ -135,7 +135,7 @@
       <Card class="lg:col-span-2 flex flex-col bg-card/40 backdrop-blur-md">
         <CardHeader class="pb-2">
           <div class="flex justify-between items-center">
-            <CardTitle>{{ t('dashboard.resourceUsage') }}</CardTitle>
+            <CardTitle>{{ t('dashboard.resourceTrend') }}</CardTitle>
             <div class="flex gap-2">
               <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-sm bg-primary/10 text-primary font-medium">CPU</span>
               <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-sm bg-[#99CCCC]/15 text-[#6699AA] font-medium">RAM</span>
@@ -275,16 +275,16 @@ import { getPlayers } from '@/api/player'
 import { message } from '@/components/ui/toast'
 import { confirmDialog } from '@/components/ui/confirm'
 
-const formatSize = (bytes: number) => {
-  if (!bytes) return '0 B'
+const formatSize = (bytes: number | null) => {
+  if (bytes === null) return '—'
   const k = 1024
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)))
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
 }
 
-const formatPercent = (value: number) => {
-  if (!value) return '0.0%'
+const formatPercent = (value: number | null) => {
+  if (value === null) return '—'
   return `${value.toFixed(1)}%`
 }
 
@@ -320,8 +320,8 @@ interface PlayerViewItem {
 
 interface ChartPoint {
   time: string
-  cpu: number
-  memory: number
+  cpu: number | null
+  memory: number | null
 }
 
 const router = useRouter()
@@ -332,9 +332,9 @@ const stats = reactive({
   tps: null as number | null,
   onlinePlayers: 0,
   maxPlayers: 0,
-  totalMemory: 0,
-  cpuUsage: 0,
-  memoryUsage: 0
+  totalMemory: null as number | null,
+  cpuUsage: null as number | null,
+  memoryUsage: null as number | null
 })
 
 const systemInfo = reactive({
@@ -353,6 +353,7 @@ const selectableRooms = ref<RoomItem[]>([])
 const chartHistory = ref<ChartPoint[]>([])
 let dashboardRefreshTimer: number | null = null
 let dashboardRequestInFlight = false
+let dashboardResourceRequestInFlight = false
 
 // --- Chart ---
 const chartRef = ref<HTMLElement | null>(null)
@@ -477,8 +478,8 @@ const formatTps = (value: number | null) => {
   return value.toFixed(1)
 }
 
-const displayPercent = (value: number) => {
-  if (value <= 0) {
+const displayPercent = (value: number | null) => {
+  if (value === null || value <= 0) {
     return 0
   }
 
@@ -581,7 +582,7 @@ const getChartTimeLabel = () => {
   })
 }
 
-const pushChartPoint = (cpu: number, memory: number) => {
+const pushChartPoint = (cpu: number | null, memory: number | null) => {
   chartHistory.value.push({
     time: getChartTimeLabel(),
     cpu,
@@ -692,7 +693,42 @@ const handleGlobalAction = async (action: RoomAction) => {
 }
 
 // --- Data Loading ---
+const readResourceNumber = (value: unknown): number | null => {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+const readResourcePercent = (value: unknown): number | null => {
+  const parsed = readResourceNumber(value)
+  if (parsed === null || parsed < 0 || parsed > 100) return null
+  return Number(parsed.toFixed(1))
+}
+
+const loadResources = async () => {
+  if (dashboardResourceRequestInFlight) return
+  dashboardResourceRequestInFlight = true
+
+  try {
+    const response = await getSystemInfo()
+    const data = response.success ? response.data : undefined
+    const totalMemory = readResourceNumber(data?.totalMemory)
+    stats.totalMemory = totalMemory !== null && Number.isSafeInteger(totalMemory) && totalMemory > 0 ? totalMemory : null
+    stats.cpuUsage = readResourcePercent(data?.cpu)
+    stats.memoryUsage = stats.totalMemory === null ? null : readResourcePercent(data?.memory)
+    if (data) systemInfo.serverUptimeSeconds = data.serverUptime || 0
+  } catch {
+    stats.totalMemory = null
+    stats.cpuUsage = null
+    stats.memoryUsage = null
+  } finally {
+    dashboardResourceRequestInFlight = false
+    pushChartPoint(stats.cpuUsage, stats.memoryUsage)
+  }
+}
+
 const loadData = async (options: { skipRecentActivities?: boolean } = {}) => {
+  void loadResources()
   if (dashboardRequestInFlight) {
     return
   }
@@ -701,21 +737,10 @@ const loadData = async (options: { skipRecentActivities?: boolean } = {}) => {
   dashboardRequestInFlight = true
 
   try {
-    const [sysResult, roomsResult, playersResult] = await Promise.allSettled([
-      getSystemInfo(),
+    const [roomsResult, playersResult] = await Promise.allSettled([
       getRooms(),
       getPlayers()
     ])
-
-    if (sysResult.status === 'fulfilled' && sysResult.value.success && sysResult.value.data) {
-      const cpu = typeof sysResult.value.data.cpu === 'string' ? parseFloat(sysResult.value.data.cpu) : sysResult.value.data.cpu
-      const mem = typeof sysResult.value.data.memory === 'string' ? parseFloat(sysResult.value.data.memory) : sysResult.value.data.memory
-      stats.totalMemory = Number(sysResult.value.data.totalMemory || 0)
-      stats.cpuUsage = Number((cpu || 0).toFixed(1))
-      stats.memoryUsage = Number((mem || 0).toFixed(1))
-      systemInfo.serverUptimeSeconds = sysResult.value.data.serverUptime || 0
-      pushChartPoint(stats.cpuUsage, stats.memoryUsage)
-    }
 
     if (roomsResult.status === 'fulfilled' && roomsResult.value.success && roomsResult.value.data) {
       rooms.value = roomsResult.value.data
@@ -786,6 +811,7 @@ onUnmounted(() => {
   stopDashboardRefreshTimer()
   window.removeEventListener('resize', resizeHandler)
   chartInstance?.dispose()
+  chartInstance = null
 })
 </script>
 

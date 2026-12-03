@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -39,13 +40,12 @@ type tshockInstallationDetection struct {
 }
 
 func DetectTShockVersion(c *gin.Context) {
-	detection := detectInstalledTShockVersion(filepath.Join(config.ServersDir, "tshock"))
 	installation := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
-			"version":           detection.Version,
-			"detected":          detection.Detected,
+			"version":           installation.Version,
+			"detected":          installation.VersionDetected,
 			"message":           installation.Message,
 			"installationState": installation.State,
 			"installed":         installation.Installed,
@@ -92,7 +92,7 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 		return tshockInstallationDetection{
 			State:   "unverified",
 			Version: "unknown",
-			Message: "检测到 TShock 核心文件，但缺少可验证的版本标记，无法判断 TShock 5 / 6。请重新安装或先卸载残留目录。",
+			Message: version.Message + "。请重新安装或先卸载残留目录。",
 		}
 	}
 
@@ -105,11 +105,11 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 			RawVersion:      version.RawVersion,
 			RuntimeReady:    false,
 			VersionDetected: true,
-			Message:         "检测到 " + version.Message + "，但缺少 .NET " + requiredRuntime + " Runtime；安装尚未完成。",
+			Message:         version.Message + "，但缺少 .NET " + requiredRuntime + " Runtime；安装尚未完成。",
 		}
 	}
 
-	if tshockInstallCompleteMarkerMatches(tshockPath, version.Version) {
+	if tshockInstallCompleteMarkerMatches(tshockPath, version.RawVersion) {
 		return tshockInstallationDetection{
 			State:           "installed",
 			Version:         version.Version,
@@ -132,7 +132,7 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 		Installed:       true,
 		RuntimeReady:    true,
 		VersionDetected: true,
-		Message:         version.Message + "，核心文件和 Runtime 已验证；这是旧版安装，缺少本面板的完成标记。",
+		Message:         version.Message + "，核心文件和 Runtime 已验证；本面板的完成标记缺失或与当前版本不一致。",
 	}
 }
 
@@ -140,7 +140,8 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 // the installation result scoped to the card/request being rendered so a
 // detected TShock 6 install cannot make the TShock 5 card look installed.
 func tshockInstallationForTarget(detection tshockInstallationDetection, expectedMajor string) tshockInstallationDetection {
-	if expectedMajor == "" || detection.Version == "unknown" || detection.Version == expectedMajor {
+	verifiedCore := detection.Installed || detection.State == "runtime-missing"
+	if expectedMajor == "" || !verifiedCore || detection.Version == "unknown" || detection.Version == expectedMajor {
 		return detection
 	}
 
@@ -154,9 +155,18 @@ func tshockInstallationForTarget(detection tshockInstallationDetection, expected
 	}
 }
 
-func tshockInstallCompleteMarkerMatches(tshockPath, expectedMajor string) bool {
+func tshockInstallConflict(gameType string) string {
+	detection := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
+	target := tshockInstallationForTarget(detection, strings.TrimPrefix(gameType, "tshock"))
+	if target.State == "conflict" {
+		return target.Message
+	}
+	return ""
+}
+
+func tshockInstallCompleteMarkerMatches(tshockPath, expectedVersion string) bool {
 	raw, ok := readTrimmedFile(filepath.Join(tshockPath, tshockInstallCompleteMarker))
-	return ok && normalizeTShockMajor(raw) == expectedMajor
+	return ok && trimReleaseVersion(raw) == trimReleaseVersion(expectedVersion)
 }
 
 func writeTShockInstallCompleteMarker(tshockPath, version string) error {
@@ -167,50 +177,88 @@ func writeTShockInstallCompleteMarker(tshockPath, version string) error {
 }
 
 func detectInstalledTShockVersion(tshockPath string) tshockVersionDetection {
-	if raw, ok := readTrimmedFile(filepath.Join(tshockPath, ".tshock_version")); ok {
-		if version := normalizeTShockMajor(raw); version != "unknown" {
-			return tshockVersionDetection{
-				Version:    version,
-				RawVersion: raw,
-				Detected:   true,
-				Message:    formatDetectedVersionMessage(version, raw, "版本标记文件 .tshock_version"),
-			}
-		}
-	}
-
-	if raw, ok := readTrimmedFile(filepath.Join(tshockPath, "TShock.version.txt")); ok {
-		if version := normalizeTShockMajor(raw); version != "unknown" {
-			return tshockVersionDetection{
-				Version:    version,
-				RawVersion: raw,
-				Detected:   true,
-				Message:    formatDetectedVersionMessage(version, raw, "官方版本文件 TShock.version.txt"),
-			}
-		}
-	}
-
-	if _, err := os.Stat(filepath.Join(tshockPath, "TShock.Compatibility.dll")); err == nil {
+	panelVersion, _ := readTrimmedFile(filepath.Join(tshockPath, ".tshock_version"))
+	officialVersion, _ := readTrimmedFile(filepath.Join(tshockPath, "TShock.version.txt"))
+	manifestVersion, manifestConflict := readTShockManifestVersion(tshockPath)
+	officialMajor := normalizeTShockMajor(officialVersion)
+	manifestMajor := normalizeTShockMajor(manifestVersion)
+	if manifestConflict || (officialMajor != "unknown" && manifestMajor != "unknown" && officialMajor != manifestMajor) {
 		return tshockVersionDetection{
-			Version:    "6",
-			RawVersion: "6",
-			Detected:   true,
-			Message:    "检测到 TShock 6（通过官方兼容组件 TShock.Compatibility.dll）",
+			Version: "unknown",
+			Message: "TShock 程序包的版本信息互相冲突，无法可靠区分 TShock 5 / 6",
 		}
 	}
 
+	// On-disk package metadata describes the actual installed binaries. An
+	// older panel marker can survive a manual copy or an interrupted upgrade.
+	if manifestMajor != "unknown" {
+		return detectedTShockVersion(manifestVersion, "官方程序包 ServerPlugins/TShockAPI.deps.json")
+	}
+	if officialMajor != "unknown" {
+		return detectedTShockVersion(officialVersion, "官方版本文件 TShock.version.txt")
+	}
+	if isUsableTShockFile(filepath.Join(tshockPath, "TShock.Compatibility.dll")) {
+		if normalizeTShockMajor(panelVersion) == "6" {
+			return detectedTShockVersion(panelVersion, "官方兼容组件 TShock.Compatibility.dll 与版本标记文件")
+		}
+		return detectedTShockVersion("6", "官方兼容组件 TShock.Compatibility.dll")
+	}
+
+	if panelMajor := normalizeTShockMajor(panelVersion); panelMajor != "unknown" {
+		if completion, ok := readTrimmedFile(filepath.Join(tshockPath, tshockInstallCompleteMarker)); ok {
+			completionMajor := normalizeTShockMajor(completion)
+			if completionMajor != "unknown" && completionMajor != panelMajor {
+				return tshockVersionDetection{
+					Version: "unknown",
+					Message: "TShock 版本标记与安装完成标记互相冲突，无法可靠区分 TShock 5 / 6",
+				}
+			}
+		}
+		return detectedTShockVersion(panelVersion, "版本标记文件 .tshock_version")
+	}
 	if hasInstalledTShockBinary(tshockPath) {
 		return tshockVersionDetection{
-			Version:  "unknown",
-			Detected: false,
-			Message:  "检测到 TShock 程序文件，但缺少官方版本标记，无法可靠区分 TShock 5 / 6",
+			Version: "unknown",
+			Message: "检测到 TShock 程序文件，但缺少官方版本标记，无法可靠区分 TShock 5 / 6",
 		}
 	}
+	return tshockVersionDetection{Version: "unknown", Message: "未检测到 TShock 安装或官方版本标记"}
+}
 
+func detectedTShockVersion(raw, source string) tshockVersionDetection {
+	major := normalizeTShockMajor(raw)
 	return tshockVersionDetection{
-		Version:  "unknown",
-		Detected: false,
-		Message:  "未检测到 TShock 安装或官方版本标记",
+		Version:    major,
+		RawVersion: raw,
+		Detected:   true,
+		Message:    formatDetectedVersionMessage(major, raw, source),
 	}
+}
+
+func readTShockManifestVersion(tshockPath string) (version string, conflict bool) {
+	data, err := os.ReadFile(filepath.Join(tshockPath, "ServerPlugins", "TShockAPI.deps.json"))
+	if err != nil {
+		return "", false
+	}
+	var manifest struct {
+		Libraries map[string]struct {
+			Type string
+		}
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return "", false
+	}
+	for library, info := range manifest.Libraries {
+		candidate, match := strings.CutPrefix(library, "TShockAPI/")
+		if !match || info.Type != "project" || normalizeTShockMajor(candidate) == "unknown" {
+			continue
+		}
+		if version != "" && version != candidate {
+			return "", true
+		}
+		version = candidate
+	}
+	return version, false
 }
 
 func normalizeTShockMajor(raw string) string {

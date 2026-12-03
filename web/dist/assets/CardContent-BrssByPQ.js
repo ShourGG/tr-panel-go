@@ -1,0 +1,1 @@
+import{A as s,N as a,m as t,nt as o,v as r,xt as e}from"./monaco-editor-B4e7Y7oY.js";import{_ as m}from"./index-CiJhzTtz.js";var n=r({__name:"CardContent",setup:r=>(r,n)=>(s(),t("div",{class:e(o(m)("p-6 pt-0",r.$attrs.class??""))},[a(r.$slots,"default")],2))});export{n as t};

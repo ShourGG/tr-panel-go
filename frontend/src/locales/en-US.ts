@@ -137,6 +137,7 @@ export default {
     onlinePlayers: 'Online Players',
     quickActions: 'Quick Actions',
     resourceUsage: 'Resource Usage',
+    resourceTrend: 'Resource Usage Trend',
     recentLogs: 'Recent Logs',
     serverInstances: 'Server Instances',
     startServer: 'Start Server',

@@ -501,14 +501,17 @@ func InstallGame(c *gin.Context) {
 		})
 		return
 	}
-	if (req.GameType == "tshock5" || req.GameType == "tshock6") && checkTShockInstalled() {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "TShock 服务器已安装，请先卸载当前版本",
-		})
-		return
-	}
 	if req.GameType == "tshock5" || req.GameType == "tshock6" {
+		installation := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
+		target := tshockInstallationForTarget(installation, strings.TrimPrefix(req.GameType, "tshock"))
+		if target.State == "conflict" {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": target.Message})
+			return
+		}
+		if installation.Installed {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": "TShock 服务器已安装，请先卸载当前版本"})
+			return
+		}
 		targetRuntime := "6.0"
 		if req.GameType == "tshock6" {
 			targetRuntime = "9.0"
@@ -572,6 +575,10 @@ func RepairGameRuntime(c *gin.Context) {
 		return
 	}
 
+	if conflict := tshockInstallConflict(req.GameType); conflict != "" {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": conflict})
+		return
+	}
 	setActiveGameTask(req.GameType, "repair", "准备修复 .NET 运行时环境...", 0)
 	go repairGameRuntime(req.GameType, req.ContinueInstall)
 
@@ -813,6 +820,12 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 	}
 	sendError := func(message string) {
 		sendInstallError(gameType, message)
+	}
+	if gameType == "tshock5" || gameType == "tshock6" {
+		if conflict := tshockInstallConflict(gameType); conflict != "" {
+			sendError(conflict)
+			return
+		}
 	}
 	sendProgress("开始准备安装", 0)
 	if gameType == "vanilla" {
@@ -1465,13 +1478,13 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 	}
 
 	sendProgress("安装 software-properties-common", 32)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 32, "安装 software-properties-common", "apt-get", "install", "-y", "software-properties-common"); stepErr != nil {
+	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 32, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common"); stepErr != nil {
 		sendError(fmt.Sprintf("安装 software-properties-common 失败 | output=%s", strings.TrimSpace(output)))
 		return
 	}
 
 	sendProgress("添加 Ubuntu .NET backports 源", 40)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 40, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", repoName); stepErr != nil {
+	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 40, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", "--no-update", repoName); stepErr != nil {
 		sendError(fmt.Sprintf("添加 %s 失败 | output=%s", repoName, strings.TrimSpace(output)))
 		return
 	}
@@ -2868,13 +2881,14 @@ func installDotNetRuntimeForAction(gameType, action, runtimeVersion string) erro
 	sendProgress(fmt.Sprintf("检测到系统 %s，准备安装 .NET %s", systemLabel, runtimeVersion), 91)
 	fmt.Printf("[.NET %s] 检测到系统: %s, 使用源: %s\n", runtimeVersion, systemLabel, repoName)
 
-	sendProgress("正在准备 Ubuntu .NET 源...", 91)
-	if output, stepErr := runStep(91, "安装 software-properties-common", "apt-get", "install", "-y", "software-properties-common"); stepErr != nil {
+	sendProgress("准备 Ubuntu .NET 软件源，正在安装 software-properties-common", 91)
+	if output, stepErr := runStep(91, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common"); stepErr != nil {
 		return fmt.Errorf("安装 software-properties-common 失败 | system=%s | repo=%s | output=%s | manual=%s",
 			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
 	}
 
-	if output, stepErr := runStep(91, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", repoName); stepErr != nil {
+	sendProgress("正在添加 Ubuntu .NET backports 源", 91)
+	if output, stepErr := runStep(91, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", "--no-update", repoName); stepErr != nil {
 		return fmt.Errorf("添加 Ubuntu .NET backports 源失败 | system=%s | repo=%s | output=%s | manual=%s",
 			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
 	}
@@ -2885,8 +2899,8 @@ func installDotNetRuntimeForAction(gameType, action, runtimeVersion string) erro
 			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
 	}
 
-	sendProgress(fmt.Sprintf("正在安装 .NET %s Runtime...", runtimeVersion), 92)
-	output, stepErr := runStep(92, fmt.Sprintf("安装 .NET %s Runtime", runtimeVersion), "apt-get", "install", "-y", "dotnet-runtime-"+runtimeVersion)
+	sendProgress(fmt.Sprintf("正在安装 .NET %s Runtime...", runtimeVersion), 93)
+	output, stepErr := runStep(93, fmt.Sprintf("安装 .NET %s Runtime", runtimeVersion), "apt-get", "install", "-y", "dotnet-runtime-"+runtimeVersion)
 	if stepErr != nil {
 		return fmt.Errorf("安装 .NET %s 失败 | system=%s | repo=%s | output=%s | manual=%s",
 			runtimeVersion, systemLabel, repoName, strings.TrimSpace(string(output)), buildManualDotNetInstallCommand(runtimeVersion, repoName))
@@ -3031,7 +3045,7 @@ func runPackageManagerCommandWithRetryForAction(gameType, action string, progres
 			resultCh <- commandResult{output: output, err: err}
 		}()
 
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(10 * time.Second)
 		var result commandResult
 		for waiting := true; waiting; {
 			select {

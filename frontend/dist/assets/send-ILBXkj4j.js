@@ -1,1 +1,0 @@
-import{D as e}from"./index-CjPv1ZL5.js";var a=e("SendIcon",[["path",{d:"m22 2-7 20-4-9-9-4Z",key:"1q3vgg"}],["path",{d:"M22 2 11 13",key:"nzbqef"}]]);export{a as t};
