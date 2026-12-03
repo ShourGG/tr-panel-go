@@ -720,6 +720,8 @@ export default {
     installSteamcmd: '一键准备 SteamCMD / 工坊组件',
     installingSteamcmd: '正在准备…',
     steamcmdStatusUnknown: '状态待确认',
+    steamcmdStatusRetrying: '暂时无法获取 SteamCMD 状态，正在自动重试。',
+    steamcmdStatusRetryLimit: '暂时无法获取 SteamCMD 状态，请手动刷新。',
     steamcmdChecking: '正在检查 SteamCMD 与工坊组件。',
     steamcmdSetupDesc: '正在按顺序准备运行库、SteamCMD 和工坊组件。',
     runtimeStageNote: '此阶段会等待系统包管理器下载并安装 .NET，百分比可能暂时不变。可以刷新页面查看当前步骤。',

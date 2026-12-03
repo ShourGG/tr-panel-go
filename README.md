@@ -149,7 +149,7 @@ bash ./tr.sh --init --port 8800 --steamcmd-deps
 
 原版服务端无需安装系统 .NET。面板从 Microsoft 的 Debian 12 软件源按需安装 TShock 5 的 .NET 6、TShock 6 的 .NET 9 和 tModLoader 的 .NET 8。TShock 的“修复 .NET 环境”会重装目标运行时及所需的启动组件，并保留其他 .NET 运行时。网络需要能访问 Debian 和 Microsoft 软件源，以及所选游戏服务端的下载站点。使用 Workshop 时还需访问 Steam 下载服务。
 
-Linux 上 SteamCMD 首次自更新较慢时，可在面板进程环境或工作目录的 `.env` 中设置 `STEAMCMD_UPDATE_CDN=akamai`。使用安装脚本部署时，工作目录为 `/opt/tr-panel`。重启面板后再准备 SteamCMD，首次尝试将使用 Valve 的 Akamai 更新源，失败后自动使用 SteamCMD 默认源重试。此设置仅用于 SteamCMD 初始化的自更新阶段。
+Linux 上，SteamCMD 初始化自更新会先使用 Valve 的 Akamai 更新源，失败后自动切换到 SteamCMD 内置源重试，每次尝试最多等待 15 分钟。若要让两次尝试都使用内置源，可在面板进程环境或工作目录的 `.env` 中设置 `STEAMCMD_UPDATE_CDN=default`，重启面板后再准备 SteamCMD。`STEAMCMD_UPDATE_CDN=akamai` 与默认配置一致。使用安装脚本部署时，面板的工作目录为 `/opt/tr-panel`。
 
 ### 脚本管理菜单一览
 

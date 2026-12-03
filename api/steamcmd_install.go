@@ -54,7 +54,8 @@ func defaultSteamCMDInstallHooks() steamCMDInstallHooks {
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	transport.ExpectContinueTimeout = 30 * time.Second
 	var initializationPackageURL string
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("STEAMCMD_UPDATE_CDN")), "akamai") {
+	updateCDN := strings.TrimSpace(os.Getenv("STEAMCMD_UPDATE_CDN"))
+	if updateCDN == "" || strings.EqualFold(updateCDN, "akamai") {
 		initializationPackageURL = steamCMDAkamaiUpdateURL
 	}
 	return steamCMDInstallHooks{

@@ -53,7 +53,8 @@ export function getSteamCMDStatus() {
   return api<{ success: boolean; data: SteamCMDStatus }>({
     url: '/steamcmd/status',
     method: 'get',
-    timeout: 10000
+    timeout: 10000,
+    suppressErrorToast: true
   })
 }
 

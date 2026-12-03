@@ -3,7 +3,7 @@ import { message } from '@/components/ui/toast'
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api'
 
-type RequestConfig<D = any> = AxiosRequestConfig<D>
+type RequestConfig<D = any> = AxiosRequestConfig<D> & { suppressErrorToast?: boolean }
 
 interface ApiClient {
   <T = any, D = any>(config: RequestConfig<D>): Promise<T>
@@ -93,12 +93,17 @@ instance.interceptors.response.use(
     return responseData
   },
   error => {
+    if (error.response?.status === 401) {
+      handleUnauthorized()
+      return Promise.reject(new Error(getErrorMessage(error)))
+    }
+    if (error.config?.suppressErrorToast) {
+      return Promise.reject(new Error(getErrorMessage(error)))
+    }
     if (error.response) {
       const { status, data } = error.response
       const errorText = data?.error || data?.message || error.message || '请求失败'
-      if (status === 401) {
-        handleUnauthorized()
-      } else if (status === 403) {
+      if (status === 403) {
         message.error(errorText || '没有权限访问此资源')
       } else if (status === 404) {
         message.error(errorText || '请求的资源不存在')
