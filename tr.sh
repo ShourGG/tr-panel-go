@@ -50,13 +50,13 @@ CHANNEL_FILE="${INSTALL_DIR}/update-channel"
 # ────────── GitHub 镜像支持 ──────────
 # 镜像列表：名称|API前缀|下载前缀|Raw前缀
 MIRRORS=(
-    "ghfast.top (推荐)|https://ghfast.top/https://api.github.com|https://ghfast.top/https://github.com|https://ghfast.top/https://raw.githubusercontent.com"
+    "gh-proxy.org (推荐)|https://gh-proxy.org/https://api.github.com|https://gh-proxy.org/https://github.com|https://gh-proxy.org/https://raw.githubusercontent.com"
     "cors.isteed.cc|https://cors.isteed.cc/https://api.github.com|https://cors.isteed.cc/https://github.com|https://cors.isteed.cc/https://raw.githubusercontent.com"
     "gh.noki.icu|https://gh.noki.icu/https://api.github.com|https://gh.noki.icu/https://github.com|https://gh.noki.icu/https://raw.githubusercontent.com"
     "GitHub 官方 (直连)|https://api.github.com|https://github.com|https://raw.githubusercontent.com"
 )
 
-# 当前选中的镜像索引（默认 0 = gh-proxy.com）
+# 当前选中的镜像索引（默认 0 = gh-proxy.org）
 MIRROR_IDX=0
 VERSION_OVERRIDE=""
 BACKUP_BINARY=""
@@ -208,8 +208,78 @@ select_mirror() {
 }
 
 # 从 GitHub API 获取最新版本号（失败则报错退出，不使用写死的兜底版本）
+mirror_attempt_order() {
+    local selected="$((10#$1))"
+    local idx
+    printf '%s\n' "$selected"
+    for ((idx = 0; idx < ${#MIRRORS[@]}; idx++)); do
+        if [ "$idx" != "$selected" ]; then
+            printf '%s\n' "$idx"
+        fi
+    done
+}
+
+query_release_tag() {
+    local api_base="$1"
+    local response
+    if [ "$UPDATE_CHANNEL" = "dev" ]; then
+        response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            "${api_base}/repos/ShourGG/tr-panel-go/releases?per_page=20" 2>/dev/null) || return 1
+        if command -v python3 >/dev/null 2>&1; then
+            printf '%s' "$response" | python3 -c '
+import json, re, sys
+data = json.load(sys.stdin)
+def key(item):
+    tag = item.get("tag_name", "")
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-[^.]+\.(\d+))?", tag)
+    if not match:
+        return (-1, -1, -1, -1, item.get("published_at", ""))
+    return tuple(int(part or 0) for part in match.groups()) + (item.get("published_at", ""),)
+items = [item for item in data if not item.get("draft") and item.get("prerelease")]
+items.sort(key=key, reverse=True)
+print(items[0].get("tag_name", "") if items else "")
+' 2>/dev/null
+        else
+            # GitHub 默认以每条 Release 的发布顺序返回，按对象边界读取首个预发布。
+            printf '%s\n' "$response" |
+                sed -E 's/,[[:space:]]*("(tag_name|draft|prerelease)"[[:space:]]*:)/,\n\1/g' |
+                awk '
+                /"tag_name"[[:space:]]*:/ {split($0, fields, "\""); tag = fields[4]}
+                /"draft"[[:space:]]*:[[:space:]]*true/ {draft = 1}
+                /"prerelease"[[:space:]]*:[[:space:]]*true/ {
+                    if (tag != "" && !draft) {print tag; exit}
+                }
+                /"prerelease"[[:space:]]*:/ {tag = ""; draft = 0}
+            '
+        fi
+    else
+        response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            "${api_base}/repos/ShourGG/tr-panel-go/releases/latest" 2>/dev/null) || return 1
+        if command -v python3 >/dev/null 2>&1; then
+            printf '%s' "$response" |
+                python3 -c '
+import json, sys
+release = json.load(sys.stdin)
+if not release.get("draft") and not release.get("prerelease"):
+    print(release.get("tag_name", ""))
+' 2>/dev/null
+        else
+            [[ "$response" =~ ^[[:space:]]*\{ ]] || return 1
+            if printf '%s\n' "$response" | grep -qE '"(draft|prerelease)"[[:space:]]*:[[:space:]]*true'; then
+                return 1
+            fi
+            printf '%s\n' "$response" |
+                grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' |
+                head -n 1 | cut -d'"' -f4
+        fi
+    fi
+}
+
 get_latest_version() {
-    local api_base=$(get_mirror_api)
+    local original_idx="$MIRROR_IDX"
+    local idx
+    local candidate
+    VERSION=""
     load_update_channel
 
     if [ -n "$VERSION_OVERRIDE" ]; then
@@ -217,46 +287,26 @@ get_latest_version() {
             echo -e "${RED}错误: --version 不是合法的 release tag${NC}" >&2
             return 1
         fi
-        echo "$VERSION_OVERRIDE"
+        VERSION="$VERSION_OVERRIDE"
         return 0
     fi
 
-    if [ "$UPDATE_CHANNEL" = "dev" ]; then
-        local response
-        response=$(timeout 15 curl -s --connect-timeout 5 --max-time 15 \
-            "${api_base}/repos/ShourGG/tr-panel-go/releases?per_page=20" 2>/dev/null)
-        if command -v python3 >/dev/null 2>&1; then
-            LATEST=$(printf '%s' "$response" | python3 -c "import json, re, sys
-data = json.load(sys.stdin)
-def key(item):
-    tag = item.get('tag_name', '').lstrip('v')
-    match = re.match(r'^(\\d+)\\.(\\d+)\\.(\\d+)(?:-[^.]+\\.(\\d+))?$', tag)
-    if not match:
-        return (-1, -1, -1, -1, item.get('published_at', ''))
-    return tuple(int(part or 0) for part in match.groups()[:4]) + (item.get('published_at', ''),)
-items = [item for item in data if not item.get('draft') and item.get('prerelease')]
-items.sort(key=key, reverse=True)
-print(items[0].get('tag_name', '') if items else '')
-")
-        else
-            LATEST=$(echo "$response" | grep -o '"tag_name":"[^"]*".*"prerelease":true' | head -1 | cut -d'"' -f4)
+    while IFS= read -r idx; do
+        MIRROR_IDX="$idx"
+        if candidate=$(query_release_tag "$(get_mirror_api)") && validate_version_tag "$candidate"; then
+            if [ "$UPDATE_CHANNEL" = "stable" ] && version_is_prerelease "$candidate"; then
+                continue
+            fi
+            if [ "$UPDATE_CHANNEL" = "dev" ] && ! version_is_prerelease "$candidate"; then
+                continue
+            fi
+            VERSION="$candidate"
+            return 0
         fi
-    else
-        LATEST=$(timeout 15 curl -s --connect-timeout 5 --max-time 15 \
-            "${api_base}/repos/ShourGG/tr-panel-go/releases/latest" \
-            2>/dev/null | grep '"tag_name"' | head -1 | cut -d'"' -f4)
-    fi
-    if [ -z "$LATEST" ]; then
-        echo ""
-        return 1
-    else
-        if ! validate_version_tag "$LATEST"; then
-            echo -e "${RED}错误: GitHub 返回了非法 release tag${NC}" >&2
-            return 1
-        fi
-        echo "$LATEST"
-        return 0
-    fi
+    done < <(mirror_attempt_order "$original_idx")
+
+    MIRROR_IDX="$original_idx"
+    return 1
 }
 
 print_missing_channel_release_error() {
@@ -305,10 +355,10 @@ download_file() {
         curl -fL --retry "$DOWNLOAD_RETRIES" --retry-delay 2 --retry-all-errors \
             --connect-timeout 10 --max-time "$DOWNLOAD_TIMEOUT" \
             --speed-limit "$DOWNLOAD_SPEED_LIMIT" --speed-time "$DOWNLOAD_SPEED_TIME" \
-            -o "$output" "$url"
+            -o "$output" "$url" || return 1
     elif command -v wget >/dev/null 2>&1; then
         wget --tries="$DOWNLOAD_RETRIES" --timeout=30 --dns-timeout=10 \
-            --connect-timeout=10 --read-timeout="$DOWNLOAD_SPEED_TIME" -O "$output" "$url"
+            --connect-timeout=10 --read-timeout="$DOWNLOAD_SPEED_TIME" -O "$output" "$url" || return 1
     else
         echo -e "${RED}错误: 需要安装 wget 或 curl${NC}"
         return 1
@@ -322,82 +372,43 @@ download_release_binary() {
     local version="$1"
     local output="$2"
     local original_idx="$MIRROR_IDX"
-    local downloaded=0
-    local downloaded_idx="$original_idx"
     local idx
-    local base_url
-    local url
-
-    for idx in "$original_idx" $(seq 0 $((${#MIRRORS[@]} - 1))); do
-        if [ "$idx" = "$original_idx" ] && [ "$downloaded" -ne 0 ]; then
-            continue
-        fi
-        MIRROR_IDX="$idx"
-        base_url=$(get_release_download_url "$version" "terraria-panel")
-        url="${base_url}?nocache=$(date +%s%N 2>/dev/null || date +%s)"
-        echo -e "${BLUE}下载地址: ${url}${NC}"
-        if download_file "$url" "$output"; then
-            downloaded=1
-            downloaded_idx="$idx"
-            break
-        fi
-        echo -e "${YELLOW}当前下载源失败，尝试下一个下载源...${NC}"
-    done
-    if [ "$downloaded" -ne 1 ] || [ ! -s "$output" ]; then
-        MIRROR_IDX="$original_idx"
-        echo -e "${RED}错误: 所有下载源均无法获取 TR Panel ${version}${NC}"
-        rm -f "$output"
-        return 1
-    fi
-
-    local checksum_file="${output}.sha256"
-    local checksum_base_url
+    local binary_url
     local checksum_url
-    MIRROR_IDX="$downloaded_idx"
-    checksum_base_url=$(get_release_download_url "$version" "SHA256SUMS")
+    local checksum_file="$output.sha256"
+    local expected
+    local actual
+
     if ! command -v sha256sum >/dev/null 2>&1; then
         echo -e "${RED}错误: 缺少 sha256sum，拒绝安装未校验的二进制${NC}"
-        rm -f "$output" "$checksum_file"
-        MIRROR_IDX="$original_idx"
         return 1
     fi
 
-    local expected actual
-    local checksum_available=0
-    local verification_attempt
-    for verification_attempt in 1 2 3; do
-        checksum_url="${checksum_base_url}?nocache=$(date +%s%N 2>/dev/null || date +%s)"
-        if ! download_file "$checksum_url" "$checksum_file"; then
-            break
-        fi
-        checksum_available=1
-        expected=$(awk '{sub(/\r$/, "", $2); if ($2 == "terraria-panel") {print $1; exit}}' "$checksum_file")
-        actual=$(sha256sum "$output" | awk '{print $1}')
-        if [ -n "$expected" ] && [ "$expected" = "$actual" ]; then
-            echo -e "${GREEN}SHA-256 校验通过: ${actual}${NC}"
-            rm -f "$checksum_file"
-            MIRROR_IDX="$original_idx"
-            return 0
-        fi
-        echo -e "${YELLOW}SHA-256 校验失败（第 ${verification_attempt}/3 次），重新下载二进制...${NC}"
-        if [ "$verification_attempt" -lt 3 ]; then
-            url="${base_url}?nocache=$(date +%s%N 2>/dev/null || date +%s)"
-            if ! download_file "$url" "$output"; then
-                break
+    while IFS= read -r idx; do
+        MIRROR_IDX="$idx"
+        binary_url=$(get_release_download_url "$version" "terraria-panel") || break
+        checksum_url=$(get_release_download_url "$version" "SHA256SUMS") || break
+        if download_file "${checksum_url}?nocache=$(date +%s%N)" "$checksum_file"; then
+            expected=$(awk '{sub(/\r$/, "", $2); if ($2 == "terraria-panel") {print $1; exit}}' "$checksum_file")
+            if [[ "$expected" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+                echo -e "${BLUE}下载地址: ${binary_url}${NC}"
+                if download_file "${binary_url}?nocache=$(date +%s%N)" "$output"; then
+                    actual=$(sha256sum "$output" | awk '{print $1}')
+                    if [ "${expected,,}" = "$actual" ]; then
+                        echo -e "${GREEN}SHA-256 校验通过: ${actual}${NC}"
+                        rm -f "$checksum_file"
+                        return 0
+                    fi
+                fi
             fi
         fi
-    done
-
-    if [ "$checksum_available" -eq 1 ]; then
-        echo -e "${RED}错误: TR Panel SHA-256 校验失败${NC}"
+        echo -e "${YELLOW}当前源的下载或校验失败，尝试下一个下载源...${NC}"
         rm -f "$output" "$checksum_file"
-        MIRROR_IDX="$original_idx"
-        return 1
-    fi
+    done < <(mirror_attempt_order "$original_idx")
 
-    echo -e "${RED}错误: 无法下载 SHA256SUMS，拒绝安装未校验的二进制${NC}"
-    rm -f "$output" "$checksum_file"
     MIRROR_IDX="$original_idx"
+    rm -f "$output" "$checksum_file"
+    echo -e "${RED}错误: 所有下载源均无法通过 TR Panel ${version} 下载校验${NC}"
     return 1
 }
 
@@ -773,8 +784,7 @@ install_service() {
         cp -f "$CHANNEL_FILE" "$BACKUP_CHANNEL"
     fi
 
-    VERSION=$(get_latest_version || true)
-    if [ -z "$VERSION" ]; then
+    if ! get_latest_version; then
         print_missing_channel_release_error
         exit 1
     fi
@@ -888,8 +898,7 @@ update_panel() {
     CHANNEL_FILE_WAS_PRESENT=0
     load_update_channel
     echo -e "${BLUE}当前更新通道: ${UPDATE_CHANNEL}${NC}"
-    VERSION=$(get_latest_version || true)
-    if [ -z "$VERSION" ]; then
+    if ! get_latest_version; then
         print_missing_channel_release_error
         return 1
     fi
