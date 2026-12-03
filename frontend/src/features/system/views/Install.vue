@@ -94,16 +94,17 @@
                   <select
                     v-model="selectedVanillaVersionCode"
                     class="w-full bg-background border border-border rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 disabled:opacity-50"
-                    :disabled="game.info.installed || installing.vanilla || updating.vanilla"
+                    :disabled="!vanillaVersionOptions.length || game.info.installed || installing.vanilla || updating.vanilla"
                   >
                     <option
                       v-for="version in vanillaVersionOptions"
                       :key="version.code"
                       :value="version.code"
                     >
-                      {{ version.version }}{{ version.recommended ? ' · ' + t('install.recommendedLatest') : '' }}
+                      {{ version.version }}{{ version.recommended ? ' · ' + t(vanillaCatalogNote ? 'install.recommended' : 'install.recommendedLatest') : '' }}
                     </option>
                   </select>
+                  <p v-if="vanillaCatalogNote" class="mt-2 text-xs text-muted-foreground">{{ vanillaCatalogNote }}</p>
                 </div>
 
                 <div v-else-if="game.key === 'tmodloader'" class="selector-strip bg-background/60 border border-border rounded-md p-3 mb-4">
@@ -134,7 +135,7 @@
                 <div class="meta-strip grid grid-cols-2 sm:grid-cols-3 gap-2 mb-4">
                   <div class="meta-chip bg-background/60 border border-border rounded-xl p-2.5 flex flex-col gap-1">
                     <span class="text-[10px] text-muted-foreground uppercase tracking-wider">{{ t('install.metaVersion') }}</span>
-                    <strong class="text-xs truncate" :title="game.info.releaseVersion || game.info.version || '-'">{{ game.info.releaseVersion || game.info.version || '-' }}</strong>
+                    <strong class="text-xs truncate" :title="getVersionText(game)">{{ getVersionText(game) }}</strong>
                   </div>
                   <div class="meta-chip bg-background/60 border border-border rounded-xl p-2.5 flex flex-col gap-1">
                     <span class="text-[10px] text-muted-foreground uppercase tracking-wider">{{ t('install.metaRuntime') }}</span>
@@ -398,7 +399,7 @@
     <!-- Dialogs -->
     <Dialog v-model="installDialog.visible" :title="t('install.confirmInstall')" class="sm:max-w-[425px]">
       <div class="space-y-4">
-        <p class="text-sm text-foreground leading-relaxed">{{ t('install.confirmInstallMsg', { name: '' }) }} <span class="font-bold text-primary">{{ installDialog.installTargetLabel }}</span> 吗？这将会下载并安装游戏文件。</p>
+        <p class="text-sm text-foreground leading-relaxed">{{ t('install.confirmInstallMsg', { name: installDialog.installTargetLabel }) }}</p>
       </div>
       <template #footer>
         <Button variant="outline" @click="installDialog.visible = false">{{ t('common.cancel') }}</Button>
@@ -449,7 +450,7 @@
       </div>
       <template #footer>
         <Button variant="outline" @click="updateDialog.visible = false">{{ t('common.cancel') }}</Button>
-        <Button variant="default" @click="confirmUpdate">{{ t('install.startUpdate') }}</Button>
+        <Button variant="default" :disabled="updateDialog.type === 'vanilla' && !updateDialog.versionCode" @click="confirmUpdate">{{ t('install.startUpdate') }}</Button>
       </template>
     </Dialog>
 
@@ -541,7 +542,7 @@ interface GameInstallInfo {
   installed: boolean; version: string; size: string; path: string; name?: string; downloadUrl?: string; requiresNet?: string; releaseVersion?: string;
   terrariaVersion?: string; publishedAt?: string; prerelease?: boolean; installedVersion?: string; latestVersion?: string; updateAvailable?: boolean;
   updateSupported?: boolean; updateChannel?: string; runtimeHealth?: RuntimeHealthState; installationState?: string; detectionMessage?: string; availableVersions?: VersionOption[];
-  recommendedVersion?: string; recommendedVersionCode?: string
+  recommendedVersion?: string; recommendedVersionCode?: string; versionCatalogSource?: 'official' | 'cached' | 'fallback'
 }
 interface ActiveGameTask { gameType: GameType; action: 'install' | 'update' | 'repair'; progress: number; message: string; startedAt?: string; updatedAt?: string }
 interface GameInfoState { vanilla: GameInstallInfo; tmodloader: GameInstallInfo; tshock5: GameInstallInfo; tshock6: GameInstallInfo }
@@ -556,7 +557,7 @@ const { switchMode } = useServerMode()
 
 const installDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', installTargetLabel: '', versionCode: '' })
 const repairDialog = reactive({ visible: false, type: 'vanilla' as GameType, continueInstall: false, runtimeVersion: '', message: '' })
-const updateDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', currentVersion: '', nextVersion: '', createBackup: true })
+const updateDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', currentVersion: '', nextVersion: '', versionCode: '', createBackup: true })
 const uninstallSimpleDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '' })
 const uninstallTShockDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', mode: 'full' })
 const pluginModeDialog = reactive({ visible: false })
@@ -564,7 +565,7 @@ const pluginModeDialog = reactive({ visible: false })
 const { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
   installingSteamCMD, canStartSteamCMDSetup, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
 const gameInfo = ref<GameInfoState>({
-  vanilla: { installed: false, version: '1.4.5.6', size: '-', path: '' },
+  vanilla: { installed: false, version: '-', size: '-', path: '' },
   tmodloader: { installed: false, version: '-', size: '-', path: '' },
   tshock5: { installed: false, version: '5.2.4', size: '~24 MB', path: '' },
   tshock6: { installed: false, version: '6.1.0', size: '~25 MB', path: '' }
@@ -575,7 +576,7 @@ const updating = ref<Record<GameType, boolean>>({ vanilla: false, tmodloader: fa
 const repairing = ref<Record<GameType, boolean>>({ vanilla: false, tmodloader: false, tshock5: false, tshock6: false })
 const uninstalling = ref<Record<GameType, boolean>>({ vanilla: false, tmodloader: false, tshock5: false, tshock6: false })
 const progress = ref<Record<GameType, ProgressState | null>>({ vanilla: null, tmodloader: null, tshock5: null, tshock6: null })
-const selectedVanillaVersionCode = ref('1456')
+const vanillaVersionOverride = ref('')
 const selectedTModLoaderVersionCode = ref('')
 let gameInfoRequestSeq = 0
 let installTaskStateMutationSeq = 0
@@ -602,10 +603,24 @@ const workshopStateText = computed(() => {
 })
 
 const vanillaVersionOptions = computed(() => gameInfo.value.vanilla.availableVersions || [])
+const selectedVanillaVersionCode = computed({
+  get: () => {
+    const options = vanillaVersionOptions.value
+    const override = options.find(option => option.code === vanillaVersionOverride.value)
+    const recommended = options.find(option => option.code === gameInfo.value.vanilla.recommendedVersionCode)
+    return (override || recommended || options.find(option => option.recommended) || options[0])?.code || ''
+  },
+  set: (code: string) => { vanillaVersionOverride.value = code }
+})
+const vanillaCatalogNote = computed(() => {
+  if (gameInfo.value.vanilla.versionCatalogSource === 'cached') return t('install.vanillaCatalogCached')
+  if (gameInfo.value.vanilla.versionCatalogSource === 'fallback') return t('install.vanillaCatalogFallback')
+  return ''
+})
 const tmodloaderVersionOptions = computed(() => gameInfo.value.tmodloader.availableVersions || [])
 const selectedVanillaVersionLabel = computed(() => {
   const selected = vanillaVersionOptions.value.find((item) => item.code === selectedVanillaVersionCode.value)
-  return selected?.version || gameInfo.value.vanilla.recommendedVersion || gameInfo.value.vanilla.latestVersion || '1.4.5.6'
+  return selected?.version || gameInfo.value.vanilla.recommendedVersion || gameInfo.value.vanilla.latestVersion || t('install.latestVersionFallback')
 })
 const selectedTModLoaderVersionLabel = computed(() => {
   const selected = tmodloaderVersionOptions.value.find((item) => item.code === selectedTModLoaderVersionCode.value)
@@ -666,12 +681,6 @@ const loadGameInfo = async () => {
         syncActiveTasks(data.activeTasks)
       }
       
-      const vOptions = gameInfo.value.vanilla.availableVersions || []
-      if (!vOptions.some(i => i.code === selectedVanillaVersionCode.value)) {
-        const recommendedCode = gameInfo.value.vanilla.recommendedVersionCode || vOptions.find(i => i.recommended)?.code
-        if (recommendedCode) selectedVanillaVersionCode.value = recommendedCode
-      }
-      
       const tOptions = gameInfo.value.tmodloader.availableVersions || []
       if (!tOptions.some(i => i.code === selectedTModLoaderVersionCode.value)) {
         const recommendedTmodCode = gameInfo.value.tmodloader.recommendedVersionCode || tOptions.find(i => i.recommended)?.code
@@ -729,17 +738,24 @@ const confirmRepair = async () => {
 const handleUpdate = (type: GameType, gameName: string, info: GameInstallInfo) => {
   updateDialog.type = type; updateDialog.gameName = gameName; updateDialog.currentVersion = info.installedVersion || t('install.unknownVersion')
   updateDialog.nextVersion = info.latestVersion || info.releaseVersion || info.version || t('install.latestVersionFallback')
+  updateDialog.versionCode = type === 'vanilla' ? info.recommendedVersionCode || '' : ''
   updateDialog.createBackup = true; updateDialog.visible = true
 }
 
 const confirmUpdate = async () => {
-  const { type, createBackup } = updateDialog; updateDialog.visible = false
+  const { type, createBackup, versionCode } = updateDialog
+  if (type === 'vanilla' && !versionCode) return
+  updateDialog.visible = false
   setTaskDisplayState(type, { installing: false, updating: true, repairing: false }, { percent: 0, status: 'active', message: t('install.startUpdateMsg'), action: 'update' })
   try {
-    const res: any = await updateGame(type, createBackup)
+    const res: any = await updateGame(type, createBackup, versionCode || undefined)
     if (res.success) message.success(res.message || t('install.updateStarted'))
     else { message.error(res.message || t('install.updateFailed')); clearTaskDisplayState(type) }
-  } catch (error: any) { message.error(error.message || t('install.updateFailed')); clearTaskDisplayState(type) }
+  } catch (error: any) {
+    message.error(error.message || t('install.updateFailed'))
+    clearTaskDisplayState(type)
+    if (type === 'vanilla') await loadGameInfo()
+  }
 }
 
 const handleUninstall = (type: GameType, gameName: string) => {
@@ -786,10 +802,14 @@ const getCardNote = (game: (typeof gameCards.value)[number]) => {
   if (installing.value[game.key] || updating.value[game.key] || repairing.value[game.key]) return progress.value[game.key]?.message || t('install.taskInProgress')
   if (hasRuntimeRepairIssue(game.key)) return game.info.runtimeHealth?.message || t('install.runtimeIssue')
   if (isActionLocked(game.key)) return t('install.waitForTask')
-  if (game.key === 'vanilla' && !game.info.installed) return `当前默认安装 ${selectedVanillaVersionLabel.value}。`
+  if (game.key === 'vanilla' && !game.info.installed) {
+    return selectedVanillaVersionCode.value ? t('install.vanillaInstallSelection', { version: selectedVanillaVersionLabel.value }) : game.installHint
+  }
   if (game.key === 'tmodloader' && !game.info.installed) return `当前默认安装 ${selectedTModLoaderVersionLabel.value}。`
   if (!game.info.installed) return game.installHint
+  if (game.key === 'vanilla' && !/^\d+(\.\d+){3}$/.test(game.info.installedVersion || '')) return t('install.vanillaInstalledVersionUnknown')
   if (game.info.updateAvailable) return game.info.installedVersion ? `当前版本 ${game.info.installedVersion}，可更新到 ${game.info.latestVersion || game.info.releaseVersion || game.info.version || '最新版'}。` : t('install.canOverlayUpdate')
+  if (game.key === 'vanilla' && vanillaCatalogNote.value) return vanillaCatalogNote.value
   return t('install.upToDate')
 }
 const getCardNoteClass = (type: GameType) => {
@@ -799,7 +819,7 @@ const getCardNoteClass = (type: GameType) => {
   if (gameInfo.value[type].installed) return 'bg-green-500/10 text-green-600 dark:text-green-500'
   return 'bg-muted/50 text-muted-foreground'
 }
-const isInstallDisabled = (type: GameType) => Boolean(getConflictText(type) || isActionLocked(type))
+const isInstallDisabled = (type: GameType) => Boolean(getConflictText(type) || isActionLocked(type) || (type === 'vanilla' && !selectedVanillaVersionCode.value))
 const getInstallButtonText = (type: GameType, gameName: string) => getConflictText(type) ? t('install.uninstallConflict') : hasRuntimeRepairIssue(type) ? t('install.repairDotnetBtn') : isActionLocked(type) ? t('install.taskRunningBtn') : installing.value[type] ? t('install.installingBtn') : `安装 ${gameName}`
 const getUpdateButtonText = (info: GameInstallInfo) => info.installedVersion ? `更新到 ${info.latestVersion || info.releaseVersion || info.version || '最新版'}` : t('install.overlayUpdate')
 const getProgressTitle = (type: GameType) => progress.value[type]?.action === 'update' ? t('install.progressUpdate') : progress.value[type]?.action === 'repair' ? t('install.progressRepair') : t('install.progressInstall')
@@ -809,7 +829,11 @@ const isTShockRuntimeInstallStage = (type: GameType) => {
     task.action === 'install' && task.percent >= 91 && task.percent < 94
 }
 const getRuntimeText = (game: (typeof gameCards.value)[number]) => game.key === 'vanilla' ? t('install.native') : game.info.requiresNet ? `.NET ${game.info.requiresNet}` : '-'
-const getTerrariaText = (game: (typeof gameCards.value)[number]) => game.key === 'vanilla' ? selectedVanillaVersionLabel.value : game.key === 'tmodloader' ? (selectedTModLoaderVersion.value?.terrariaVersion || game.info.terrariaVersion || '-') : (game.info.terrariaVersion || '-')
+const getVersionText = (game: (typeof gameCards.value)[number]) => {
+  if (game.key === 'vanilla') return game.info.installed ? game.info.installedVersion || '-' : selectedVanillaVersionCode.value ? selectedVanillaVersionLabel.value : '-'
+  return game.info.releaseVersion || game.info.version || '-'
+}
+const getTerrariaText = (game: (typeof gameCards.value)[number]) => game.key === 'vanilla' ? getVersionText(game) : game.key === 'tmodloader' ? (selectedTModLoaderVersion.value?.terrariaVersion || game.info.terrariaVersion || '-') : (game.info.terrariaVersion || '-')
 const getPublishedAtText = (game: (typeof gameCards.value)[number]) => {
   const dt = game.key === 'tmodloader' ? (selectedTModLoaderVersion.value?.publishedAt || game.info.publishedAt) : game.info.publishedAt
   if (!dt) return '-'

@@ -98,14 +98,6 @@ var tModLoaderReleaseCache = struct {
 	fetchedAt time.Time
 }{}
 
-var supportedVanillaVersionCodes = []string{
-	"1458", "1457", "1456", "1455", "1454", "1453", "1452", "1451", "1450",
-	"1449", "1448", "1447", "1446", "1445", "1444",
-}
-
-const latestVanillaVersionCode = "1458"
-const latestVanillaPublishedAt = "2026-08-23T18:39:51Z"
-
 var activeGameTasks = struct {
 	sync.RWMutex
 	tasks map[string]ActiveGameTask
@@ -137,43 +129,6 @@ func setActiveGameTask(gameType, action, message string, progress int) {
 	}
 
 	activeGameTasks.tasks[gameType] = task
-}
-
-func vanillaVersionFromCode(code string) string {
-	if len(code) != 4 {
-		return ""
-	}
-	return fmt.Sprintf("%c.%c.%c.%c", code[0], code[1], code[2], code[3])
-}
-
-func vanillaDownloadURLFromCode(code string) string {
-	return fmt.Sprintf("https://terraria.org/api/download/pc-dedicated-server/terraria-server-%s.zip", code)
-}
-
-func getSupportedVanillaVersions() []VanillaVersionOption {
-	options := make([]VanillaVersionOption, 0, len(supportedVanillaVersionCodes))
-	for _, code := range supportedVanillaVersionCodes {
-		options = append(options, VanillaVersionOption{
-			Code:        code,
-			Version:     vanillaVersionFromCode(code),
-			DownloadURL: vanillaDownloadURLFromCode(code),
-			Recommended: code == latestVanillaVersionCode,
-		})
-	}
-	return options
-}
-
-func resolveVanillaVersionOption(code string) (VanillaVersionOption, bool) {
-	normalized := strings.TrimSpace(code)
-	if normalized == "" {
-		normalized = latestVanillaVersionCode
-	}
-	for _, option := range getSupportedVanillaVersions() {
-		if option.Code == normalized || option.Version == normalized {
-			return option, true
-		}
-	}
-	return VanillaVersionOption{}, false
 }
 
 func extractTModLoaderTerrariaVersion(name string) string {
@@ -356,8 +311,8 @@ func inspectRoomServerInstallation(serverType string) (installed bool, version s
 
 func GetGameInstallInfo(c *gin.Context) {
 	osType := runtime.GOOS
-	vanillaRecommended, _ := resolveVanillaVersionOption(latestVanillaVersionCode)
-	vanillaVersions := getSupportedVanillaVersions()
+	vanillaVersions := vanillaCatalog.current(c.Request.Context())
+	vanillaRecommended, _ := vanillaVersions.resolve("")
 	tmodRecommended, _ := resolveTModLoaderReleaseOption("")
 	tmodVersions := getTModLoaderReleaseOptions()
 	tshock5Info := getLatestTShock5ReleaseInfo()
@@ -390,12 +345,13 @@ func GetGameInstallInfo(c *gin.Context) {
 				"installed":              vanillaInstalled,
 				"installedVersion":       vanillaInstalledVersion,
 				"latestVersion":          vanillaRecommended.Version,
-				"updateAvailable":        vanillaInstalled && isGameUpdateAvailable(vanillaInstalledVersion, vanillaRecommended.Version),
+				"updateAvailable":        vanillaInstalled && isVanillaUpdateAvailable(vanillaInstalledVersion, vanillaRecommended.Version),
 				"updateSupported":        true,
 				"updateChannel":          "vanilla",
 				"terrariaVersion":        vanillaRecommended.Version,
-				"publishedAt":            latestVanillaPublishedAt,
-				"availableVersions":      vanillaVersions,
+				"publishedAt":            "",
+				"availableVersions":      vanillaVersions.versions,
+				"versionCatalogSource":   vanillaVersions.source,
 				"recommendedVersion":     vanillaRecommended.Version,
 				"recommendedVersionCode": vanillaRecommended.Code,
 			},
@@ -498,8 +454,11 @@ func InstallGame(c *gin.Context) {
 	if req.GameType == "tshock" {
 		req.GameType = "tshock5"
 	}
+	var vanillaOption VanillaVersionOption
 	if req.GameType == "vanilla" {
-		if _, ok := resolveVanillaVersionOption(req.VersionCode); !ok {
+		var ok bool
+		vanillaOption, ok = vanillaCatalog.current(c.Request.Context()).resolve(req.VersionCode)
+		if !ok {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
 				"message": "无效的原版版本号",
@@ -567,7 +526,7 @@ func InstallGame(c *gin.Context) {
 	fmt.Printf("\n========================================\n")
 	fmt.Printf("[安装开始] 游戏类型: %s\n", req.GameType)
 	if req.GameType == "vanilla" {
-		fmt.Printf("[安装开始] 原版版本: %s\n", strings.TrimSpace(req.VersionCode))
+		fmt.Printf("[安装开始] 原版版本: %s\n", vanillaOption.Code)
 	}
 	if req.GameType == "tmodloader" {
 		fmt.Printf("[安装开始] tModLoader 版本: %s\n", strings.TrimSpace(req.VersionCode))
@@ -575,7 +534,7 @@ func InstallGame(c *gin.Context) {
 	fmt.Printf("时间: %s\n", time.Now().Format("2006-01-02 15:04:05"))
 	fmt.Printf("========================================\n\n")
 	setActiveGameTask(req.GameType, "install", "准备开始安装...", 0)
-	go installGameServer(req.GameType, strings.TrimSpace(req.VersionCode))
+	go installGameServer(req.GameType, strings.TrimSpace(req.VersionCode), vanillaOption)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": fmt.Sprintf("开始安装 %s 服务器，请稍等...", req.GameType),
@@ -625,9 +584,14 @@ func RepairGameRuntime(c *gin.Context) {
 }
 
 func UpdateGame(c *gin.Context) {
+	startGameUpdate(c, updateGameServer)
+}
+
+func startGameUpdate(c *gin.Context, update func(string, bool, GamePackageSpec)) {
 	var req struct {
-		GameType     string `json:"gameType" binding:"required"`
-		CreateBackup bool   `json:"createBackup"`
+		GameType     string  `json:"gameType" binding:"required"`
+		CreateBackup bool    `json:"createBackup"`
+		VersionCode  *string `json:"versionCode"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -675,6 +639,33 @@ func UpdateGame(c *gin.Context) {
 		return
 	}
 
+	var spec GamePackageSpec
+	if req.GameType == "vanilla" {
+		var err error
+		spec, err = resolveGamePackageSpec(c.Request.Context(), req.GameType)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		if req.VersionCode != nil && strings.TrimSpace(*req.VersionCode) != spec.VersionCode {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"code":    "VANILLA_UPDATE_VERSION_CHANGED",
+				"message": "原版推荐版本已更新，请刷新后重试",
+			})
+			return
+		}
+		installedVersion, _ := getInstalledGameVersion(req.GameType)
+		if !isVanillaUpdateAvailable(installedVersion, spec.LatestVersion) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"code":    "VANILLA_UPDATE_NOT_AVAILABLE",
+				"message": vanillaUpdateNotAvailableMessage,
+			})
+			return
+		}
+	}
+
 	fmt.Printf("\n========================================\n")
 	fmt.Printf("[更新开始] 游戏类型: %s\n", req.GameType)
 	fmt.Printf("[更新开始] 备份: %v\n", req.CreateBackup)
@@ -682,7 +673,7 @@ func UpdateGame(c *gin.Context) {
 	fmt.Printf("========================================\n\n")
 
 	setActiveGameTask(req.GameType, "update", "准备开始更新...", 0)
-	go updateGameServer(req.GameType, req.CreateBackup)
+	go update(req.GameType, req.CreateBackup, spec)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -846,7 +837,7 @@ func sendRepairComplete(gameType string, message string, continueInstall bool) {
 	}
 	fmt.Printf("[修复:%s] 完成: %s\n", gameType, message)
 }
-func installGameServer(gameType string, selectedVersionCode ...string) {
+func installGameServer(gameType string, selectedVersionCode string, vanillaOption VanillaVersionOption) {
 	var downloadUrl string
 	var targetDir string
 	var resolvedVersion string
@@ -865,26 +856,13 @@ func installGameServer(gameType string, selectedVersionCode ...string) {
 	}
 	sendProgress("开始准备安装", 0)
 	if gameType == "vanilla" {
-		versionCode := ""
-		if len(selectedVersionCode) > 0 {
-			versionCode = strings.TrimSpace(selectedVersionCode[0])
-		}
-		option, ok := resolveVanillaVersionOption(versionCode)
-		if !ok {
-			sendError("无效的原版版本号")
-			return
-		}
-		downloadUrl = option.DownloadURL
-		resolvedVersion = option.Version
-		resolvedVersionCode = option.Code
+		downloadUrl = vanillaOption.DownloadURL
+		resolvedVersion = vanillaOption.Version
+		resolvedVersionCode = vanillaOption.Code
 		targetDir = filepath.Join(config.ServersDir, "vanilla")
 		fmt.Printf("准备安装 Terraria 原版 %s (%s)\n", resolvedVersion, resolvedVersionCode)
 	} else if gameType == "tmodloader" {
-		selectedVersion := ""
-		if len(selectedVersionCode) > 0 {
-			selectedVersion = strings.TrimSpace(selectedVersionCode[0])
-		}
-		release, ok := resolveTModLoaderReleaseOption(selectedVersion)
+		release, ok := resolveTModLoaderReleaseOption(selectedVersionCode)
 		if !ok {
 			sendError("无效的 tModLoader 版本号")
 			return
@@ -1406,7 +1384,7 @@ func replaceTShockInstallationDirectoryWithOps(stageDir, targetDir string, renam
 	return nil
 }
 
-func updateGameServer(gameType string, createBackup bool) {
+func updateGameServer(gameType string, createBackup bool, spec GamePackageSpec) {
 	sendProgress := func(message string, progress int) {
 		sendUpdateProgress(gameType, message, progress)
 	}
@@ -1414,14 +1392,21 @@ func updateGameServer(gameType string, createBackup bool) {
 		sendUpdateError(gameType, message)
 	}
 
-	spec, err := resolveGamePackageSpec(gameType)
-	if err != nil {
-		sendError(err.Error())
-		return
+	if gameType != "vanilla" {
+		var err error
+		spec, err = resolveGamePackageSpec(context.Background(), gameType)
+		if err != nil {
+			sendError(err.Error())
+			return
+		}
 	}
 
 	targetDir := spec.TargetDir
 	installedVersion, _ := getInstalledGameVersion(gameType)
+	if gameType == "vanilla" && !isVanillaUpdateAvailable(installedVersion, spec.LatestVersion) {
+		sendError(vanillaUpdateNotAvailableMessage)
+		return
+	}
 	fromVersion := installedVersion
 	if fromVersion == "" {
 		fromVersion = "unknown"
@@ -1453,6 +1438,14 @@ func updateGameServer(gameType string, createBackup bool) {
 	if err := finalizePreparedGameFiles(gameType, extractDir, spec.VersionCode, spec.LatestVersion, sendProgress); err != nil {
 		sendError(err.Error())
 		return
+	}
+
+	if gameType == "vanilla" {
+		installedVersion, _ := getInstalledGameVersion(gameType)
+		if !isVanillaUpdateAvailable(installedVersion, spec.LatestVersion) {
+			sendError(vanillaUpdateNotAvailableMessage)
+			return
+		}
 	}
 
 	sendProgress("正在替换旧版本程序文件", 94)
@@ -1509,7 +1502,7 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 		}
 		sendRepairComplete(gameType, fmt.Sprintf(".NET %s 环境修复成功", targetRuntime), continueInstall)
 		if continueInstall {
-			installGameServer(gameType)
+			installGameServer(gameType, "", VanillaVersionOption{})
 		}
 		return
 	}
@@ -1517,7 +1510,7 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 		sendProgress(fmt.Sprintf(".NET %s 环境正常，不需要修复", targetRuntime), 100)
 		sendRepairComplete(gameType, "当前 .NET 环境正常，不需要修复", continueInstall)
 		if continueInstall {
-			installGameServer(gameType)
+			installGameServer(gameType, "", VanillaVersionOption{})
 		}
 		return
 	}
@@ -1598,7 +1591,7 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 	sendProgress(fmt.Sprintf(".NET %s 环境修复完成", targetRuntime), 100)
 	sendRepairComplete(gameType, fmt.Sprintf(".NET %s 环境修复成功", targetRuntime), continueInstall)
 	if continueInstall {
-		installGameServer(gameType)
+		installGameServer(gameType, "", VanillaVersionOption{})
 	}
 }
 func downloadFileFromURL(filepath string, url string) error {
@@ -1770,10 +1763,10 @@ func installDotNet8(gameType string) error {
 	return installDotNetRuntime(gameType, "8.0")
 }
 
-func resolveGamePackageSpec(gameType string) (GamePackageSpec, error) {
+func resolveGamePackageSpec(ctx context.Context, gameType string) (GamePackageSpec, error) {
 	switch gameType {
 	case "vanilla":
-		option, ok := resolveVanillaVersionOption(latestVanillaVersionCode)
+		option, ok := vanillaCatalog.current(ctx).resolve("")
 		if !ok {
 			return GamePackageSpec{}, fmt.Errorf("无法解析原版推荐版本")
 		}

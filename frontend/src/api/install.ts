@@ -20,11 +20,11 @@ export function installGame(gameType: string, versionCode?: string) {
     timeout: 600000 
   })
 }
-export function updateGame(gameType: string, createBackup: boolean) {
+export function updateGame(gameType: string, createBackup: boolean, versionCode?: string) {
   return api({
     url: '/game/update',
     method: 'post',
-    data: { gameType, createBackup },
+    data: { gameType, createBackup, versionCode },
     timeout: 600000
   })
 }
