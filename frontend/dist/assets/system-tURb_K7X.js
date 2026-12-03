@@ -1,0 +1,1 @@
+import{m as t}from"./index-BsovJQm1.js";function e(){return t.get("/system/info")}function n(){return t.get("/system/cpu")}function r(){return t.get("/system/memory")}function s(){return t.get("/system/update-info")}function u(){return t.get("/game/check",{timeout:1e4})}export{s as a,e as i,n,r,u as t};
