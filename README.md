@@ -128,7 +128,7 @@ curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh &
 直接指定版本并自动下载、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机健康检查后返回成功：
 
 ```bash
-rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.2
+rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.3
 ```
 
 > [!TIP]
@@ -143,7 +143,7 @@ bash ./tr.sh --init --check --port 8800 --steamcmd-deps
 bash ./tr.sh --init --port 8800 --steamcmd-deps
 ```
 
-`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.2`。
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.3`。
 
 ### Debian 12
 
@@ -301,7 +301,7 @@ location /__downloads/data/ {
 先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本，再执行：
 
 ```powershell
-$version = 'v1.5.2'
+$version = 'v1.5.3'
 .\tools\build-release.ps1 -Version $version -PrepareFrontend
 git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
 git commit -m "release: $version"

@@ -1,1 +1,0 @@
-import{D as o}from"./index-CiJhzTtz.js";var a=o("ArrowDownToLineIcon",[["path",{d:"M12 17V3",key:"1cwfxf"}],["path",{d:"m6 11 6 6 6-6",key:"12ii2o"}],["path",{d:"M19 21H5",key:"150jfl"}]]);export{a as t};
