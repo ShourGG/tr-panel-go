@@ -530,7 +530,7 @@ interface RuntimeHealthState { healthy: boolean; needsRepair: boolean; issueType
 interface GameInstallInfo {
   installed: boolean; version: string; size: string; path: string; name?: string; downloadUrl?: string; requiresNet?: string; releaseVersion?: string;
   terrariaVersion?: string; publishedAt?: string; prerelease?: boolean; installedVersion?: string; latestVersion?: string; updateAvailable?: boolean;
-  updateSupported?: boolean; updateChannel?: string; runtimeHealth?: RuntimeHealthState; availableVersions?: VersionOption[];
+  updateSupported?: boolean; updateChannel?: string; runtimeHealth?: RuntimeHealthState; installationState?: string; detectionMessage?: string; availableVersions?: VersionOption[];
   recommendedVersion?: string; recommendedVersionCode?: string
 }
 interface ActiveGameTask { gameType: GameType; action: 'install' | 'update' | 'repair'; progress: number; message: string; startedAt?: string; updatedAt?: string }
@@ -762,6 +762,8 @@ const handlePluginModeAfterInstall = async (type: GameType) => {
 const confirmPluginMode = () => { pluginModeDialog.visible = false; router.push('/plugin-server') }
 
 const getConflictText = (type: GameType) => {
+  const info = gameInfo.value[type]
+  if ((type === 'tshock5' || type === 'tshock6') && info.installationState === 'conflict' && info.detectionMessage) return info.detectionMessage
   if (type === 'tshock5' && gameInfo.value.tshock6.installed) return t('install.conflict5')
   if (type === 'tshock6' && gameInfo.value.tshock5.installed) return t('install.conflict6')
   return ''

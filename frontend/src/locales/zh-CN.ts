@@ -137,6 +137,7 @@ export default {
     onlinePlayers: '玩家在线',
     quickActions: '快速操作',
     resourceUsage: '资源使用率',
+    resourceTrend: '资源使用趋势',
     recentLogs: '近期日志',
     serverInstances: '服务器实例',
     startServer: '启动服务器',

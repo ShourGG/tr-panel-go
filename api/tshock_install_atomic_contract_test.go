@@ -382,6 +382,82 @@ func TestTShock5DisposableInstallUpgradeAndFailureMatrix(t *testing.T) {
 	})
 }
 
+func TestTShockReinstallKeepsBuiltInsFromNewArchive(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldVersion string
+	}{
+		{"incomplete TShock 5 replaced by TShock 6", "5.2.4"},
+		{"incomplete older TShock 6 replaced by TShock 6", "6.1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			targetDir := filepath.Join(root, "tshock")
+			writeFiles := func(dir string, files map[string]string) error {
+				for filename, contents := range files {
+					path := filepath.Join(dir, filename)
+					if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+						return err
+					}
+					if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			userFiles := map[string]string{
+				"ServerPlugins/KeepMe.dll":         "custom plugin",
+				"ServerPlugins/shared/KeepMe.json": "custom plugin config",
+				"tshock/tshock.sqlite":             "database",
+				"Worlds/keep.wld":                  "world",
+			}
+			if err := writeFiles(targetDir, userFiles); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFiles(targetDir, map[string]string{
+				"ServerPlugins/TShockAPI.dll":        "old API",
+				"ServerPlugins/TShockAPI.deps.json":  issue2TShockManifest(tc.oldVersion),
+				"ServerPlugins/TShockAPI.pdb":        "obsolete debug symbols",
+				"ServerPlugins/shared/built-in.json": "old archive file",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			archiveFiles := map[string]string{
+				"TShock.Server":                      "new host",
+				"TShock.version.txt":                 "6.2.1",
+				"ServerPlugins/TShockAPI.dll":        "new API",
+				"ServerPlugins/TShockAPI.deps.json":  issue2TShockManifest("6.2.1"),
+				"ServerPlugins/shared/built-in.json": "new archive file",
+			}
+
+			if err := installTShockServerAtomicallyWithHooks("tshock6", "unused", "6.2.1", targetDir, func(string, int) {}, tshockInstallHooks{
+				downloadAndExtract: func(_, _, dir string, _ func(string, int)) error {
+					return writeFiles(dir, archiveFiles)
+				},
+				finalizePrepared:    tshockContractFinalize,
+				validateStaged:      validateTShockStageWithoutRuntime,
+				writeVersionMarker:  writeInstalledVersionMarker,
+				writeCompleteMarker: writeTShockInstallCompleteMarker,
+				replaceDirectory:    replaceTShockInstallationDirectory,
+			}); err != nil {
+				t.Fatalf("reinstall TShock 6: %v", err)
+			}
+
+			for filename, contents := range archiveFiles {
+				assertTShockFileContent(t, filepath.Join(targetDir, filename), contents)
+			}
+			for filename, contents := range userFiles {
+				assertTShockFileContent(t, filepath.Join(targetDir, filename), contents)
+			}
+			if _, err := os.Stat(filepath.Join(targetDir, "ServerPlugins", "TShockAPI.pdb")); !os.IsNotExist(err) {
+				t.Fatalf("obsolete debug symbols survived: %v", err)
+			}
+			assertTShockFileContent(t, filepath.Join(targetDir, tshockInstallCompleteMarker), "6.2.1")
+			assertNoTShockTemporaryDirectories(t, root)
+		})
+	}
+}
+
 func TestTShock5DisposableArchiveExtractionUsesLocalHTTPFixture(t *testing.T) {
 	t.Setenv("DOWNLOAD_RETRIES", "0")
 	t.Setenv("DOWNLOAD_TIMEOUT", "5")

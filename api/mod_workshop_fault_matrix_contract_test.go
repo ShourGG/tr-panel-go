@@ -550,7 +550,7 @@ func TestWorkshopFaultMatrixHTTPRetryRecovery(t *testing.T) {
 		}
 	}))
 
-	result, err := fetchSteamWorkshopQueryPage("3", 1, 10, "")
+	result, err := fetchSteamWorkshopQueryPage(t.Context(), "3", 1, 10, "")
 	if err != nil {
 		t.Fatalf("HTTP retry recovery failed: %v", err)
 	}

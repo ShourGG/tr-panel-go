@@ -82,6 +82,8 @@ var (
 var (
 	steamWorkshopHTTPClient = &http.Client{}
 	steamWorkshopRequestTTL = 15 * time.Second
+	// Leave time to return stale data or a classified failure before the UI's 30-second timeout.
+	steamWorkshopSearchTTL  = 25 * time.Second
 	steamWorkshopRetryDelay = func(attempt int) time.Duration {
 		return time.Duration(attempt) * 500 * time.Millisecond
 	}
@@ -783,7 +785,7 @@ func scoreWorkshopSearchCandidate(title, description string, tags []string, quer
 	return score
 }
 
-func fetchSteamWorkshopQueryPage(queryType string, apiPage, apiPageSize int, query string) (steamWorkshopQueryResponse, error) {
+func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage, apiPageSize int, query string) (steamWorkshopQueryResponse, error) {
 	cfg := config.Load()
 	apiURL, err := buildSteamWorkshopQueryURL(cfg.SteamAPIKey, queryType, apiPage, apiPageSize, query)
 	if err != nil {
@@ -793,8 +795,11 @@ func fetchSteamWorkshopQueryPage(queryType string, apiPage, apiPageSize int, que
 	const attempts = 3
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), steamWorkshopRequestTTL)
-		req, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+		if err := ctx.Err(); err != nil {
+			return steamWorkshopQueryResponse{}, classifySteamWorkshopRequestError(err)
+		}
+		attemptContext, cancel := context.WithTimeout(ctx, steamWorkshopRequestTTL)
+		req, requestErr := http.NewRequestWithContext(attemptContext, http.MethodGet, apiURL, nil)
 		if requestErr != nil {
 			cancel()
 			return steamWorkshopQueryResponse{}, fmt.Errorf("无法创建 Steam Workshop 请求")
@@ -818,17 +823,30 @@ func fetchSteamWorkshopQueryPage(queryType string, apiPage, apiPageSize int, que
 				var result steamWorkshopQueryResponse
 				decodeErr := json.NewDecoder(resp.Body).Decode(&result)
 				_ = resp.Body.Close()
+				attemptErr := attemptContext.Err()
 				cancel()
-				if decodeErr != nil {
+				if attemptErr != nil {
+					lastErr = classifySteamWorkshopRequestError(attemptErr)
+				} else if decodeErr != nil {
 					return steamWorkshopQueryResponse{}, fmt.Errorf("Steam Workshop API 返回数据格式无效")
+				} else {
+					return result, nil
 				}
-				return result, nil
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return steamWorkshopQueryResponse{}, classifySteamWorkshopRequestError(err)
+		}
 		if attempt < attempts {
 			if delay := steamWorkshopRetryDelay(attempt); delay > 0 {
-				time.Sleep(delay)
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return steamWorkshopQueryResponse{}, classifySteamWorkshopRequestError(ctx.Err())
+				}
 			}
 		}
 	}
@@ -840,6 +858,9 @@ func fetchSteamWorkshopQueryPage(queryType string, apiPage, apiPageSize int, que
 }
 
 func classifySteamWorkshopRequestError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("Steam Workshop 请求已取消")
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("Steam Workshop 请求超时，请稍后重试")
 	}
@@ -969,6 +990,8 @@ func SearchWorkshopMods(c *gin.Context) {
 	}
 
 	log.Printf("Steam API 请求: sortBy=%s, query=%s, page=%s, pageSize=%s", sortBy, query, page, pageSize)
+	searchContext, cancelSearch := context.WithTimeout(c.Request.Context(), steamWorkshopSearchTTL)
+	defer cancelSearch()
 	result := steamWorkshopQueryResponse{}
 	if query != "" {
 		searchWindowSize := pageSizeInt * (pageInt + 4)
@@ -987,7 +1010,7 @@ func SearchWorkshopMods(c *gin.Context) {
 
 		result.Response.PublishedFiles = make([]steamWorkshopQueryFile, 0, pagesNeeded*apiPageSize)
 		for apiPage := 1; apiPage <= pagesNeeded; apiPage++ {
-			pageResult, err := fetchSteamWorkshopQueryPage(queryType, apiPage, apiPageSize, query)
+			pageResult, err := fetchSteamWorkshopQueryPage(searchContext, queryType, apiPage, apiPageSize, query)
 			if err != nil {
 				respondWorkshopSearchFailure(c, cacheKey, err)
 				return
@@ -1001,7 +1024,7 @@ func SearchWorkshopMods(c *gin.Context) {
 			}
 		}
 	} else {
-		pageResult, err := fetchSteamWorkshopQueryPage(queryType, pageInt, pageSizeInt, query)
+		pageResult, err := fetchSteamWorkshopQueryPage(searchContext, queryType, pageInt, pageSizeInt, query)
 		if err != nil {
 			respondWorkshopSearchFailure(c, cacheKey, err)
 			return
@@ -1135,6 +1158,10 @@ func SearchWorkshopMods(c *gin.Context) {
 		"total": actualTotal,
 		"items": items,
 	})
+	if err := searchContext.Err(); err != nil {
+		respondWorkshopSearchFailure(c, cacheKey, classifySteamWorkshopRequestError(err))
+		return
+	}
 	c.Header("X-Workshop-Cache", "miss")
 	// 缓存响应
 	if jsonBytes, err := json.Marshal(responseData); err == nil {
@@ -1144,6 +1171,9 @@ func SearchWorkshopMods(c *gin.Context) {
 }
 
 func respondWorkshopSearchFailure(c *gin.Context, cacheKey string, requestErr error) {
+	if errors.Is(c.Request.Context().Err(), context.Canceled) {
+		return
+	}
 	if cached, cachedAt, ok := getWorkshopStaleCache(cacheKey); ok {
 		var payload map[string]interface{}
 		if err := json.Unmarshal(cached, &payload); err == nil {
