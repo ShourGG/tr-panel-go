@@ -74,18 +74,40 @@ func TestSteamCMDInitializationPackageURLFallback(t *testing.T) {
 		wantArgs [][]string
 	}{
 		{
-			name:     "default keeps native routing",
+			name:     "Linux uses Akamai by default",
 			goos:     "linux",
-			wantArgs: [][]string{{"+quit"}},
+			wantArgs: [][]string{{"-overridepackageurl", packageURL, "+quit"}},
 		},
 		{
-			name:     "Linux option falls back after first failure",
+			name:     "Linux falls back to embedded source by default",
 			goos:     "linux",
-			cdn:      "akamai",
 			wantArgs: [][]string{{"-overridepackageurl", packageURL, "+quit"}, {"+quit"}},
 		},
 		{
-			name:     "Windows keeps native routing",
+			name:     "Linux explicit Akamai falls back to embedded source",
+			goos:     "linux",
+			cdn:      " AkAmAi ",
+			wantArgs: [][]string{{"-overridepackageurl", packageURL, "+quit"}, {"+quit"}},
+		},
+		{
+			name:     "Linux explicit default uses embedded source for both attempts",
+			goos:     "linux",
+			cdn:      " DeFaUlT ",
+			wantArgs: [][]string{{"+quit"}, {"+quit"}},
+		},
+		{
+			name:     "Linux unknown setting retains embedded source",
+			goos:     "linux",
+			cdn:      "unrecognized",
+			wantArgs: [][]string{{"+quit"}},
+		},
+		{
+			name:     "Windows defaults to embedded source",
+			goos:     "windows",
+			wantArgs: [][]string{{"+quit"}},
+		},
+		{
+			name:     "Windows retains embedded source with Akamai option",
 			goos:     "windows",
 			cdn:      "akamai",
 			wantArgs: [][]string{{"+quit"}},
@@ -98,9 +120,6 @@ func TestSteamCMDInitializationPackageURLFallback(t *testing.T) {
 			stageDir := t.TempDir()
 			launcherPath := filepath.Join(stageDir, "fixture-launcher")
 			hooks := steamCMDInstallTestHooks(t, testCase.goos, nil, nil, "success")
-			if testCase.cdn == "" && hooks.initializationPackageURL != "" {
-				t.Fatalf("default initialization package URL = %q, want empty", hooks.initializationPackageURL)
-			}
 			runSuccess := hooks.commandContext
 			runFailure := steamCMDInstallTestHooks(t, testCase.goos, nil, nil, "failure").commandContext
 			hooks.initializationRetryDelay = func(int) time.Duration { return 0 }

@@ -279,7 +279,10 @@
             <span class="status-pill px-3 py-1 rounded-full text-xs font-medium border inline-block mb-3" :class="steamcmdReady ? 'bg-green-500/10 text-green-600 border-green-500/20' : 'bg-amber-500/10 text-amber-600 border-amber-500/20'">
               {{ steamcmdStatusLabel }}
             </span>
-            <p class="text-sm text-muted-foreground leading-relaxed">{{ workshopStateText }}</p>
+            <p v-if="statusKnown || !statusError" class="text-sm text-muted-foreground leading-relaxed">{{ workshopStateText }}</p>
+            <p v-if="statusError" :role="statusRetrying ? 'status' : 'alert'" class="mt-2 text-sm text-amber-600 dark:text-amber-400">
+              {{ t(statusRetrying ? 'install.steamcmdStatusRetrying' : 'install.steamcmdStatusRetryLimit') }}
+            </p>
           </div>
 
           <div v-if="statusKnown" class="check-list flex flex-col gap-4 mb-6">
@@ -348,19 +351,26 @@
             </details>
           </div>
 
-          <div class="side-actions">
+          <div class="side-actions space-y-2">
+            <Button
+              v-if="statusError"
+              variant="secondary"
+              class="w-full py-5"
+              :disabled="statusLoading"
+              @click="loadSteamCMDStatus"
+            >{{ t('install.refreshComponents') }}</Button>
             <Button
               v-if="statusKnown && !steamcmdReady"
               variant="default"
               class="w-full py-5"
-              :disabled="installingSteamCMD || statusLoading"
+              :disabled="!canStartSteamCMDSetup"
               @click="startSteamCMDSetup"
             >
               <Loader2 v-if="installingSteamCMD" class="w-5 h-5 mr-2 animate-spin" />
               {{ installingSteamCMD ? t('install.installingSteamcmd') : t('install.installSteamcmd') }}
             </Button>
             <Button v-else-if="steamcmdReady" variant="default" class="w-full py-5" @click="goToWorkshop">{{ t('install.goToWorkshop') }}</Button>
-            <Button v-else variant="secondary" class="w-full py-5" @click="loadSteamCMDStatus">{{ t('install.refreshComponents') }}</Button>
+            <Button v-else-if="!statusError" variant="secondary" class="w-full py-5" :disabled="statusLoading" @click="loadSteamCMDStatus">{{ t('install.refreshComponents') }}</Button>
           </div>
         </section>
 
@@ -551,8 +561,8 @@ const uninstallSimpleDialog = reactive({ visible: false, type: 'vanilla' as Game
 const uninstallTShockDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', mode: 'full' })
 const pluginModeDialog = reactive({ visible: false })
 
-const { steamcmdStatus, statusLoading, statusKnown, statusError, steamcmdReady, setup, setupError,
-  installingSteamCMD, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
+const { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
+  installingSteamCMD, canStartSteamCMDSetup, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
 const gameInfo = ref<GameInfoState>({
   vanilla: { installed: false, version: '1.4.5.6', size: '-', path: '' },
   tmodloader: { installed: false, version: '-', size: '-', path: '' },
@@ -584,7 +594,7 @@ const steamcmdStatusLabel = computed(() => {
   return t(steamcmdReady.value ? 'install.steamcmdReady' : 'install.steamcmdNotReady')
 })
 const workshopStateText = computed(() => {
-  if (!statusKnown.value) return statusError.value || t('install.steamcmdChecking')
+  if (!statusKnown.value) return t('install.steamcmdChecking')
   if (installingSteamCMD.value) return t('install.steamcmdSetupDesc')
   if (steamcmdReady.value) return t('install.workshopAllReady')
   if (!steamcmdStatus.value.depsInstalled) return t('install.workshopMissingDeps')

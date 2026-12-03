@@ -2,6 +2,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { getSteamCMDStatus, installSteamCMD, type SteamCMDSetupStatus } from '@/api/workshop'
 
 const POLL_INTERVAL_MS = 1500
+const STATUS_RETRY_DELAYS_MS = [1500, 3000, 6000, 12000, 24000]
 
 export function useSteamCMDSetup() {
   const steamcmdStatus = ref({
@@ -18,13 +19,18 @@ export function useSteamCMDSetup() {
   const statusLoading = ref(false)
   const statusKnown = ref(false)
   const statusError = ref('')
+  const statusRetrying = ref(false)
   const startError = ref('')
   const submitting = ref(false)
   const steamcmdReady = computed(() => statusKnown.value && steamcmdStatus.value.installed &&
     steamcmdStatus.value.depsInstalled && !setup.value?.running)
-  const installingSteamCMD = computed(() => submitting.value || (statusKnown.value && !!setup.value?.running))
-  const setupError = computed(() => setup.value?.done && !setup.value.success ? setup.value.error : startError.value)
+  const installingSteamCMD = computed(() => submitting.value || !!setup.value?.running)
+  const canStartSteamCMDSetup = computed(() => statusKnown.value && !statusError.value &&
+    !statusLoading.value && !installingSteamCMD.value && !steamcmdReady.value)
+  const setupError = computed(() => submitting.value ? '' :
+    startError.value || (setup.value?.done && !setup.value.success ? setup.value.error : ''))
   let pollTimer: ReturnType<typeof setTimeout> | undefined
+  let retryCount = 0
   let disposed = false
 
   function stopPolling() {
@@ -32,11 +38,10 @@ export function useSteamCMDSetup() {
     pollTimer = undefined
   }
 
-  async function loadSteamCMDStatus() {
+  async function fetchSteamCMDStatus() {
     if (disposed || statusLoading.value || submitting.value) return
     stopPolling()
     statusLoading.value = true
-    statusError.value = ''
     try {
       const { data } = await getSteamCMDStatus()
       if (disposed) return
@@ -47,35 +52,46 @@ export function useSteamCMDSetup() {
         depsInstalled: data.deps_installed,
         depsCommands: data.deps_commands ?? [],
         downloadedMods: data.downloaded_mods,
-        path: data.launcher_exists ?? data.installed ? data.path : '',
+        path: (data.launcher_exists ?? data.installed) ? data.path : '',
         detail: data.message ?? ''
       }
       setup.value = data.setup ?? null
       statusKnown.value = true
-      if (data.setup?.running || steamcmdReady.value) startError.value = ''
-      if (data.setup?.running) pollTimer = setTimeout(loadSteamCMDStatus, POLL_INTERVAL_MS)
+      statusError.value = ''
+      statusRetrying.value = false
+      retryCount = 0
+      if (setup.value?.running || steamcmdReady.value) startError.value = ''
+      if (setup.value?.running) pollTimer = setTimeout(fetchSteamCMDStatus, POLL_INTERVAL_MS)
     } catch (error) {
-      if (!disposed) {
-        statusKnown.value = false
-        statusError.value = error instanceof Error ? error.message : String(error)
+      if (disposed) return
+      statusError.value = error instanceof Error ? error.message || error.name : String(error)
+      statusRetrying.value = retryCount < STATUS_RETRY_DELAYS_MS.length
+      if (statusRetrying.value) {
+        pollTimer = setTimeout(fetchSteamCMDStatus, STATUS_RETRY_DELAYS_MS[retryCount])
+        retryCount++
       }
     } finally {
-      statusLoading.value = false
+      if (!disposed) statusLoading.value = false
     }
   }
 
+  async function loadSteamCMDStatus() {
+    if (disposed || statusLoading.value || submitting.value) return
+    retryCount = 0
+    await fetchSteamCMDStatus()
+  }
+
   async function startSteamCMDSetup() {
-    if (disposed || !statusKnown.value || statusLoading.value || installingSteamCMD.value || steamcmdReady.value) return
+    if (disposed || !canStartSteamCMDSetup.value) return
     submitting.value = true
     startError.value = ''
-    setup.value = null
     try {
       const response = await installSteamCMD()
-      if (!disposed) setup.value = response.data ?? null
+      if (!disposed && response.data) setup.value = response.data
     } catch (error) {
       if (!disposed) startError.value = error instanceof Error ? error.message : String(error)
     } finally {
-      submitting.value = false
+      if (!disposed) submitting.value = false
     }
     await loadSteamCMDStatus()
   }
@@ -86,6 +102,6 @@ export function useSteamCMDSetup() {
     stopPolling()
   })
 
-  return { steamcmdStatus, statusLoading, statusKnown, statusError, steamcmdReady, setup, setupError,
-    installingSteamCMD, loadSteamCMDStatus, startSteamCMDSetup }
+  return { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
+    installingSteamCMD, canStartSteamCMDSetup, loadSteamCMDStatus, startSteamCMDSetup }
 }

@@ -80,6 +80,16 @@
       </div>
     </section>
     
+    <div v-if="statusError" class="surface-panel flex flex-wrap items-center justify-between gap-3 p-4 mb-6">
+      <p :role="statusRetrying ? 'status' : 'alert'" class="text-sm text-amber-600 dark:text-amber-400">
+        {{ t(statusRetrying ? 'install.steamcmdStatusRetrying' : 'install.steamcmdStatusRetryLimit') }}
+      </p>
+      <Button variant="outline" :disabled="statusLoading" @click="loadSteamCMDStatus">
+        <RefreshCw class="mr-2 h-4 w-4" />
+        {{ t('workshop.recheck') }}
+      </Button>
+    </div>
+
     <div v-if="workshopBlocked" class="surface-panel p-6 mb-6 border-red-500/20">
       <div class="text-center py-12">
         <AlertTriangle class="mx-auto h-12 w-12 text-amber-500 mb-4" />
@@ -89,18 +99,18 @@
           {{ setup?.stepName || t('install.preparing') }}
           <span v-if="setup?.total" class="ml-1 font-mono">{{ setup.step }}/{{ setup.total }}</span>
         </p>
-        <p v-if="setupError || statusError" role="alert" class="mb-4 whitespace-pre-wrap break-words text-sm text-destructive">{{ setupError || statusError }}</p>
+        <p v-if="setupError" role="alert" class="mb-4 whitespace-pre-wrap break-words text-sm text-destructive">{{ setupError }}</p>
         <div class="flex flex-wrap justify-center gap-3">
           <Button @click="handleGoInstallPage">
             <Wrench class="mr-2 h-4 w-4" />
             {{ t('workshop.goToInstall') }}
           </Button>
-          <Button v-if="statusKnown" variant="outline" :disabled="installingSteamCMD || statusLoading" @click="startSteamCMDSetup">
+          <Button v-if="statusKnown" variant="outline" :disabled="!canStartSteamCMDSetup" @click="startSteamCMDSetup">
             <Loader2 v-if="installingSteamCMD" class="mr-2 h-4 w-4 animate-spin" />
             <Download v-else class="mr-2 h-4 w-4" />
             {{ installingSteamCMD ? t('install.installingSteamcmd') : t('install.installSteamcmd') }}
           </Button>
-          <Button variant="outline" :disabled="statusLoading" @click="loadSteamCMDStatus">
+          <Button v-if="!statusError" variant="outline" :disabled="statusLoading" @click="loadSteamCMDStatus">
             <RefreshCw class="mr-2 h-4 w-4" />
             {{ t('workshop.recheck') }}
           </Button>
@@ -383,8 +393,8 @@ const shownFailedMessages = new Map<string, string>()
 let installedModsRequestInFlight = false
 let downloadingModsRequestInFlight = false
 
-const { steamcmdStatus, statusLoading, statusKnown, statusError, steamcmdReady, setup, setupError,
-  installingSteamCMD, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
+const { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
+  installingSteamCMD, canStartSteamCMDSetup, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
 const workshopBlocked = computed(() => !steamcmdReady.value)
 
 const workshopRequirementMessage = computed(() => {

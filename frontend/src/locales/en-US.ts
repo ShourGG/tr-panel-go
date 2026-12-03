@@ -720,6 +720,8 @@ export default {
     installSteamcmd: 'Set Up SteamCMD and Workshop',
     installingSteamcmd: 'Preparing…',
     steamcmdStatusUnknown: 'Status Unconfirmed',
+    steamcmdStatusRetrying: 'SteamCMD status is temporarily unavailable. Retrying automatically.',
+    steamcmdStatusRetryLimit: 'SteamCMD status is unavailable. Refresh to check again.',
     steamcmdChecking: 'Checking SteamCMD and Workshop components.',
     steamcmdSetupDesc: 'Preparing dependencies, SteamCMD and Workshop components in order.',
     runtimeStageNote: 'This stage waits for the system package manager to download and install .NET. Progress may stay at the same percentage while it runs. Refresh the page to check the current step.',

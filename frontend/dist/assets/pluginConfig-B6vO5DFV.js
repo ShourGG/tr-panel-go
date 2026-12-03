@@ -1,1 +1,0 @@
-import{m as t}from"./index-Bd7DDdSB.js";function n(){return t({url:"/plugin-configs",method:"get"})}function o(n){return t({url:"/plugin-configs/content",method:"get",params:{path:n}})}function r(n,o,r=!1){return t({url:"/plugin-configs/content",method:"put",params:{path:n},data:{content:o,hotReload:r}})}export{n,r,o as t};
