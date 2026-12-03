@@ -1,0 +1,1 @@
+import{A as s,N as a,m as r,nt as o,v as t,xt as d}from"./monaco-editor-B4e7Y7oY.js";import{_ as e}from"./index-ChvLDVTn.js";var n=t({__name:"Card",setup:t=>(t,n)=>(s(),r("div",{class:d(o(e)("rounded-lg border bg-card text-card-foreground shadow-sm transition-colors duration-150",t.$attrs.class??""))},[a(t.$slots,"default")],2))});export{n as t};

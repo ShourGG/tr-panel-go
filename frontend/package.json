@@ -1,6 +1,6 @@
 {
   "name": "terraria-panel-v2",
-  "version": "1.5.3",
+  "version": "1.5.3-dev.2",
   "type": "module",
   "private": true,
   "scripts": {
