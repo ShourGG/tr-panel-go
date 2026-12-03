@@ -1264,7 +1264,11 @@ func copyTShockUserData(existingDir, stageDir string) error {
 		return nil
 	}
 
-	for _, name := range []string{"ServerPlugins", "tshock", "Worlds"} {
+	if err := mergeTShockPlugins(filepath.Join(existingDir, "ServerPlugins"), filepath.Join(stageDir, "ServerPlugins"), true); err != nil {
+		return err
+	}
+
+	for _, name := range []string{"tshock", "Worlds"} {
 		src := filepath.Join(existingDir, name)
 		if _, err := os.Stat(src); err != nil {
 			continue
@@ -1285,6 +1289,47 @@ func copyTShockUserData(existingDir, stageDir string) error {
 		name := entry.Name()
 		if strings.HasSuffix(strings.ToLower(name), ".wld") || strings.HasSuffix(strings.ToLower(name), ".twld") {
 			if err := copyRecursive(filepath.Join(existingDir, name), filepath.Join(stageDir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// mergeTShockPlugins preserves custom plugins without replacing any files from
+// the staged archive. The API assembly and its sidecars belong to the official
+// package even when the new archive leaves one out.
+func mergeTShockPlugins(srcDir, dstDir string, pluginRoot bool) error {
+	entries, err := os.ReadDir(srcDir)
+	if pluginRoot && os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if pluginRoot {
+			switch strings.ToLower(entry.Name()) {
+			case "tshockapi.dll", "tshockapi.deps.json", "tshockapi.pdb", "tshockapi.xml":
+				continue
+			}
+		}
+
+		srcPath := filepath.Join(srcDir, entry.Name())
+		dstPath := filepath.Join(dstDir, entry.Name())
+		dstInfo, err := os.Lstat(dstPath)
+		switch {
+		case os.IsNotExist(err):
+			if err := copyRecursive(srcPath, dstPath); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case entry.IsDir() && dstInfo.IsDir():
+			if err := mergeTShockPlugins(srcPath, dstPath, false); err != nil {
 				return err
 			}
 		}
