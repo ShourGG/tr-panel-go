@@ -303,11 +303,9 @@ func mapGameTaskActionText(action string) string {
 }
 
 func CheckGameInstalled(c *gin.Context) {
-	// Keep the status endpoint aligned with the same platform/version-aware
-	// discovery used by installation and room startup.
-	vanillaInstalled := checkVanillaInstalled()
-	tmodInstalled := checkTModLoaderInstalled()
-	tshockInstalled := checkTShockInstalled()
+	vanillaInstalled, vanillaVersion := inspectRoomServerInstallation("vanilla")
+	tmodInstalled, tmodVersion := inspectRoomServerInstallation("tmodloader")
+	tshockInstalled, tshockVersion := inspectRoomServerInstallation("tshock")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
@@ -315,9 +313,47 @@ func CheckGameInstalled(c *gin.Context) {
 			"tmodloader":   tmodInstalled,
 			"tshock":       tshockInstalled,
 			"anyInstalled": vanillaInstalled || tmodInstalled || tshockInstalled,
+			"installedVersions": gin.H{
+				"vanilla":    vanillaVersion,
+				"tmodloader": tmodVersion,
+				"tshock":     tshockVersion,
+			},
 		},
 	})
 }
+
+// inspectRoomServerInstallation checks the package usable by a room and reads
+// its local version metadata. The version can be unknown even if installed.
+func inspectRoomServerInstallation(serverType string) (installed bool, version string) {
+	var markerPath string
+	switch serverType {
+	case "vanilla":
+		if !checkVanillaInstalled() {
+			return false, ""
+		}
+		markerPath = filepath.Join(config.ServersDir, "vanilla", ".installed_version")
+	case "tmodloader":
+		if !checkTModLoaderInstalled() {
+			return false, ""
+		}
+		markerPath = filepath.Join(config.ServersDir, "tModLoader", ".installed_version")
+	case "tshock":
+		installation := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
+		if !installation.Installed {
+			return false, ""
+		}
+		version = trimReleaseVersion(installation.RawVersion)
+		if normalizeTShockMajor(version) != installation.Version {
+			version = installation.Version
+		}
+		return true, version
+	default:
+		return false, ""
+	}
+	version, _ = readTrimmedFile(markerPath)
+	return true, version
+}
+
 func GetGameInstallInfo(c *gin.Context) {
 	osType := runtime.GOOS
 	vanillaRecommended, _ := resolveVanillaVersionOption(latestVanillaVersionCode)
@@ -1807,26 +1843,9 @@ func readTShockVersionMarker() string {
 
 func getInstalledGameVersion(gameType string) (string, bool) {
 	switch gameType {
-	case "vanilla":
-		if !checkVanillaInstalled() {
-			return "", false
-		}
-		data, err := os.ReadFile(filepath.Join(config.ServersDir, "vanilla", ".installed_version"))
-		if err != nil {
-			return "", false
-		}
-		version := strings.TrimSpace(string(data))
-		return version, version != ""
-	case "tmodloader":
-		if !checkTModLoaderInstalled() {
-			return "", false
-		}
-		data, err := os.ReadFile(filepath.Join(config.ServersDir, "tModLoader", ".installed_version"))
-		if err != nil {
-			return "", false
-		}
-		version := strings.TrimSpace(string(data))
-		return version, version != ""
+	case "vanilla", "tmodloader":
+		installed, version := inspectRoomServerInstallation(gameType)
+		return version, installed && version != ""
 	case "tshock5":
 		detection := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
 		if !detection.Installed || detection.Version != "5" {

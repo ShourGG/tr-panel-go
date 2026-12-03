@@ -14,6 +14,13 @@ export function getPanelStatus() {
 export function getUpdateInfo() {
   return api.get('/system/update-info')
 }
+export type RoomServerType = 'vanilla' | 'tmodloader' | 'tshock'
+
+export type InstalledGameStatus = Record<RoomServerType, boolean> & {
+  anyInstalled: boolean
+  installedVersions?: Partial<Record<RoomServerType, string>>
+}
+
 export function checkGameInstalled() {
-  return api.get('/game/check')
+  return api.get<{ success: boolean; data: InstalledGameStatus }>('/game/check', { timeout: 10000 })
 }

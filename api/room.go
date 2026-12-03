@@ -221,6 +221,38 @@ func getRoomOnlinePlayerCounts() (map[int]int, error) {
 	}
 	return counts, nil
 }
+func requireInstalledRoomServer(c *gin.Context, serverType string) bool {
+	var name string
+	switch serverType {
+	case "vanilla":
+		name = "Terraria 原版"
+	case "tmodloader":
+		name = "tModLoader"
+	case "tshock":
+		name = "TShock"
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success":    false,
+			"code":       "INVALID_SERVER_TYPE",
+			"serverType": serverType,
+			"message":    "请选择有效的服务端类型：原版、tModLoader 或 TShock",
+		})
+		return false
+	}
+
+	installed, _ := inspectRoomServerInstallation(serverType)
+	if !installed {
+		c.JSON(http.StatusConflict, gin.H{
+			"success":    false,
+			"code":       "SERVER_NOT_INSTALLED",
+			"serverType": serverType,
+			"message":    fmt.Sprintf("未检测到可用的 %s 服务端，请先在「游戏安装」中安装或修复", name),
+		})
+		return false
+	}
+	return true
+}
+
 func CreateRoom(c *gin.Context) {
 	roomStore := roomStorage
 	if roomStore == nil {
@@ -231,6 +263,9 @@ func CreateRoom(c *gin.Context) {
 	if err := c.ShouldBindJSON(&room); err != nil {
 		fmt.Printf("[DEBUG] 创建房间参数绑定失败: %v\n", err)
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("参数错误: "+err.Error()))
+		return
+	}
+	if !requireInstalledRoomServer(c, room.ServerType) {
 		return
 	}
 	fmt.Printf("[DEBUG] 创建房间请求: Name=%s, Type=%s, World=%s, Port=%d\n",
@@ -305,6 +340,11 @@ func UpdateRoom(c *gin.Context) {
 	if existingRoom == nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("房间不存在"))
 		return
+	}
+	if req.ServerType != nil && *req.ServerType != existingRoom.ServerType {
+		if !requireInstalledRoomServer(c, *req.ServerType) {
+			return
+		}
 	}
 	updatedRoom := *existingRoom
 	updatedRoom.ID = id

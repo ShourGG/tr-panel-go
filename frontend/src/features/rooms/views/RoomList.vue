@@ -127,30 +127,39 @@
           />
         </div>
 
-        <div class="space-y-2" v-if="!isEditMode">
-          <label class="text-sm font-medium">{{ t('rooms.serverType') }}</label>
-          <div class="grid grid-cols-3 gap-2">
-            <button 
-              @click="formData.serverType = 'vanilla'"
-              class="px-3 py-2 text-sm border rounded-md transition-colors"
-              :class="formData.serverType === 'vanilla' ? 'bg-primary text-primary-foreground border-primary' : 'bg-background hover:bg-muted'"
+        <div v-if="!isEditMode" class="space-y-2">
+          <div class="text-sm font-medium">{{ t('rooms.serverType') }}</div>
+          <div class="grid grid-cols-3 gap-2" role="group" :aria-label="t('rooms.serverType')">
+            <button
+              v-for="type in roomServerTypes"
+              :key="type"
+              type="button"
+              class="min-w-0 px-2 py-2 text-sm border rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              :class="formData.serverType === type ? 'bg-primary text-primary-foreground border-primary' : 'bg-background enabled:hover:bg-muted'"
+              :disabled="installedServers?.[type] !== true || savingRoom"
+              :aria-pressed="formData.serverType === type"
+              @click="selectCreateServerType(type)"
             >
-              {{ t('dashboard.vanilla') }}
+              <span class="block break-words">{{ getServerTypeText(type) }}</span>
+              <span v-if="installedServers" class="block break-words text-xs opacity-80">
+                {{ installedServers[type] ? (installedServers.installedVersions?.[type] || t('rooms.serverVersionUnknown')) : t('rooms.serverNotInstalled') }}
+              </span>
             </button>
-            <button 
-              @click="formData.serverType = 'tmodloader'"
-              class="px-3 py-2 text-sm border rounded-md transition-colors"
-              :class="formData.serverType === 'tmodloader' ? 'bg-primary text-primary-foreground border-primary' : 'bg-background hover:bg-muted'"
-            >
-              tModLoader
-            </button>
-            <button 
-              @click="formData.serverType = 'tshock'"
-              class="px-3 py-2 text-sm border rounded-md transition-colors"
-              :class="formData.serverType === 'tshock' ? 'bg-primary text-primary-foreground border-primary' : 'bg-background hover:bg-muted'"
-            >
-              TShock
-            </button>
+          </div>
+          <p v-if="serverStatusLoading" class="text-sm text-muted-foreground" role="status">
+            {{ t('rooms.serverStatusLoading') }}
+          </p>
+          <div v-else-if="serverStatusError" class="flex flex-wrap items-center gap-2">
+            <p class="text-sm text-destructive" role="alert">{{ t('rooms.serverStatusError') }}</p>
+            <Button type="button" size="sm" variant="outline" @click="loadInstalledServers">
+              {{ t('common.refresh') }}
+            </Button>
+          </div>
+          <div v-else-if="installedServers && !canCreateRoom" class="space-y-2">
+            <p class="text-sm text-muted-foreground">{{ t('rooms.noInstalledServers') }}</p>
+            <Button type="button" size="sm" variant="outline" @click="goToServerInstall">
+              {{ t('rooms.goToServerInstall') }}
+            </Button>
           </div>
         </div>
 
@@ -314,7 +323,9 @@
       </div>
       <template #footer>
         <Button variant="outline" @click="createModalVisible = false">{{ t('common.cancel') }}</Button>
-        <Button @click="handleSave" :loading="savingRoom">{{ isEditMode ? t('common.save') : t('rooms.createRoom') }}</Button>
+        <Button @click="handleSave" :loading="savingRoom" :disabled="!isEditMode && !canCreateRoom">
+          {{ isEditMode ? t('common.save') : t('rooms.createRoom') }}
+        </Button>
       </template>
     </Dialog>
 
@@ -375,7 +386,7 @@
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
 import { confirmDialog } from '@/components/ui/confirm'
-import { ref, onMounted, onUnmounted, watch } from 'vue'
+import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { 
@@ -384,6 +395,7 @@ import {
 import { getRooms, createRoom, updateRoom, deleteRoom, startRoom, stopRoom, restartRoom, getAvailableWorlds } from '@/api/room'
 import { createWorld, importWorld } from '@/api/world'
 import { getModProfiles } from '@/api/modConfig'
+import { checkGameInstalled, type InstalledGameStatus, type RoomServerType } from '@/api/system'
 
 import Card from '@/components/ui/card/Card.vue'
 import CardHeader from '@/components/ui/card/CardHeader.vue'
@@ -406,6 +418,11 @@ const createModalVisible = ref(false)
 const importModalVisible = ref(false)
 const isEditMode = ref(false)
 const savingRoom = ref(false)
+const roomServerTypes = ['vanilla', 'tmodloader', 'tshock'] as const
+const installedServers = ref<InstalledGameStatus | null>(null)
+const serverStatusLoading = ref(false)
+const serverStatusError = ref(false)
+let serverStatusRequest = 0
 const importingWorld = ref(false)
 const worldCreateModalVisible = ref(false)
 const creatingWorld = ref(false)
@@ -422,7 +439,7 @@ const formData = ref({
   port: 7777,
   maxPlayers: 8,
   password: '',
-  serverType: 'vanilla',
+  serverType: '' as RoomServerType | '',
   worldMode: 'new' as 'new' | 'existing',
   worldName: '',
   worldFile: '',
@@ -432,6 +449,11 @@ const formData = ref({
   seed: '',
   modProfile: ''
 })
+const canCreateRoom = computed(() => {
+  const type = formData.value.serverType
+  return !!type && installedServers.value?.[type] === true
+})
+
 const worldCreateForm = ref({
   name: '',
   filename: '',
@@ -445,13 +467,17 @@ const getWorldDisplayName = (worldFile?: string) => {
 }
 
 const loadAvailableWorlds = async () => {
+  const type = formData.value.serverType
+  if (!type) return
   try {
-    const res = await getAvailableWorlds(formData.value.serverType)
-    if (res.success) {
+    const res = await getAvailableWorlds(type)
+    if (res.success && formData.value.serverType === type) {
       availableWorlds.value = Array.isArray(res.data) ? res.data : []
     }
   } catch (error: any) {
-    message.error(error.message || t('common.error'))
+    if (formData.value.serverType === type) {
+      message.error(error.message || t('common.error'))
+    }
   }
 }
 
@@ -493,6 +519,43 @@ const loadData = async (options: { silent?: boolean } = {}) => {
   }
 }
 
+const selectCreateServerType = (type: RoomServerType) => {
+  if (installedServers.value?.[type] !== true || formData.value.serverType === type) return
+  formData.value.worldFile = ''
+  formData.value.modProfile = ''
+  availableWorlds.value = []
+  formData.value.serverType = type
+}
+
+const loadInstalledServers = async () => {
+  const request = ++serverStatusRequest
+  const isCurrent = () => request === serverStatusRequest && createModalVisible.value && !isEditMode.value
+  serverStatusLoading.value = true
+  serverStatusError.value = false
+  installedServers.value = null
+
+  try {
+    const res = await checkGameInstalled()
+    if (!isCurrent()) return
+    if (!res?.success || !res.data || !roomServerTypes.every(type => typeof res.data[type] === 'boolean')) {
+      serverStatusError.value = true
+      return
+    }
+    installedServers.value = res.data
+    const preferredType = roomServerTypes.find(type => res.data[type])
+    if (preferredType) selectCreateServerType(preferredType)
+  } catch {
+    if (isCurrent()) serverStatusError.value = true
+  } finally {
+    if (isCurrent()) serverStatusLoading.value = false
+  }
+}
+
+const goToServerInstall = () => {
+  createModalVisible.value = false
+  void router.push({ name: 'Install' })
+}
+
 const showCreateModal = () => {
   isEditMode.value = false
   formData.value = {
@@ -501,7 +564,7 @@ const showCreateModal = () => {
     port: 7777,
     maxPlayers: 8,
     password: '',
-    serverType: 'vanilla',
+    serverType: '',
     worldMode: 'new',
     worldName: '',
     worldFile: '',
@@ -511,8 +574,9 @@ const showCreateModal = () => {
     seed: '',
     modProfile: ''
   }
-  void loadAvailableWorlds()
+  availableWorlds.value = []
   createModalVisible.value = true
+  void loadInstalledServers()
 }
 
 const showEditModal = (room: any) => {
@@ -539,6 +603,7 @@ const showEditModal = (room: any) => {
 }
 
 const handleSave = async () => {
+  if (savingRoom.value || (!isEditMode.value && !canCreateRoom.value)) return
   if (!formData.value.name) {
     message.warning(t('rooms.roomName'))
     return
@@ -777,6 +842,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  ++serverStatusRequest
   stopRoomListRefreshTimer()
 })
 </script>
