@@ -43,7 +43,30 @@
             <option value="playtime_stats">{{ t('workshop.sortPlaytime') }}</option>
           </select>
         </div>
-        
+
+        <!-- 按工坊 ID 安装（不依赖 Steam Web API Key） -->
+        <div class="flex flex-col gap-2">
+          <label for="workshop-id-input" class="text-sm font-medium">{{ t('workshop.installByIdLabel') }}</label>
+          <div class="flex flex-col sm:flex-row gap-3">
+            <input
+              id="workshop-id-input"
+              v-model="workshopIdInput"
+              @keyup.enter="handleInstallByWorkshopId"
+              type="text"
+              inputmode="url"
+              autocomplete="off"
+              :placeholder="t('workshop.installByIdPlaceholder')"
+              class="flex h-9 w-full sm:max-w-[420px] rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+            <Button variant="outline" :disabled="workshopBlocked" @click="handleInstallByWorkshopId">
+              <Download class="mr-2 h-4 w-4" />
+              {{ t('workshop.installByIdButton') }}
+            </Button>
+          </div>
+          <p v-if="workshopIdError" role="alert" class="text-sm text-destructive">{{ workshopIdError }}</p>
+          <p v-else-if="directInstallStatusText" role="status" class="text-sm text-muted-foreground whitespace-pre-wrap break-words">{{ directInstallStatusText }}</p>
+        </div>
+
         <!-- 模组类型说明 -->
         <div 
           v-if="modTypeFilter !== 'server_and_both' && showFilterInfo"
@@ -76,6 +99,49 @@
           <AlertTriangle class="h-4 w-4 text-amber-500" />
           <h5 class="mb-1 font-medium leading-none tracking-tight">{{ t('workshop.warning') }}</h5>
           <div class="text-sm [&_p]:leading-relaxed">{{ workshopRequirementMessage }}</div>
+        </div>
+
+        <!-- 未配置 Steam Web API Key：在线搜索是可选功能，显示常驻说明（不是故障），不弹 toast -->
+        <div
+          v-if="!workshopBlocked && apiKeyNotice === 'missing'"
+          role="status"
+          class="relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-primary/10 text-primary-foreground border-primary/20 dark:bg-primary/10 dark:text-primary dark:border-primary/20"
+        >
+          <Info class="h-4 w-4" />
+          <h5 class="mb-2 font-medium leading-snug tracking-tight">{{ t('workshop.apiKeyMissingTitle') }}</h5>
+          <div class="text-sm space-y-2 [&_p]:leading-relaxed">
+            <p>{{ t('workshop.apiKeyMissingAbout') }}</p>
+            <ol class="list-decimal pl-4 space-y-1">
+              <li>
+                {{ t('workshop.apiKeyStepGet') }}
+                <a :href="STEAM_API_KEY_DOC_URL" target="_blank" rel="noopener noreferrer" class="underline break-all">{{ STEAM_API_KEY_DOC_URL }}</a>
+              </li>
+              <li class="break-words">{{ t('workshop.apiKeyStepSet') }}</li>
+              <li>{{ t('workshop.apiKeyStepRestart') }}</li>
+            </ol>
+            <p>{{ t('workshop.apiKeyMissingInstallById') }}</p>
+          </div>
+        </div>
+
+        <!-- Steam 拒绝了已配置的 Steam Web API Key：常驻警告，不弹 toast -->
+        <div
+          v-if="!workshopBlocked && apiKeyNotice === 'invalid'"
+          role="alert"
+          class="relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-amber-50/50 text-amber-800 border-amber-200 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-800/30"
+        >
+          <AlertTriangle class="h-4 w-4 text-amber-500" />
+          <h5 class="mb-2 font-medium leading-snug tracking-tight">{{ t('workshop.apiKeyInvalidTitle') }}</h5>
+          <div class="text-sm space-y-2 [&_p]:leading-relaxed">
+            <ol class="list-decimal pl-4 space-y-1">
+              <li>
+                {{ t('workshop.apiKeyStepGet') }}
+                <a :href="STEAM_API_KEY_DOC_URL" target="_blank" rel="noopener noreferrer" class="underline break-all">{{ STEAM_API_KEY_DOC_URL }}</a>
+              </li>
+              <li class="break-words">{{ t('workshop.apiKeyStepSet') }}</li>
+              <li>{{ t('workshop.apiKeyStepRestart') }}</li>
+            </ol>
+            <p>{{ t('workshop.apiKeyInstallByIdHint') }}</p>
+          </div>
         </div>
       </div>
     </section>
@@ -358,6 +424,14 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { queryMods, getDownloadingMods } from '@/api/workshop'
 import { downloadMod, getModsLibrary } from '@/api/modConfig'
 import { useSteamCMDSetup } from '@/shared/composables/useSteamCMDSetup'
+import {
+  classifyWorkshopSearchError,
+  parseWorkshopIdInput,
+  resolveDirectInstallStatus,
+  STEAM_API_KEY_DOC_URL,
+  workshopFailureToast,
+  type SteamApiKeyNotice
+} from '@/features/mods/workshopSearch'
 
 interface ModDownloadState {
   id: string
@@ -389,6 +463,10 @@ const downloadingMods = ref(new Set<string>())
 const installedMods = ref(new Set<string>())
 const downloadStates = ref<Record<string, ModDownloadState>>({})
 const showFilterInfo = ref(true)
+const apiKeyNotice = ref<SteamApiKeyNotice | null>(null)
+const workshopIdInput = ref('')
+const workshopIdError = ref('')
+const directInstallId = ref('')
 const shownFailedMessages = new Map<string, string>()
 let installedModsRequestInFlight = false
 let downloadingModsRequestInFlight = false
@@ -445,9 +523,18 @@ const loadMods = async () => {
       totalMods.value = res.data.total || allMods.length
       modTypeFilter.value = selectedType.value
     }
-  } catch (error: any) {
-    message.error(error.message || t('workshop.loadModsFailed'))
+    apiKeyNotice.value = null
+  } catch (error: unknown) {
+    const failure = classifyWorkshopSearchError(error, {
+      fallback: t('workshop.loadModsFailed'),
+      network: t('workshop.networkError')
+    })
+    apiKeyNotice.value = failure.keyNotice
+    if (failure.toastMessage) {
+      message.error(failure.toastMessage)
+    }
     mods.value = []
+    totalMods.value = 0
   } finally {
     loading.value = false
   }
@@ -588,9 +675,50 @@ const performDownload = async (mod: any, modId: string) => {
     message.success(t('workshop.downloadStarted'))
     await loadDownloadingMods()
     await loadInstalledMods()
-  } catch (error: any) {
-    message.error(error.message || t('workshop.downloadFailed'))
+    return true
+  } catch (error: unknown) {
+    // downloadMod suppresses the interceptor toast, so this is the only one.
+    const toastMessage = workshopFailureToast(error, {
+      fallback: t('workshop.downloadFailed'),
+      network: t('workshop.networkError')
+    })
+    if (toastMessage) {
+      message.error(toastMessage)
+    }
     downloadingMods.value.delete(modId)
+    return false
+  }
+}
+
+// 按工坊 ID 安装：复用 POST /api/mods（SteamCMD 匿名下载，不需要 Steam Web API Key）
+const handleInstallByWorkshopId = async () => {
+  const id = parseWorkshopIdInput(workshopIdInput.value)
+  if (!id) {
+    workshopIdError.value = t('workshop.installByIdInvalid')
+    return
+  }
+  workshopIdError.value = ''
+  if (workshopBlocked.value) {
+    message.warning(workshopRequirementMessage.value || t('workshop.installComponents'))
+    return
+  }
+  if (installedMods.value.has(id)) {
+    message.info(t('workshop.modAlreadyInstalled'))
+    return
+  }
+  if (downloadingMods.value.has(id)) {
+    message.info(t('workshop.modDownloading'))
+    return
+  }
+  if (!(await confirmDialog({ description: t('workshop.confirmInstallById', { id }) }))) {
+    return
+  }
+  const submitted = workshopIdInput.value
+  directInstallId.value = id
+  const started = await performDownload({ publishedfileid: id, title: id }, id)
+  // 失败时保留输入，方便直接重试；用户在请求期间输入了新内容时也不清空。
+  if (started && workshopIdInput.value === submitted) {
+    workshopIdInput.value = ''
   }
 }
 
@@ -683,6 +811,17 @@ const getProgressLabel = (state?: ModDownloadState | null) => {
   if (isIndeterminateState(state)) return t('workshop.processingLabel')
   return `${state.progress ?? 0}%`
 }
+
+const directInstallStatusText = computed(() => {
+  const status = resolveDirectInstallStatus(directInstallId.value, installedMods.value, downloadStates.value)
+  if (status.kind === 'installed') {
+    return t('workshop.installByIdDone', { id: status.id })
+  }
+  if (status.kind === 'progress') {
+    return `${status.id}: ${status.state.message} (${getProgressLabel(status.state)})`
+  }
+  return ''
+})
 
 let refreshTimer: any = null
 const startRefreshTimer = () => {

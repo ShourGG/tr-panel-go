@@ -5,6 +5,38 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api'
 
 type RequestConfig<D = any> = AxiosRequestConfig<D> & { suppressErrorToast?: boolean }
 
+// Every rejected API call is an ApiError. message is the text shown to the
+// user (unchanged by the fields below); code and status let callers classify
+// failures without parsing that text:
+// - code: the backend body's non-empty string code (for example
+//   STEAM_API_KEY_MISSING), otherwise axios' own code (ECONNABORTED,
+//   ERR_NETWORK, ERR_BAD_REQUEST, ...). Legacy numeric envelope codes are
+//   transport details and never become the code.
+// - status: the HTTP status when a response arrived, 0 when the request was
+//   sent but no response arrived (network failure, timeout or abort),
+//   undefined otherwise.
+export interface ApiError extends Error {
+  code?: string
+  status?: number
+}
+
+const toApiError = (messageText: string, response?: AxiosResponse, axiosError?: any): ApiError => {
+  const apiError: ApiError = new Error(messageText)
+  const data = response?.data
+  const bodyCode = data && typeof data === 'object' ? (data as { code?: unknown }).code : undefined
+  if (typeof bodyCode === 'string' && bodyCode) {
+    apiError.code = bodyCode
+  } else if (typeof axiosError?.code === 'string' && axiosError.code) {
+    apiError.code = axiosError.code
+  }
+  if (typeof response?.status === 'number') {
+    apiError.status = response.status
+  } else if (axiosError?.request) {
+    apiError.status = 0
+  }
+  return apiError
+}
+
 interface ApiClient {
   <T = any, D = any>(config: RequestConfig<D>): Promise<T>
   get<T = any>(url: string, config?: RequestConfig): Promise<T>
@@ -69,14 +101,14 @@ instance.interceptors.response.use(
     }
 
     if (typeof responseData === 'string' && responseData.includes('<!DOCTYPE')) {
-      return Promise.reject(new Error('API 返回了 HTML 页面，请检查后端路由配置'))
+      return Promise.reject(toApiError('API 返回了 HTML 页面，请检查后端路由配置', response))
     }
 
     if (responseData && typeof responseData === 'object' && 'success' in responseData) {
       if (responseData.success) {
         return responseData
       }
-      return Promise.reject(new Error(responseData.error || responseData.message || '请求失败'))
+      return Promise.reject(toApiError(responseData.error || responseData.message || '请求失败', response))
     }
 
     if (responseData && typeof responseData === 'object' && 'code' in responseData) {
@@ -87,7 +119,7 @@ instance.interceptors.response.use(
       if (code === 401) {
         handleUnauthorized()
       }
-      return Promise.reject(new Error(msg || '请求失败'))
+      return Promise.reject(toApiError(msg || '请求失败', response))
     }
 
     return responseData
@@ -95,10 +127,10 @@ instance.interceptors.response.use(
   error => {
     if (error.response?.status === 401) {
       handleUnauthorized()
-      return Promise.reject(new Error(getErrorMessage(error)))
+      return Promise.reject(toApiError(getErrorMessage(error), error.response, error))
     }
     if (error.config?.suppressErrorToast) {
-      return Promise.reject(new Error(getErrorMessage(error)))
+      return Promise.reject(toApiError(getErrorMessage(error), error.response, error))
     }
     if (error.response) {
       const { status, data } = error.response
@@ -118,7 +150,7 @@ instance.interceptors.response.use(
       message.error('请求配置错误')
     }
 
-    return Promise.reject(new Error(getErrorMessage(error)))
+    return Promise.reject(toApiError(getErrorMessage(error), error.response, error))
   }
 )
 

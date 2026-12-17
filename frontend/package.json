@@ -1,12 +1,12 @@
 {
   "name": "terraria-panel-v2",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "type": "module",
   "private": true,
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "test:contracts": "node --test ./test/contracts/router-contract.test.mjs ./test/contracts/dashboard-resource.test.mjs ./test/contracts/steamcmd-status.test.mjs ./test/contracts/install-version.test.mjs",
+    "test:contracts": "node --test ./test/contracts/router-contract.test.mjs ./test/contracts/dashboard-resource.test.mjs ./test/contracts/steamcmd-status.test.mjs ./test/contracts/install-version.test.mjs ./test/contracts/workshop-api-key.test.mjs ./test/contracts/mod-upload.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

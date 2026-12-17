@@ -132,7 +132,7 @@ curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh &
 直接指定版本并自动下载、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机健康检查后返回成功：
 
 ```bash
-rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.3
+rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.4
 ```
 
 > [!TIP]
@@ -147,7 +147,7 @@ bash ./tr.sh --init --check --port 8800 --steamcmd-deps
 bash ./tr.sh --init --port 8800 --steamcmd-deps
 ```
 
-`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.3`。
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.4`。
 
 ### Debian 12
 
@@ -164,10 +164,39 @@ Linux 上，SteamCMD 初始化自更新会先使用 Valve 的 Akamai 更新源�
 [6]  更新脚本          [7]  查看状态
 [8]  查看日志          [9]  修改端口
 [10] 卸载面板          [11] 退出
+[12] 切换 GitHub 镜像   [13] 切换更新通道
+[14] 设置 Steam API Key
 ```
 
 > [!NOTE]
 > 脚本每次启动会自动检测自身与面板是否有新版本，有更新时会给出醒目提示。
+
+### 创意工坊搜索：Steam Web API Key（可选）
+
+面板不内置、也不提供共享的 Steam Web API Key（v1.5.2 起）。「创意工坊」页的在线搜索是可选功能，使用你自己的 `STEAM_API_KEY`。不想申请密钥也能安装模组：在创意工坊页的「按工坊 ID 安装」中填入工坊 ID 或 steamcommunity.com 链接，模组会通过 SteamCMD 匿名下载，不需要密钥。未配置密钥时，创意工坊页会显示这些说明和申请步骤。
+
+申请前请注意：
+
+- **密钥免费，但受限账号不能申请**：Steam 账号需在 Steam 商店累计消费至少 5 美元，否则属于受限账号，无法申请 Web API Key。
+- **建议用小号申请**：Web API Key 能读取该账号的交易报价，泄露的密钥常被用于交易诈骗。
+
+配置步骤：
+
+1. 登录 Steam 后在 <https://steamcommunity.com/dev/apikey> 申请密钥（32 位十六进制字符）。
+2. 任选一种方式保存密钥：
+   - **脚本菜单（推荐）**：运行 `tr.sh`，选择 **`[14] 设置 Steam API Key`**。输入内容不会显示，格式会先校验。密钥保存到 `/opt/tr-panel/.env`（权限 `600`），然后重启面板并做健康检查。重启面板会停止所有运行中的房间（包括插件服和进行中的模组下载），面板重启后也不会自动启动它们，所以检测到这类进程（或无法确认）时，`[14]` 会先询问是否立即重启，默认不重启。选择不重启时密钥照样保存，下次重启面板后生效。菜单中没有 `[14]` 时，先选择 `[6] 更新脚本`。
+   - **手动配置**：在 `/opt/tr-panel/.env` 中写入一行（下面是示例假密钥）：
+
+     ```bash
+     STEAM_API_KEY=0123456789ABCDEF0123456789ABCDEF
+     ```
+
+     然后执行 `chmod 600 /opt/tr-panel/.env && systemctl restart tr-panel`。重启同样会停止运行中的房间，请在房间空闲时执行。
+3. 回到创意工坊页，点击「重试搜索」。
+
+- **优先级**：面板从工作目录 `/opt/tr-panel` 读取 `.env`，但不会覆盖进程环境中已有的变量。如果 systemd service 或 drop-in 中设置了 `Environment="STEAM_API_KEY=..."`，以 service 中的值为准。`[0]` 下载并启动、`[5]` 强制更新和 `--install` 会把 service 中的 `STEAM_API_KEY` 迁移到 `.env`；`[14]` 保存或清除密钥时会移除 service 中的该行，并在 drop-in 等外部来源仍覆盖 `.env` 时给出警告。
+- **更新与卸载**：`[4] 更新面板` 不会改动 `.env` 和 service；重装（`[0]`、`[5]`、`--install`）除上述迁移外不会改动 `.env`，更新失败回滚时 `.env` 中的密钥同样保留。`[10] 卸载面板` 会删除整个安装目录，包括 `.env`。
+- **安全**：不要把密钥提交到仓库、贴到聊天或截图里。密钥泄露后，请在上述 Steam 页面撤销并重新申请，再用 `[14]` 更新。
 
 ---
 
@@ -317,7 +346,7 @@ location /__downloads/data/ {
 先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本，再执行：
 
 ```powershell
-$version = 'v1.5.3'
+$version = 'v1.5.4'
 .\tools\build-release.ps1 -Version $version -PrepareFrontend
 git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
 git commit -m "release: $version"

@@ -1268,6 +1268,7 @@ func seedRoomDeletionCrashFixture(t *testing.T) (string, int, map[string][]byte)
 		filepath.Join(roomDir, "Worlds", "world.wld"): []byte("durable-world\x00\x01"),
 		configPaths[0]:                                []byte("password=one\n"),
 		configPaths[1]:                                []byte("password=two\n"),
+		configPaths[2]:                                []byte("password=three\n"),
 	}
 	for path, content := range artifacts {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

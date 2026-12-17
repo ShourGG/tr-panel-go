@@ -147,6 +147,9 @@ func TestDeleteRoomRemovesPrivateArtifactsForAllServerTypes(t *testing.T) {
 			if serverType == "tshock" {
 				configPath = filepath.Join(config.DataDir, "configs", fmt.Sprintf("room-%d-tshock.properties", room.ID))
 			}
+			if serverType == "tmodloader" {
+				configPath = filepath.Join(config.DataDir, "configs", fmt.Sprintf("room-%d-tmodloader.txt", room.ID))
+			}
 			if err := os.MkdirAll(filepath.Dir(configPath), 0755); err != nil {
 				t.Fatalf("create config directory: %v", err)
 			}

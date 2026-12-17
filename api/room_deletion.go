@@ -851,6 +851,7 @@ func generatedRoomConfigPaths(roomID int) []string {
 	return []string{
 		filepath.Join(configDir, fmt.Sprintf("room-%d-config.txt", roomID)),
 		filepath.Join(configDir, fmt.Sprintf("room-%d-tshock.properties", roomID)),
+		tModLoaderRoomConfigPath(roomID),
 	}
 }
 
@@ -1405,6 +1406,7 @@ func validateRoomDeletionArtifacts(roomID int, quarantine string, artifacts []ro
 		"room-directory":     1,
 		"generated-config-1": 2,
 		"generated-config-2": 3,
+		"generated-config-3": 4,
 	}
 	for index, artifact := range artifacts {
 		expectedOriginal, ok := allowed[artifact.Kind]

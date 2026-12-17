@@ -31,6 +31,14 @@
   </Teleport>
 </template>
 
+<script lang="ts">
+// Shared by every Dialog instance. Each open dialog listens for Escape on window, so
+// with nested dialogs (a confirm or the mod upload modal over the profile editor) one
+// key press would close all of them and discard the outer dialog's unsaved edits.
+// Only the most recently opened dialog handles Escape.
+const openDialogs: symbol[] = []
+</script>
+
 <script setup lang="ts">
 import { watch, onMounted, onUnmounted } from 'vue'
 
@@ -54,8 +62,20 @@ const close = () => {
   emit('close')
 }
 
+const dialogId = Symbol('dialog')
+
+const trackOpen = (open: boolean) => {
+  const index = openDialogs.indexOf(dialogId)
+  if (index !== -1) {
+    openDialogs.splice(index, 1)
+  }
+  if (open) {
+    openDialogs.push(dialogId)
+  }
+}
+
 const handleKeydown = (event: KeyboardEvent) => {
-  if (event.key === 'Escape' && props.modelValue) {
+  if (event.key === 'Escape' && props.modelValue && openDialogs[openDialogs.length - 1] === dialogId) {
     event.preventDefault()
     close()
   }
@@ -63,6 +83,7 @@ const handleKeydown = (event: KeyboardEvent) => {
 
 // Lock body scroll when modal is open
 watch(() => props.modelValue, (val) => {
+  trackOpen(val)
   if (val) {
     document.body.style.overflow = 'hidden'
   } else {
@@ -73,12 +94,14 @@ watch(() => props.modelValue, (val) => {
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
   if (props.modelValue) {
+    trackOpen(true)
     document.body.style.overflow = 'hidden'
   }
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  trackOpen(false)
   document.body.style.overflow = ''
 })
 </script>

@@ -1,5 +1,6 @@
 <template>
-  <div class="fixed top-4 left-1/2 -translate-x-1/2 z-[100] flex max-h-screen w-full flex-col-reverse p-4 sm:top-auto sm:bottom-4 sm:right-4 sm:left-auto sm:translate-x-0 sm:flex-col md:max-w-[420px] pointer-events-none gap-2">
+  <div class="fixed top-4 left-1/2 -translate-x-1/2 z-[10000] flex max-h-screen w-full flex-col-reverse p-4 sm:top-auto sm:bottom-4 sm:right-4 sm:left-auto sm:translate-x-0 sm:flex-col md:max-w-[420px] pointer-events-none gap-2">
+    <!-- z-[10000] keeps toasts above Dialog (z-[9999]) and its blurred overlay. -->
     <TransitionGroup 
       name="toast" 
       tag="div" 

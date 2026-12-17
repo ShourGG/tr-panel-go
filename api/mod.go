@@ -89,6 +89,33 @@ var (
 	}
 )
 
+// Stable machine-readable codes for Steam Web API key problems. The frontend
+// keys its persistent setup notice on these values, so do not rename them.
+const (
+	workshopErrorCodeAPIKeyMissing = "STEAM_API_KEY_MISSING"
+	workshopErrorCodeAPIKeyInvalid = "STEAM_API_KEY_INVALID"
+)
+
+// Key errors never include the request URL or the key itself; the setup link
+// lives only in the frontend notice. The panel never ships a shared key:
+// Workshop search is optional and uses the player's own key, while installing
+// by Workshop ID (SteamCMD anonymous download) needs no key at all.
+var (
+	errSteamAPIKeyMissing = errors.New("创意工坊在线搜索需要你自己的 Steam Web API Key（STEAM_API_KEY，可选）；不配置密钥也可以按工坊 ID 安装模组（SteamCMD 匿名下载）。如需搜索，请通过 tr.sh 菜单 [14] 或面板安装目录下的 .env 设置后重启面板")
+	errSteamAPIKeyInvalid = errors.New("Steam 拒绝了当前的 Steam Web API Key，请确认 STEAM_API_KEY 正确且未被吊销，更新后重启面板")
+)
+
+func steamWorkshopAPIKeyErrorCode(err error) string {
+	switch {
+	case errors.Is(err, errSteamAPIKeyMissing):
+		return workshopErrorCodeAPIKeyMissing
+	case errors.Is(err, errSteamAPIKeyInvalid):
+		return workshopErrorCodeAPIKeyInvalid
+	default:
+		return ""
+	}
+}
+
 func workshopCacheDir() string {
 	return filepath.Join(config.DataDir, "cache", "workshop")
 }
@@ -815,6 +842,11 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 				status := resp.StatusCode
 				_ = resp.Body.Close()
 				cancel()
+				if status == http.StatusUnauthorized || status == http.StatusForbidden {
+					// Steam answers 403 for a missing, malformed or revoked key;
+					// retrying cannot help, and the request URL holds the key.
+					return steamWorkshopQueryResponse{}, fmt.Errorf("%w（Steam 返回 HTTP %d）", errSteamAPIKeyInvalid, status)
+				}
 				lastErr = fmt.Errorf("Steam Workshop API 返回 HTTP %d", status)
 				if status != http.StatusTooManyRequests && status < http.StatusInternalServerError {
 					return steamWorkshopQueryResponse{}, lastErr
@@ -873,7 +905,7 @@ func classifySteamWorkshopRequestError(err error) error {
 
 func buildSteamWorkshopQueryURL(apiKey, queryType string, apiPage, apiPageSize int, query string) (string, error) {
 	if strings.TrimSpace(apiKey) == "" {
-		return "", fmt.Errorf("未配置 Steam Workshop API key，请设置 STEAM_API_KEY")
+		return "", errSteamAPIKeyMissing
 	}
 	params := url.Values{}
 	params.Set("key", strings.TrimSpace(apiKey))
@@ -1172,6 +1204,17 @@ func SearchWorkshopMods(c *gin.Context) {
 
 func respondWorkshopSearchFailure(c *gin.Context, cacheKey string, requestErr error) {
 	if errors.Is(c.Request.Context().Err(), context.Canceled) {
+		return
+	}
+	// A missing or rejected key is a configuration error, not an outage: stale
+	// cache (possibly left over from older releases with a built-in key) would
+	// hide it, so always report it with its stable code.
+	if code := steamWorkshopAPIKeyErrorCode(requestErr); code != "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    code,
+			"error":   requestErr.Error(),
+		})
 		return
 	}
 	if cached, cachedAt, ok := getWorkshopStaleCache(cacheKey); ok {
@@ -1813,18 +1856,22 @@ func UploadMod(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("未找到文件"))
 		return
 	}
-	if !strings.HasSuffix(file.Filename, ".tmod") {
+	// The upload modal accepts the extension in any case; compare the same way.
+	extension := filepath.Ext(file.Filename)
+	if !strings.EqualFold(extension, ".tmod") {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("只能上传 .tmod 文件"))
 		return
 	}
+	// The mod library listing and room profiles only match the lowercase
+	// extension, so store "Foo.TMOD" as "Foo.tmod".
+	modName := strings.TrimSuffix(file.Filename, extension)
 	modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
 	os.MkdirAll(modDir, 0755)
-	destPath := filepath.Join(modDir, file.Filename)
+	destPath := filepath.Join(modDir, modName+".tmod")
 	if err := c.SaveUploadedFile(file, destPath); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存文件失败"))
 		return
 	}
-	modName := strings.TrimSuffix(file.Filename, ".tmod")
 	enableModByName(modName)
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
 		"message": "MOD 上传成功",

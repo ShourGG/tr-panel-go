@@ -160,6 +160,7 @@ func TestManagedRoomMutationIDRecognizesEveryDeleteOwnedArtifact(t *testing.T) {
 		{name: "room log", path: filepath.Join(dataDir, "logs", "room-12.log"), roomID: 12, owned: true},
 		{name: "vanilla config", path: filepath.Join(dataDir, "configs", "room-12-config.txt"), roomID: 12, owned: true},
 		{name: "tshock config", path: filepath.Join(dataDir, "configs", "room-12-tshock.properties"), roomID: 12, owned: true},
+		{name: "tmodloader config", path: filepath.Join(dataDir, "configs", "room-12-tmodloader.txt"), roomID: 12, owned: true},
 		{name: "shared path", path: filepath.Join(dataDir, "shared-worlds", "world.wld")},
 		{name: "invalid room zero", path: filepath.Join(dataDir, "rooms", "room-0", "world.wld")},
 		{name: "quarantine root", path: filepath.Join(dataDir, ".delete-quarantine"), wantErr: errDeleteQuarantineMutation},
