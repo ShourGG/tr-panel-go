@@ -92,6 +92,7 @@ func newRoomDeletionAPIFixture(t *testing.T, serverType string) *roomDeletionAPI
 		logPath:  []byte("room-log-exact\n"),
 		paths[0]: []byte("vanilla-password=fixture-password\n"),
 		paths[1]: []byte("tshock-password=fixture-password\n"),
+		paths[2]: []byte("tmodloader-password=fixture-password\n"),
 	}
 	for path, content := range artifacts {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

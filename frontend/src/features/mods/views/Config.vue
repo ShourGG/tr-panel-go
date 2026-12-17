@@ -135,7 +135,15 @@
                 </Button>
               </div>
             </div>
-            
+
+            <!-- Upload result while the editor is open: the guidance stays next to the mod list instead of in an auto-dismissed toast.
+                 The live region stays mounted so text changes are announced; !mt-0 keeps the empty region from adding a gap. -->
+            <div role="status" aria-live="polite" class="!mt-0">
+              <p v-if="uploadNotice" class="mt-3 rounded-md border border-emerald-500/20 bg-emerald-500/10 p-2 text-xs text-emerald-700 dark:text-emerald-400">{{ uploadNotice }}</p>
+            </div>
+            <!-- Upload failure after the upload modal was closed mid-upload while this editor stays open. -->
+            <p v-if="uploadErrorNotice" role="alert" aria-live="assertive" class="whitespace-pre-wrap break-words rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">{{ uploadErrorNotice }}</p>
+
             <div class="h-[300px] border border-border rounded-md overflow-y-auto bg-background/50 custom-scrollbar p-2">
                <div v-if="loadingMods" class="flex items-center justify-center h-full text-muted-foreground">
                  {{ t('common.loading') }}
@@ -222,14 +230,14 @@
       </template>
     </Dialog>
 
-    <ModUploadModal v-model:open="showUploadDialog" @success="handleUploadSuccess" />
+    <ModUploadModal v-model:open="showUploadDialog" @success="handleUploadSuccess" @error="handleUploadError" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { message } from '@/components/ui/toast'
 import { confirmDialog } from '@/components/ui/confirm'
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { 
   Package, Plus, Upload, Edit, Copy, Trash2, Library, CheckSquare, RefreshCw, Check, X 
@@ -242,6 +250,7 @@ import {
   getModsLibrary,
   deleteMod
 } from '@/api/modConfig'
+import { modUploadSuccessMessage } from '@/features/mods/utils/modUpload'
 
 import Card from '@/components/ui/card/Card.vue'
 import CardHeader from '@/components/ui/card/CardHeader.vue'
@@ -260,6 +269,8 @@ const loadingMods = ref(false)
 const saving = ref(false)
 const showCreateDialog = ref(false)
 const showUploadDialog = ref(false)
+const uploadNoticeMod = ref('')
+const uploadErrorNotice = ref('')
 const profiles = ref<any[]>([])
 const modsLibrary = ref<any[]>([])
 const editingProfile = ref<any>(null)
@@ -315,12 +326,40 @@ const handleCreateNew = () => {
   formData.name = ''
   formData.description = ''
   formData.mods = []
+  uploadNoticeMod.value = ''
+  uploadErrorNotice.value = ''
   showCreateDialog.value = true
   loadModsLibrary()
 }
 
-const handleUploadSuccess = async () => {
+// Derived from the current selection, so the editor notice stays accurate when
+// the uploaded mod was already ticked (re-upload) or is ticked afterwards.
+const uploadNotice = computed(() => uploadNoticeMod.value
+  ? modUploadSuccessMessage('profileEditor', uploadNoticeMod.value, t, { alreadySelected: isModSelected(uploadNoticeMod.value) })
+  : '')
+
+const handleUploadSuccess = async ({ name }: { name: string }) => {
+  if (showCreateDialog.value) {
+    // Keep the result next to the mod list of the still-open profile editor.
+    uploadErrorNotice.value = ''
+    uploadNoticeMod.value = name
+  } else {
+    message.success(modUploadSuccessMessage('library', name, t), 6000)
+  }
   await loadModsLibrary()
+}
+
+// The upload modal reports failures inline while it is open; this only runs when it
+// was closed mid-upload, so the latest upload result replaces the editor notice.
+const handleUploadError = ({ fileName, message: reason }: { fileName: string; message: string }) => {
+  const text = t('mods.uploadFailedNamed', { name: fileName, reason })
+  if (showCreateDialog.value) {
+    // Keep the result next to the mod list of the still-open profile editor.
+    uploadNoticeMod.value = ''
+    uploadErrorNotice.value = text
+  } else {
+    message.error(text)
+  }
 }
 
 const handleEdit = (profile: any) => {
@@ -328,6 +367,8 @@ const handleEdit = (profile: any) => {
   formData.name = profile.name
   formData.description = profile.description || ''
   formData.mods = [...(profile.mods || [])]
+  uploadNoticeMod.value = ''
+  uploadErrorNotice.value = ''
   showCreateDialog.value = true
   loadModsLibrary()
 }
@@ -337,6 +378,8 @@ const handleClone = (profile: any) => {
   formData.name = profile.name + ' (Copy)'
   formData.description = profile.description || ''
   formData.mods = [...(profile.mods || [])]
+  uploadNoticeMod.value = ''
+  uploadErrorNotice.value = ''
   showCreateDialog.value = true
   loadModsLibrary()
 }

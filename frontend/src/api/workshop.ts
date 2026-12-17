@@ -15,7 +15,10 @@ export function queryMods(params: {
       pageSize: params.pageSize,
       sortBy: params.sortBy
     },
-    timeout: 30000
+    timeout: 30000,
+    // Workshop.vue owns the search error UI: a persistent notice for Steam API
+    // key problems, otherwise a single toast.
+    suppressErrorToast: true
   })
 }
 export function getDownloadingMods() {

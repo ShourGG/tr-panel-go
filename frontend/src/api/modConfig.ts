@@ -53,9 +53,11 @@ export function downloadMod(data: {
     data: {
       workshopId: data.workshopId,
       name: data.title,
-      previewUrl: data.previewUrl || '' 
+      previewUrl: data.previewUrl || ''
     },
-    timeout: 300000 
+    timeout: 300000,
+    // The Workshop page (the only caller) shows exactly one toast per failure.
+    suppressErrorToast: true
   })
 }
 export function deleteMod(modName: string) {
@@ -70,6 +72,8 @@ export function uploadMod(file: File, onUploadProgress?: (event: AxiosProgressEv
   formData.append('file', file)
   return api.post('/mods/upload', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
-    onUploadProgress
+    onUploadProgress,
+    // ModUploadModal shows failures inline; a global toast would only duplicate them.
+    suppressErrorToast: true
   })
 }

@@ -24,6 +24,7 @@ func TestRemoveGeneratedRoomConfigs(t *testing.T) {
 	generatedPaths := []string{
 		filepath.Join(configDir, "room-42-config.txt"),
 		filepath.Join(configDir, "room-42-tshock.properties"),
+		filepath.Join(configDir, "room-42-tmodloader.txt"),
 	}
 	for _, path := range generatedPaths {
 		if err := os.WriteFile(path, []byte("generated"), 0644); err != nil {

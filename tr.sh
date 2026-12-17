@@ -654,7 +654,7 @@ rollback_install() {
     fi
     rm -f "$INSTALL_DIR/tr-panel.new" "$INSTALL_DIR/tr-panel.new.sha256"
     if [ -n "$BACKUP_SERVICE" ] && [ -f "$BACKUP_SERVICE" ]; then
-        cp -f "$BACKUP_SERVICE" "/etc/systemd/system/${SERVICE_NAME}.service"
+        cp -f "$BACKUP_SERVICE" "$(service_unit_file)"
         restored_port=$(get_service_port "$BACKUP_SERVICE")
     fi
     systemctl daemon-reload 2>/dev/null || true
@@ -667,7 +667,7 @@ rollback_install() {
     fi
     if [ -z "$BACKUP_SERVICE" ] || [ -z "$restored_port" ]; then
         systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
-        rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+        rm -f "$(service_unit_file)"
         systemctl daemon-reload 2>/dev/null || true
         cd / 2>/dev/null || true
         rmdir "$INSTALL_DIR/rollback" "$INSTALL_DIR" 2>/dev/null || true
@@ -758,6 +758,7 @@ show_menu() {
     local mirror_name=$(echo "${MIRRORS[$MIRROR_IDX]}" | cut -d'|' -f1)
     echo -e "[12]: 切换 GitHub 镜像 (当前: ${GREEN}${mirror_name}${NC})"
     echo -e "[13]: 切换更新通道 (当前: ${GREEN}${UPDATE_CHANNEL}${NC})"
+    echo "[14]: 设置 Steam API Key (Set Steam Web API key)"
     echo "[11]: 退出脚本 (Exit)"
     echo "————————————————————————————————————————"
     echo ""
@@ -765,6 +766,7 @@ show_menu() {
 
 # 下载并启动
 install_service() {
+    local unit_file
     check_root
     validate_port
     check_install_requirements || return 1
@@ -794,6 +796,15 @@ install_service() {
         exit 1
     fi
 
+    # 新 service 不再写入 STEAM_API_KEY：在替换任何文件之前，先把旧 service 中手动添加的
+    # 密钥迁移到 .env（面板各版本都会从工作目录读取 .env）。失败时不做任何替换，以免丢失密钥。
+    unit_file=$(service_unit_file)
+    if ! migrate_service_steam_api_key "$unit_file" "$(steam_api_key_env_file)"; then
+        rm -f tr-panel.new tr-panel.new.sha256
+        echo -e "${RED}错误: 无法把 service 中的 STEAM_API_KEY 迁移到 $(steam_api_key_env_file)，当前安装未被修改${NC}"
+        exit 1
+    fi
+
     echo -e "${GREEN}[3/6] 备份旧二进制并原子替换...${NC}"
     if [ -f tr-panel ]; then
         BACKUP_BINARY="$INSTALL_DIR/rollback/tr-panel.$(date +%Y%m%d_%H%M%S).bak"
@@ -801,9 +812,11 @@ install_service() {
     else
         BACKUP_BINARY=""
     fi
-    if [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
+    if [ -f "$unit_file" ]; then
         BACKUP_SERVICE="$INSTALL_DIR/rollback/${SERVICE_NAME}.$(date +%Y%m%d_%H%M%S).service.bak"
-        cp -f "/etc/systemd/system/${SERVICE_NAME}.service" "$BACKUP_SERVICE"
+        cp -f "$unit_file" "$BACKUP_SERVICE"
+        # 旧 service 中可能仍有 STEAM_API_KEY 等密钥，备份只允许 root 读取。
+        chmod 600 "$BACKUP_SERVICE"
     else
         BACKUP_SERVICE=""
     fi
@@ -812,13 +825,13 @@ install_service() {
 
     echo -e "${GREEN}[4/6] 创建 systemd 服务...${NC}"
     # 生成随机 JWT_SECRET（若服务文件已存在则复用旧密钥）
-    EXISTING_SECRET=$(grep 'JWT_SECRET=' /etc/systemd/system/${SERVICE_NAME}.service 2>/dev/null | cut -d'"' -f2 | cut -d'=' -f2)
+    EXISTING_SECRET=$(grep 'JWT_SECRET=' "$unit_file" 2>/dev/null | cut -d'"' -f2 | cut -d'=' -f2)
     if [ -n "$EXISTING_SECRET" ]; then
         JWT_SECRET="$EXISTING_SECRET"
     else
         JWT_SECRET=$(openssl rand -hex 32 2>/dev/null || cat /proc/sys/kernel/random/uuid | tr -d '-' | head -c 64)
     fi
-    cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
+    cat > "$unit_file" <<EOF
 [Unit]
 Description=TR Panel Go Service
 After=network.target
@@ -865,6 +878,11 @@ EOF
     if [ -n "$PUBLIC_IP" ]; then
         echo -e "公网访问: ${GREEN}http://${PUBLIC_IP}:${PORT}${NC}"
     fi
+    # 密钥也可能来自 drop-in 等外部来源（优先于 .env），此时不提示。
+    if ! env_file_has_steam_api_key "$(steam_api_key_env_file)" && ! panel_process_has_external_steam_api_key; then
+        echo ""
+        echo -e "${BLUE}提示: 创意工坊在线搜索需要你自己的 Steam Web API Key（可选），可在脚本菜单 [14] 中设置；不配置也能按工坊 ID 安装模组。${NC}"
+    fi
     echo ""
 }
 
@@ -903,8 +921,9 @@ update_panel() {
         return 1
     fi
     apply_version_channel "$VERSION"
-    local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
+    local service_file
     local service_port
+    service_file=$(service_unit_file)
     if [ ! -f "$INSTALL_DIR/tr-panel" ] || [ ! -f "$service_file" ]; then
         echo -e "${RED}错误: 未找到已安装的面板或 service，请先执行安装${NC}"
         return 1
@@ -929,6 +948,8 @@ update_panel() {
     BACKUP_SERVICE="$INSTALL_DIR/rollback/${SERVICE_NAME}.$(date +%Y%m%d_%H%M%S).service.bak"
     cp -f tr-panel "$BACKUP_BINARY"
     cp -f "$service_file" "$BACKUP_SERVICE"
+    # 旧 service 中可能仍有 STEAM_API_KEY 等密钥，备份只允许 root 读取。
+    chmod 600 "$BACKUP_SERVICE"
     chmod +x tr-panel.new
 
     if ! systemctl stop "$SERVICE_NAME"; then
@@ -1026,6 +1047,326 @@ change_port() {
     
     PORT=$NEW_PORT
 }
+# ────────── Steam Web API Key（创意工坊搜索） ──────────
+# 密钥保存在 $INSTALL_DIR/.env，由面板通过 godotenv 从工作目录读取
+# （每个由本脚本生成的 service 都设置了 WorkingDirectory=$INSTALL_DIR）。
+# 不使用 systemd 的 EnvironmentFile=：它会覆盖 Environment=，若 .env 由
+# .env.example 复制而来，会悄悄替换 service 中的 PORT 和 JWT_SECRET。
+# godotenv 不覆盖进程环境中已存在的变量（空值也不覆盖），所以 service 或
+# drop-in 中的 Environment="STEAM_API_KEY=..." 优先于 .env：重装时会迁移它，
+# 菜单 [14] 会删除它（只删除单独设置 STEAM_API_KEY 的行；与其他变量写在同一行等
+# 无法识别的设置只提示、不修改，以免删掉同一行的其他变量），并在重启后检查是否仍有外部来源覆盖 .env。
+# 这些函数可能经由 `|| true` 或 `if !` 调用，此时 set -e 不生效，因此每一步都显式检查。
+# 任何输出都不包含密钥本身。
+
+steam_api_key_env_file() {
+    printf '%s/.env' "$INSTALL_DIR"
+}
+
+service_unit_file() {
+    printf '/etc/systemd/system/%s.service' "$SERVICE_NAME"
+}
+
+validate_steam_api_key() {
+    [[ "${1:-}" =~ ^[0-9A-Fa-f]{32}$ ]]
+}
+
+# .env 中是否有非空的 STEAM_API_KEY（支持 export 前缀和引号）。
+# .env 按字节处理（LC_ALL=C grep -a），见 write_env_steam_api_key。
+env_file_has_steam_api_key() {
+    local env_file="$1"
+    [ -f "$env_file" ] || return 1
+    LC_ALL=C grep -aEq "^[[:space:]]*(export[[:space:]]+)?STEAM_API_KEY[[:space:]]*=[[:space:]]*[\"']?[^[:space:]\"'#]" "$env_file"
+}
+
+# 原子替换 .env 中的 STEAM_API_KEY，保留其他所有行；KEY 为空表示清除。文件权限 600。
+write_env_steam_api_key() {
+    local env_file="$1" key="${2:-}"
+    local env_dir tmp rc=0
+    if [ -n "$key" ] && [[ "$key" == *[[:space:]]* ]]; then
+        return 1
+    fi
+    if [ -z "$key" ] && [ ! -e "$env_file" ]; then
+        return 0
+    fi
+    env_dir=$(dirname "$env_file")
+    mkdir -p "$env_dir" || return 1
+    # mktemp 以 0600 创建临时文件，写入密钥前不存在其他用户可读的窗口。
+    tmp=$(mktemp "$env_dir/.env.XXXXXX") || return 1
+    if [ -f "$env_file" ]; then
+        # 按字节过滤：在 UTF-8 locale 下，GNU grep 会把含非 UTF-8 字节（如 GBK 注释）或 NUL 的
+        # 文件当作二进制，悄悄丢掉这些行却仍返回 0；godotenv 按原始字节读取，这些行本来是有效的。
+        LC_ALL=C grep -a -Ev '^[[:space:]]*(export[[:space:]]+)?STEAM_API_KEY[[:space:]]*=' "$env_file" > "$tmp" || rc=$?
+        # grep 没有输出任何行时返回 1（例如文件只有密钥），这不是错误。
+        if [ "$rc" -gt 1 ]; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    if [ -n "$key" ] && ! printf 'STEAM_API_KEY=%s\n' "$key" >> "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! chmod 600 "$tmp" || ! mv -f "$tmp" "$env_file"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# 只设置 STEAM_API_KEY 一个变量的 Environment= 行（值可为空）。systemd 允许 "=" 两侧有空格，
+# 并会去掉词内成对的引号，因此以下写法都等价，都会被识别：
+#   Environment="STEAM_API_KEY=V"   Environment='STEAM_API_KEY=V'   Environment=STEAM_API_KEY=V
+#   Environment=STEAM_API_KEY="V"   Environment=STEAM_API_KEY='V'   Environment = "STEAM_API_KEY=V"
+# 只有这种行可以整行迁移或删除；同一行中还有其他变量时，删除整行会丢失那些变量。
+STEAM_API_KEY_UNIT_VALUE_RE="[^\"'[:space:]]*"
+STEAM_API_KEY_UNIT_LINE_RE="^[[:space:]]*Environment[[:space:]]*=[[:space:]]*(\"STEAM_API_KEY=${STEAM_API_KEY_UNIT_VALUE_RE}\"|'STEAM_API_KEY=${STEAM_API_KEY_UNIT_VALUE_RE}'|STEAM_API_KEY=(\"${STEAM_API_KEY_UNIT_VALUE_RE}\"|'${STEAM_API_KEY_UNIT_VALUE_RE}'|${STEAM_API_KEY_UNIT_VALUE_RE}))[[:space:]]*\$"
+
+# 输出 service 文件中单变量 STEAM_API_KEY 行的值（取最后一个非空值）。
+# 只解析上面那种单变量行：这种行的值里没有引号和空白，去掉所有引号和空白后即为
+# Environment=STEAM_API_KEY=V。
+service_unit_steam_api_key() {
+    local unit_file="$1"
+    [ -f "$unit_file" ] || return 0
+    sed -n -E "/${STEAM_API_KEY_UNIT_LINE_RE}/{s/[\"'[:space:]]//g;s/^Environment=STEAM_API_KEY=//;/./p;}" "$unit_file" | tail -n 1
+}
+
+# service 中是否有无法安全自动修改的 STEAM_API_KEY 设置，例如
+# Environment="STEAM_API_KEY=..." "TZ=Asia/Shanghai"。只做匹配，不输出值。
+service_unit_has_unmanaged_steam_api_key() {
+    local unit_file="$1"
+    [ -f "$unit_file" ] || return 1
+    grep -E '^[[:space:]]*Environment[[:space:]]*=(.*[^A-Za-z0-9_])?STEAM_API_KEY=' "$unit_file" | grep -Evq "$STEAM_API_KEY_UNIT_LINE_RE"
+}
+
+# 输出 service 中所有 Environment= 行里 STEAM_API_KEY 的值（按出现顺序取最后一个非空值），
+# 包括与其他变量写在同一行的设置，例如 Environment="JWT_SECRET=..." "STEAM_API_KEY=V"。
+# 只供重装使用：service 随后会被整体重写，所以只取值、不修改这些行；菜单 [14] 不修改 service
+# 的其余部分，仍只用 service_unit_steam_api_key。xargs 按 shell 的引号规则拆词，与 systemd
+# 拆分 Environment= 的方式一致（相邻的引号部分合并为一个词，引号内的空格不拆分）；
+# 引号不配对的行 systemd 会忽略，这里也跳过。值中不能有空白和引号（合法的密钥不含这些字符）。
+service_unit_steam_api_key_any_line() {
+    local unit_file="$1" line words word value="" key=""
+    [ -f "$unit_file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*Environment[[:space:]]*=(.*)$ ]] || continue
+        words=$(printf '%s\n' "${BASH_REMATCH[1]}" | xargs -n 1 printf '%s\n' 2>/dev/null) || continue
+        while IFS= read -r word; do
+            case "$word" in
+                STEAM_API_KEY=*) value="${word#STEAM_API_KEY=}" ;;
+                *) continue ;;
+            esac
+            if [[ "$value" =~ ^[^[:space:]\"\']+$ ]]; then
+                key="$value"
+            fi
+        done <<< "$words"
+    done < "$unit_file"
+    if [ -n "$key" ]; then
+        printf '%s\n' "$key"
+    fi
+}
+
+# 只删除单变量的 STEAM_API_KEY 行；其他行（包括与其他变量同行的设置）保持原样。
+remove_service_unit_steam_api_key() {
+    local unit_file="$1"
+    [ -f "$unit_file" ] || return 0
+    grep -Eq "$STEAM_API_KEY_UNIT_LINE_RE" "$unit_file" || return 0
+    sed -i -E "/${STEAM_API_KEY_UNIT_LINE_RE}/d" "$unit_file"
+}
+
+# 重装时把 service 中的 STEAM_API_KEY 迁移到 .env。service 中的值是运行时实际生效的值，
+# 所以它会替换 .env 中不同的旧值。service 随后会被整体重写，所以与其他变量写在同一行的
+# 密钥也一并迁移（那些行留给重写处理，这里只删除单变量行）。先写 .env，成功后才删除
+# service 中的行，任何一步失败都不会让密钥同时从两处消失。
+migrate_service_steam_api_key() {
+    local unit_file="$1" env_file="$2" unit_key
+    unit_key=$(service_unit_steam_api_key_any_line "$unit_file")
+    if [ -z "$unit_key" ]; then
+        # 仍有取不出值的设置（例如引号不配对）：只提示，不输出值。重写 service 后它不再生效。
+        if service_unit_has_unmanaged_steam_api_key "$unit_file"; then
+            echo -e "${YELLOW}警告: ${unit_file} 中有无法识别格式的 STEAM_API_KEY 设置，无法自动迁移，重写 service 后将不再生效。旧 service 会备份到 ${INSTALL_DIR}/rollback/（权限 600）；如需在线搜索，请之后在菜单 [14] 中重新设置${NC}" >&2
+        fi
+        return 0
+    fi
+    write_env_steam_api_key "$env_file" "$unit_key" || return 1
+    unit_key=""
+    remove_service_unit_steam_api_key "$unit_file"
+}
+
+# /proc/<pid>/environ 只包含进程启动时的环境；面板通过 godotenv 读取的 .env 不会出现在其中。
+# 因此在这里找到 STEAM_API_KEY，说明有外部来源（service 文件、drop-in、EnvironmentFile=、
+# systemd 全局环境）覆盖 .env。
+# 只做匹配，不输出值。
+panel_process_has_external_steam_api_key() {
+    local main_pid
+    main_pid=$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)
+    [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [ -r "/proc/$main_pid/environ" ] || return 1
+    tr '\0' '\n' < "/proc/$main_pid/environ" | grep -q '^STEAM_API_KEY='
+}
+
+# 游戏房间、插件服、SteamCMD 下载等都是面板用 exec.Command 直接启动的子进程，与面板在同一个
+# systemd cgroup 中。本脚本生成的 service 没有设置 KillMode=，即默认的 control-group：
+# systemctl restart/stop 会终止该 cgroup 中的所有进程。面板启动时不会接管旧进程，也不会自动启动房间。
+PANEL_CGROUP_FS_ROOT="/sys/fs/cgroup"
+
+# 输出面板 service 的 cgroup 中除主进程外的进程数，即重启面板时会被一并停止的进程数。
+# 面板未运行时输出 0；无法读取 cgroup 时不输出任何内容，调用方按“可能有”处理。
+panel_service_child_process_count() {
+    local main_pid cgroup procs_file pid count=0
+    main_pid=$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)
+    if ! [[ "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo 0
+        return 0
+    fi
+    cgroup=$(systemctl show -p ControlGroup --value "$SERVICE_NAME" 2>/dev/null || true)
+    [[ "$cgroup" == /* ]] || return 0
+    # 依次尝试 cgroup v2、hybrid 的 unified 层级和 v1 的 systemd 层级。
+    for procs_file in "$PANEL_CGROUP_FS_ROOT$cgroup/cgroup.procs" \
+        "$PANEL_CGROUP_FS_ROOT/unified$cgroup/cgroup.procs" \
+        "$PANEL_CGROUP_FS_ROOT/systemd$cgroup/cgroup.procs"; do
+        [ -r "$procs_file" ] || continue
+        while read -r pid; do
+            if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$main_pid" ]; then
+                count=$((count + 1))
+            fi
+        done < "$procs_file"
+        echo "$count"
+        return 0
+    done
+}
+
+# 重启会停止面板启动的所有进程。检测到这类进程或无法确认时先询问，默认不重启；返回 0 表示可以重启。
+confirm_panel_restart_with_running_rooms() {
+    local running confirm=""
+    running=$(panel_service_child_process_count)
+    if [ "$running" = 0 ]; then
+        return 0
+    fi
+    if [ -n "$running" ]; then
+        echo -e "${YELLOW}注意: 面板当前有 ${running} 个由它启动的进程在运行（游戏房间、插件服或进行中的模组下载等）。重启面板会同时停止它们，在线玩家会断开连接，面板重启后也不会自动启动房间。${NC}"
+    else
+        echo -e "${YELLOW}注意: 无法确认面板是否有运行中的房间。如果有，重启面板会同时停止它们，在线玩家会断开连接，面板重启后也不会自动启动房间。${NC}"
+    fi
+    read -r -p "现在重启面板吗？[y/N]: " confirm || confirm=""
+    case "$confirm" in
+        y|Y|yes|YES|Yes) return 0 ;;
+    esac
+    return 1
+}
+
+restart_panel_after_steam_api_key_change() {
+    local unit_file="$1" health_port
+    if [ ! -f "$unit_file" ]; then
+        echo -e "${YELLOW}面板服务尚未安装，密钥会在安装并启动面板后生效${NC}"
+        return 0
+    fi
+    # 先 daemon-reload：即使暂不重启，下次重启也会用到已移除 STEAM_API_KEY 的 service。
+    systemctl daemon-reload 2>/dev/null || true
+    if ! confirm_panel_restart_with_running_rooms; then
+        echo -e "${YELLOW}面板未重启。已保存的设置会在下次重启面板后生效（例如在房间空闲时选择菜单 [3] 重启服务）。${NC}"
+        return 0
+    fi
+    echo -e "${GREEN}正在重启面板...${NC}"
+    if ! systemctl restart "$SERVICE_NAME"; then
+        echo -e "${RED}错误: 面板重启失败，请查看 journalctl -u ${SERVICE_NAME}${NC}"
+        return 1
+    fi
+    health_port=$(get_service_port "$unit_file")
+    if ! wait_for_service_health 20 "${health_port:-$PORT}"; then
+        echo -e "${RED}错误: 面板重启后健康检查未通过，请查看 journalctl -u ${SERVICE_NAME}${NC}"
+        return 1
+    fi
+    if panel_process_has_external_steam_api_key; then
+        echo -e "${YELLOW}警告: 面板已重启，但其启动环境中仍有 STEAM_API_KEY（来自 service 文件、drop-in、EnvironmentFile= 或 systemd 全局环境），它会覆盖 .env 中的设置。请检查 systemctl cat ${SERVICE_NAME} 和 systemctl show-environment。${NC}"
+        return 0
+    fi
+    echo -e "${GREEN}面板已重启，新配置已生效${NC}"
+}
+
+# 设置或清除 Steam Web API Key
+configure_steam_api_key() {
+    check_root
+    local env_file unit_file choice key="" unit_has_key=0 unit_unmanaged=0
+    env_file=$(steam_api_key_env_file)
+    unit_file=$(service_unit_file)
+    [ -n "$(service_unit_steam_api_key "$unit_file")" ] && unit_has_key=1
+    service_unit_has_unmanaged_steam_api_key "$unit_file" && unit_unmanaged=1
+
+    echo "========== Steam Web API Key（创意工坊搜索，可选） =========="
+    echo "密钥是可选的：只有创意工坊在线搜索需要你自己的密钥；不配置也能按工坊 ID 安装模组（SteamCMD 匿名下载）。"
+    echo "申请免费，但 Steam 受限账号（在 Steam 商店累计消费不足 5 美元）不能申请。"
+    echo "申请地址: https://steamcommunity.com/dev/apikey"
+    echo "保存位置: ${env_file}（权限 600，面板更新/重装不会覆盖）"
+    if env_file_has_steam_api_key "$env_file"; then
+        echo -e "当前状态: ${GREEN}已配置${NC}"
+    elif [ "$unit_has_key" = 1 ]; then
+        echo -e "当前状态: ${GREEN}已配置（在 service 文件中）${NC}"
+    elif [ "$unit_unmanaged" = 1 ]; then
+        echo -e "当前状态: ${YELLOW}service 文件中有 STEAM_API_KEY 设置（无法自动修改）${NC}"
+    else
+        echo -e "当前状态: ${YELLOW}未配置${NC}"
+    fi
+    if [ "$unit_has_key" = 1 ]; then
+        echo -e "${YELLOW}注意: ${unit_file} 中设置了 STEAM_API_KEY，它优先于 .env；保存或清除时会把它从 service 中移除${NC}"
+    fi
+    if [ "$unit_unmanaged" = 1 ]; then
+        echo -e "${YELLOW}注意: ${unit_file} 中有无法识别格式的 STEAM_API_KEY 设置（例如与其他变量写在同一行），它优先于 .env。为避免误删同一行的其他设置，本菜单不会修改这一行；请手动从该行删除 STEAM_API_KEY，然后执行 systemctl daemon-reload 并重启面板${NC}"
+    fi
+    echo ""
+    echo "[1] 设置或替换密钥"
+    echo "[2] 清除密钥"
+    echo "[直接回车] 返回"
+    read -r -p "请选择: " choice || choice=""
+
+    case "$choice" in
+        1)
+            read -r -s -p "请粘贴 32 位 Steam Web API Key（输入内容不会显示）: " key || key=""
+            echo ""
+            key="${key//[[:space:]]/}"
+            if ! validate_steam_api_key "$key"; then
+                unset key
+                echo -e "${RED}错误: 密钥格式无效，应为 32 位十六进制字符（0-9、A-F）。未做任何修改。${NC}"
+                return 0
+            fi
+            if ! write_env_steam_api_key "$env_file" "$key"; then
+                unset key
+                echo -e "${RED}错误: 无法写入 ${env_file}，未做任何修改，面板未重启${NC}"
+                return 1
+            fi
+            unset key
+            echo -e "${GREEN}密钥已保存到 ${env_file}${NC}"
+            ;;
+        2)
+            if ! env_file_has_steam_api_key "$env_file" && [ "$unit_has_key" = 0 ]; then
+                if [ "$unit_unmanaged" = 1 ]; then
+                    echo -e "${YELLOW}.env 中没有密钥，未做任何修改；service 文件中的 STEAM_API_KEY 需要按上面的说明手动移除${NC}"
+                else
+                    echo "当前未配置密钥，无需清除"
+                fi
+                return 0
+            fi
+            if ! write_env_steam_api_key "$env_file" ""; then
+                echo -e "${RED}错误: 无法更新 ${env_file}，未做任何修改，面板未重启${NC}"
+                return 1
+            fi
+            echo -e "${GREEN}已从 ${env_file} 清除密钥${NC}"
+            ;;
+        "")
+            return 0
+            ;;
+        *)
+            echo -e "${RED}无效选择${NC}"
+            return 0
+            ;;
+    esac
+
+    # .env 已写入成功，才移除 service 中优先级更高的旧值。
+    if ! remove_service_unit_steam_api_key "$unit_file"; then
+        echo -e "${RED}错误: 无法从 ${unit_file} 移除 STEAM_API_KEY，它仍会覆盖 .env；面板未重启${NC}"
+        return 1
+    fi
+    restart_panel_after_steam_api_key_change "$unit_file"
+}
 
 # 卸载面板
 uninstall() {
@@ -1041,6 +1382,12 @@ uninstall() {
         echo -e "${GREEN}卸载完成${NC}"
     fi
 }
+
+# 被 source 时（例如 tools/test-tr-steam-api-key.sh）只加载上面的函数，不进入安装流程或菜单。
+# bash tr.sh、curl ... | bash 和 bash <(...) 都会继续执行下面的主流程。
+if [[ "${BASH_SOURCE[0]:-$0}" != "$0" ]]; then
+    return 0
+fi
 
 # 非交互初始化与安装
 if [ "${1:-}" = "--init" ] || [ "${1:-}" = "--install" ] || [ "${TR_PANEL_AUTO_INSTALL:-}" = "1" ]; then
@@ -1124,7 +1471,7 @@ fi
 # 主循环
 while true; do
     show_menu
-    read -p "请输入选择 (Please enter your selection) [0-13]: " choice
+    read -p "请输入选择 (Please enter your selection) [0-14]: " choice
     
     case $choice in
         0)
@@ -1179,6 +1526,10 @@ while true; do
             ;;
         13)
             select_update_channel
+            read -p "按回车键继续..."
+            ;;
+        14)
+            configure_steam_api_key || true
             read -p "按回车键继续..."
             ;;
         *)

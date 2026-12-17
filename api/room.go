@@ -1021,6 +1021,42 @@ func startRoomUnlocked(c *gin.Context, id int) {
 		} else {
 			log.Printf("[INFO] tModLoader 世界不存在，将创建: %s", preparedWorld.WorldPath)
 		}
+		// tModLoader ignores -difficulty/-worldevil; world creation settings,
+		// port, player limit and password are only taken from the -config file,
+		// which LaunchInitializer applies after the equivalent CLI flags.
+		configContent, configErr := buildTModLoaderServerConfig(room, preparedWorld.WorldPath, worldExists)
+		if configErr != nil {
+			log.Printf("[ERROR] 房间 #%d tModLoader 配置无效: %v", room.ID, configErr)
+			c.JSON(http.StatusBadRequest, models.ErrorResponse("房间配置无效: "+configErr.Error()))
+			return
+		}
+		configPath := tModLoaderRoomConfigPath(room.ID)
+		if err := os.MkdirAll(filepath.Dir(configPath), 0755); err != nil {
+			log.Printf("[ERROR] 创建配置目录失败: %v", err)
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置目录失败"))
+			return
+		}
+		// The file carries the room password, so keep it owner-readable only.
+		// os.WriteFile keeps the mode of an existing file, and a file-manager
+		// save or upload republishes this room-owned path as 0644, so tighten
+		// an existing file before the password is written into it.
+		if err := os.Chmod(configPath, 0600); err != nil && !os.IsNotExist(err) {
+			log.Printf("[ERROR] 设置配置文件权限失败: %v", err)
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))
+			return
+		}
+		if err := os.WriteFile(configPath, []byte(configContent), 0600); err != nil {
+			log.Printf("[ERROR] 创建配置文件失败: %v", err)
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))
+			return
+		}
+		if worldExists {
+			log.Printf("[INFO] 世界已存在，直接加载 (autocreate=0): %s", preparedWorld.WorldPath)
+		} else {
+			log.Printf("[INFO] 世界不存在，将自动创建 (autocreate=%s, difficulty=%s)",
+				roomWorldSizeValue(room.WorldSize), roomDifficultyValue(room.Difficulty))
+		}
+		log.Printf("[INFO] tModLoader 配置文件已创建: %s", configPath)
 		command = "dotnet"
 		args = []string{
 			dllPath,
@@ -1043,25 +1079,8 @@ func startRoomUnlocked(c *gin.Context, id int) {
 			os.WriteFile(enabledJsonPath, []byte("[]"), 0644)
 		}
 		args = append(args, "-tmlsavedirectory", tmlSaveDir)
-		args = append(args, "-port", fmt.Sprintf("%d", room.Port))
-		args = append(args, "-maxplayers", fmt.Sprintf("%d", room.MaxPlayers))
 		args = append(args, "-nosteam")
-		worldName := strings.TrimSuffix(filepath.Base(preparedWorld.WorldPath), ".wld")
-		worldPathForParam := preparedWorld.WorldPath
-		args = append(args, "-world", worldPathForParam)
-		if !worldExists {
-			autocreateSize := roomWorldSizeValue(room.WorldSize)
-			args = append(args, "-autocreate", autocreateSize)
-			args = append(args, "-worldname", worldName)
-			args = appendRoomWorldCreationArgs(args, room)
-			log.Printf("[INFO] 世界不存在，将自动创建 (autocreate=%s, worldname=%s)", autocreateSize, worldName)
-		} else {
-			args = append(args, "-autocreate", "0")
-			log.Printf("[INFO] 世界已存在，直接加载 (autocreate=0): %s", worldPathForParam)
-		}
-		if room.Password != "" {
-			args = append(args, "-password", room.Password)
-		}
+		args = append(args, "-config", configPath)
 	case "vanilla":
 		vanillaDir := filepath.Join(config.ServersDir, "vanilla")
 		serverBin, err := findVanillaServerBinary(vanillaDir)

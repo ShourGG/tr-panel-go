@@ -105,7 +105,7 @@ func managedRoomMutationID(target string) (int, bool, error) {
 		roomID, ok := parseManagedRoomArtifact(parts[1], ".log")
 		return roomID, ok, nil
 	case strings.EqualFold(parts[0], "configs") && len(parts) == 2:
-		for _, suffix := range []string{"-config.txt", "-tshock.properties"} {
+		for _, suffix := range []string{"-config.txt", "-tshock.properties", tModLoaderRoomConfigSuffix} {
 			if roomID, ok := parseManagedRoomArtifact(parts[1], suffix); ok {
 				return roomID, true, nil
 			}

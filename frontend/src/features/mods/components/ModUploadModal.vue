@@ -1,5 +1,5 @@
 <template>
-  <Dialog v-model="visible" :title="t('mods.uploadMod')">
+  <Dialog v-model="visible" :title="t('mods.uploadMod')" :close-on-outside="!uploading">
     <div class="py-4">
       <div
         class="border-2 border-dashed rounded-xl p-8 text-center transition-colors cursor-pointer"
@@ -24,7 +24,7 @@
 
           <div v-if="selectedFile" class="text-sm font-medium text-primary">
             {{ t('mods.selectedFile', { name: selectedFile.name, size: formatFileSize(selectedFile.size) }) }}
-            <p class="text-xs text-muted-foreground mt-1">{{ t('mods.uploadAutoEnableHint') }}</p>
+            <p class="text-xs text-muted-foreground mt-1">{{ t('mods.uploadLibraryHint') }}</p>
           </div>
           <div v-else>
             <p class="text-sm font-medium text-foreground">{{ t('mods.dragOrClickUpload') }}</p>
@@ -48,6 +48,14 @@
           :max="100"
         ></progress>
       </div>
+
+      <!-- Inline error: stays next to the upload until the next attempt instead of in an auto-dismissed toast. -->
+      <p
+        v-if="uploadError"
+        role="alert"
+        aria-live="assertive"
+        class="mt-4 whitespace-pre-wrap break-words rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive"
+      >{{ uploadError }}</p>
     </div>
 
     <template #footer>
@@ -60,12 +68,13 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { UploadCloud } from 'lucide-vue-next'
 
-import { message } from '@/components/ui/toast'
 import { uploadMod } from '@/api/modConfig'
+import { message } from '@/components/ui/toast'
+import { modUploadErrorMessage, modUploadSuccessMessage, uploadedModName } from '@/features/mods/utils/modUpload'
 
 import Dialog from '@/components/ui/dialog/Dialog.vue'
 import Button from '@/components/ui/button/Button.vue'
@@ -78,7 +87,11 @@ const props = defineProps<Props>()
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
-  success: []
+  success: [payload: { name: string }]
+  // Only for failures after the modal was closed mid-upload (X / Esc) while the page
+  // is still mounted: the parent knows whether another dialog still covers the page
+  // and picks the error surface.
+  error: [payload: { fileName: string; message: string }]
 }>()
 
 const { t } = useI18n()
@@ -90,9 +103,11 @@ const uploadSent = ref(false)
 const selectedFile = ref<File | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const isDragging = ref(false)
+const uploadError = ref('')
 
 watch(() => props.open, (newVal) => {
   visible.value = newVal
+  uploadError.value = ''
   if (!newVal) {
     selectedFile.value = null
     isDragging.value = false
@@ -101,6 +116,13 @@ watch(() => props.open, (newVal) => {
 
 watch(visible, (newVal) => {
   emit('update:open', newVal)
+})
+
+// The request outlives the Mods page (no KeepAlive, no abort yet). Vue drops emits
+// from unmounted components, so after navigation the result must be toasted here.
+let unmounted = false
+onUnmounted(() => {
+  unmounted = true
 })
 
 const formatFileSize = (bytes: number): string => {
@@ -115,7 +137,7 @@ const formatFileSize = (bytes: number): string => {
 
 const validateFile = (file: File) => {
   if (!file.name.toLowerCase().endsWith('.tmod')) {
-    message.error(t('mods.tmodOnlyError'))
+    uploadError.value = t('mods.tmodOnlyError')
     return false
   }
   return true
@@ -133,6 +155,7 @@ const handleFileChange = (event: Event) => {
     const file = target.files[0]
     if (validateFile(file)) {
       selectedFile.value = file
+      uploadError.value = ''
     }
   }
   if (fileInput.value) {
@@ -150,35 +173,57 @@ const handleDrop = (event: DragEvent) => {
     const file = event.dataTransfer.files[0]
     if (validateFile(file)) {
       selectedFile.value = file
+      uploadError.value = ''
     }
   }
 }
 
 const handleOk = async () => {
   if (uploading.value) return
-  if (!selectedFile.value) {
-    message.warning(t('mods.selectFileFirst'))
+  // Capture the file: closing the modal mid-upload resets selectedFile.
+  const file = selectedFile.value
+  if (!file) {
+    uploadError.value = t('mods.selectFileFirst')
     return
   }
+  uploadError.value = ''
 
   try {
     uploading.value = true
     uploadPercent.value = undefined
     uploadSent.value = false
-    const res = await uploadMod(selectedFile.value, ({ loaded, total }) => {
+    const res = await uploadMod(file, ({ loaded, total }) => {
       if (!total) return
       uploadPercent.value = Math.min(100, Math.floor((loaded / total) * 100))
       uploadSent.value = loaded >= total
     })
-    if (res.success) {
-      message.success(t('mods.uploadSuccess'))
-      visible.value = false
-      emit('success')
+    if (!res?.success) {
+      throw new Error(res?.error || '')
+    }
+    const name = uploadedModName(res, file.name)
+    if (unmounted) {
+      // The page and its profile editor are gone, so a global toast is the only surface left.
+      message.success(modUploadSuccessMessage('library', name, t), 6000)
       return
     }
-    message.error(res.error || t('mods.uploadFailed'))
-  } catch (error: any) {
-    message.error(error.message || t('mods.uploadFailed'))
+    visible.value = false
+    // The parent knows which context opened the modal and reports success there.
+    emit('success', { name })
+  } catch (error) {
+    const text = modUploadErrorMessage(error, t)
+    if (unmounted) {
+      // Checked first: after a back navigation `visible` can still be true, but the
+      // inline alert is gone and an emit would be dropped.
+      message.error(t('mods.uploadFailedNamed', { name: file.name, reason: text }))
+    } else if (visible.value) {
+      // The inline alert is the single error surface while the modal is open. After a
+      // close and reopen mid-upload no file is selected, so name the file that failed.
+      uploadError.value = selectedFile.value === file ? text : t('mods.uploadFailedNamed', { name: file.name, reason: text })
+    } else {
+      // Closed mid-upload: the inline alert is gone. The parent knows whether the
+      // profile editor is still open and keeps the failure next to it, so let it decide.
+      emit('error', { fileName: file.name, message: text })
+    }
   } finally {
     uploading.value = false
   }
