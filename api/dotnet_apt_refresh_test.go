@@ -63,6 +63,74 @@ func TestUbuntuDotNetInstallStopsWhenTheDotNetSourceFails(t *testing.T) {
 	}
 }
 
+// The Ubuntu install uses the dotnet/backports PPA only. A Microsoft
+// repository that cannot be fetched (microsoft-prod.list from Microsoft's older
+// .NET instructions, VS Code, Azure CLI) is an unrelated source there, as it
+// was in v1.5.4.
+func TestUbuntuDotNetInstallIgnoresAFailingMicrosoftSource(t *testing.T) {
+	for _, mode := range []string{"update-ubuntu-microsoft-source-fails", "update-microsoft-source-fails"} {
+		t.Run(mode, func(t *testing.T) {
+			runner, dir, progress := newHelperPackageCommandRunner(t, mode)
+			if err := runUbuntuDotNetInstallSteps(runner, "ubuntu 22.04", "ppa:dotnet/backports", "8.0"); err != nil {
+				t.Fatalf("install stopped at a Microsoft source it does not use: %v", err)
+			}
+			requireHelperCalls(t, dir,
+				"apt-get install -y --no-install-recommends software-properties-common | https_proxy=",
+				"add-apt-repository -y --no-update ppa:dotnet/backports | https_proxy=",
+				strictAptUpdateCall,
+				lenientAptUpdateCall,
+				"apt-get install -y dotnet-runtime-8.0 | https_proxy=",
+			)
+			if !strings.Contains(progress.all(), "与 .NET 无关") || !strings.Contains(progress.all(), "https://packages.microsoft.com/") {
+				t.Fatalf("progress does not report the ignored Microsoft source:\n%s", progress.all())
+			}
+		})
+	}
+}
+
+// Warnings name sources that were refreshed (here a legacy-keyring notice for
+// the .NET sources themselves); only error lines say a source failed.
+func TestDotNetRefreshIgnoresWarningsThatNameTheDotNetSource(t *testing.T) {
+	requireOnlyTheUnrelatedSourceReported := func(t *testing.T, progress *recordedProgress) {
+		t.Helper()
+		all := progress.all()
+		if !strings.Contains(all, "与 .NET 无关") || !strings.Contains(all, "https://download.docker.com/") {
+			t.Fatalf("progress does not report the failed unrelated source:\n%s", all)
+		}
+		if strings.Contains(all, "legacy trusted.gpg keyring") {
+			t.Fatalf("a warning was reported as a failed source:\n%s", all)
+		}
+	}
+
+	t.Run("ubuntu", func(t *testing.T) {
+		runner, dir, progress := newHelperPackageCommandRunner(t, "update-other-source-fails-dotnet-warnings")
+		if err := runUbuntuDotNetInstallSteps(runner, "ubuntu 22.04", "ppa:dotnet/backports", "8.0"); err != nil {
+			t.Fatalf("install stopped at a warning: %v", err)
+		}
+		requireHelperCalls(t, dir,
+			"apt-get install -y --no-install-recommends software-properties-common | https_proxy=",
+			"add-apt-repository -y --no-update ppa:dotnet/backports | https_proxy=",
+			strictAptUpdateCall,
+			lenientAptUpdateCall,
+			"apt-get install -y dotnet-runtime-8.0 | https_proxy=",
+		)
+		requireOnlyTheUnrelatedSourceReported(t, progress)
+	})
+
+	t.Run("debian", func(t *testing.T) {
+		runner, dir, progress := newHelperPackageCommandRunner(t, "update-other-source-fails-dotnet-warnings")
+		warning, _, err := runner.refreshDotNetPackageLists(92, "更新 Debian 软件包列表", dotNetAptSourcesForRepo(debianDotNetRepo))
+		if err != nil {
+			t.Fatalf("refresh stopped at a warning: %v", err)
+		}
+		if !strings.Contains(warning, "https://download.docker.com/") || strings.Contains(warning, "packages.microsoft.com") {
+			t.Fatalf("ignored sources = %q, want only the failed unrelated source", warning)
+		}
+		requireHelperCalls(t, dir, strictAptUpdateCall, lenientAptUpdateCall)
+		requireOnlyTheUnrelatedSourceReported(t, progress)
+	})
+}
+
 func TestUbuntuDotNetInstallFailureNamesTheIgnoredSources(t *testing.T) {
 	runner, _, _ := newHelperPackageCommandRunner(t, "update-other-source-fails-install-fails")
 	err := runUbuntuDotNetInstallSteps(runner, "ubuntu 24.04", "ppa:dotnet/backports", "9.0")
@@ -180,27 +248,127 @@ func TestAptUpdateSourceFailureLines(t *testing.T) {
 		"Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease",
 		"Err:2 https://download.docker.com/linux/ubuntu noble InRelease",
 		"  Could not connect to download.docker.com:443",
-		"W: Failed to fetch https://download.docker.com/linux/ubuntu/dists/noble/InRelease  Could not connect",
+		"W: https://ppa.launchpadcontent.net/dotnet/backports/ubuntu/dists/noble/InRelease: Key is stored in legacy trusted.gpg keyring (/etc/apt/trusted.gpg)",
+		"E: Failed to fetch https://download.docker.com/linux/ubuntu/dists/noble/InRelease  Could not connect",
 		"E: Some index files failed to download. They have been ignored, or old ones used instead.",
 	}, "\r\n")
 	lines := aptUpdateSourceFailureLines(output)
-	if len(lines) != 2 || !strings.HasPrefix(lines[0], "Err:2 https://download.docker.com/") || !strings.HasPrefix(lines[1], "W: Failed to fetch") {
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "Err:2 https://download.docker.com/") || !strings.HasPrefix(lines[1], "E: Failed to fetch https://download.docker.com/") {
 		t.Fatalf("failure lines = %q", lines)
 	}
-	if mentionsDotNetAptSource(output) {
-		t.Fatal("an unrelated source was taken for the .NET source")
+	if warnings := aptUpdateSourceWarningLines(output); len(warnings) != 1 || !strings.HasPrefix(warnings[0], "W: https://ppa.launchpadcontent.net/dotnet/") {
+		t.Fatalf("warning lines = %q", warnings)
 	}
-	for _, source := range []string{
-		"E: Failed to fetch https://ppa.launchpadcontent.net/dotnet/backports/ubuntu/dists/jammy/InRelease",
-		"E: The repository 'http://ppa.launchpad.net/dotnet/backports/ubuntu jammy Release' does not have a Release file.",
-		"E: Failed to fetch https://PACKAGES.microsoft.com/debian/12/prod/dists/bookworm/InRelease",
+	if mentionsAptSource(lines, ubuntuDotNetAptSources) {
+		t.Fatal("a warning about the .NET PPA was taken for a .NET source failure")
+	}
+
+	ubuntu, debian := dotNetAptSourcesForRepo("ppa:dotnet/backports"), dotNetAptSourcesForRepo(debianDotNetRepo)
+	for _, tc := range []struct {
+		line           string
+		ubuntu, debian bool
+	}{
+		{line: "E: Failed to fetch https://ppa.launchpadcontent.net/dotnet/backports/ubuntu/dists/jammy/InRelease", ubuntu: true},
+		{line: "E: The repository 'http://ppa.launchpad.net/dotnet/backports/ubuntu jammy Release' does not have a Release file.", ubuntu: true},
+		{line: "E: Failed to fetch https://PACKAGES.microsoft.com/debian/12/prod/dists/bookworm/InRelease", debian: true},
+		// Microsoft repositories that the .NET install of neither distribution uses.
+		{line: "E: Failed to fetch https://packages.microsoft.com/ubuntu/22.04/prod/dists/jammy/InRelease"},
+		{line: "E: Failed to fetch https://packages.microsoft.com/repos/azure-cli/dists/bookworm/InRelease"},
+		// Another PPA on the same Launchpad host is not the .NET PPA.
+		{line: "E: Failed to fetch https://ppa.launchpadcontent.net/someone/tools/ubuntu/dists/noble/InRelease"},
 	} {
-		if !mentionsDotNetAptSource(source) {
-			t.Fatalf("%q was not recognised as a .NET source", source)
+		lines := aptUpdateSourceFailureLines(tc.line)
+		if got := mentionsAptSource(lines, ubuntu); got != tc.ubuntu {
+			t.Errorf("Ubuntu .NET source in %q = %v, want %v", tc.line, got, tc.ubuntu)
+		}
+		if got := mentionsAptSource(lines, debian); got != tc.debian {
+			t.Errorf("Debian .NET source in %q = %v, want %v", tc.line, got, tc.debian)
 		}
 	}
-	// Another PPA on the same Launchpad host is not the .NET PPA.
-	if mentionsDotNetAptSource("E: Failed to fetch https://ppa.launchpadcontent.net/someone/tools/ubuntu/dists/noble/InRelease") {
-		t.Fatal("another PPA was taken for the .NET PPA")
+}
+
+// add-apt-repository ships with Ubuntu server images. Installing
+// software-properties-common anyway fails on a system with unmet
+// dependencies, which a broken mixed .NET install leaves behind.
+func TestUbuntuDotNetStepsSkipSoftwarePropertiesCommonWhenAddAptRepositoryExists(t *testing.T) {
+	haveAddAptRepository := func(runner *packageCommandRunner) {
+		runner.lookPath = func(name string) (string, error) {
+			if name != "add-apt-repository" {
+				t.Errorf("unexpected PATH lookup %q", name)
+			}
+			return "/usr/bin/add-apt-repository", nil
+		}
+	}
+
+	t.Run("install", func(t *testing.T) {
+		runner, dir, _ := newHelperPackageCommandRunner(t, "ok")
+		haveAddAptRepository(runner)
+		if err := runUbuntuDotNetInstallSteps(runner, "ubuntu 24.04", "ppa:dotnet/backports", "9.0"); err != nil {
+			t.Fatal(err)
+		}
+		requireHelperCalls(t, dir,
+			"add-apt-repository -y --no-update ppa:dotnet/backports | https_proxy=",
+			strictAptUpdateCall,
+			"apt-get install -y dotnet-runtime-9.0 | https_proxy=",
+		)
+	})
+
+	// As in v1.5.4, removing the old .NET packages clears the broken state
+	// before anything is installed.
+	t.Run("repair with unmet dependencies", func(t *testing.T) {
+		runner, dir, _ := newHelperPackageCommandRunner(t, "unmet-dependencies")
+		haveAddAptRepository(runner)
+		useFakeDotNetRepairAptConfig(t)
+		if err := runUbuntuDotNetRepairSteps(runner, "ppa:dotnet/backports"); err != nil {
+			t.Fatalf("repair of a broken .NET install failed: %v", err)
+		}
+		requireHelperCalls(t, dir,
+			"dpkg -r packages-microsoft-prod | https_proxy=",
+			"add-apt-repository -y --no-update ppa:dotnet/backports | https_proxy=",
+			strictAptUpdateCall,
+			"apt-get remove -y dotnet* aspnet* netstandard* | https_proxy=",
+			"apt-get autoremove -y | https_proxy=",
+			"apt-get install -y dotnet-runtime-6.0 dotnet-runtime-8.0 dotnet-runtime-9.0 | https_proxy=",
+		)
+	})
+}
+
+// When apt still refuses an install because of unmet dependencies, the error
+// says how to fix the system instead of showing apt's output only.
+func TestDotNetStepsExplainUnmetDependencies(t *testing.T) {
+	t.Run("repair", func(t *testing.T) {
+		runner, dir, _ := newHelperPackageCommandRunner(t, "unmet-dependencies")
+		useFakeDotNetRepairAptConfig(t)
+		message := requireActionError(t, runUbuntuDotNetRepairSteps(runner, "ppa:dotnet/backports"),
+			"安装 software-properties-common 失败", "Unmet dependencies", "sudo apt --fix-broken install", "apt-get remove 'dotnet*'")
+		if strings.Contains(message, "| output=") {
+			t.Fatalf("the instruction is buried in raw output: %q", message)
+		}
+		// The installed runtimes are left alone.
+		requireHelperCalls(t, dir,
+			"dpkg -r packages-microsoft-prod | https_proxy=",
+			"apt-get install -y --no-install-recommends software-properties-common | https_proxy=",
+		)
+	})
+
+	t.Run("install", func(t *testing.T) {
+		runner, _, _ := newHelperPackageCommandRunner(t, "unmet-dependencies")
+		runner.lookPath = func(string) (string, error) { return "/usr/bin/add-apt-repository", nil }
+		requireActionError(t, runUbuntuDotNetInstallSteps(runner, "ubuntu 24.04", "ppa:dotnet/backports", "9.0"),
+			"安装 .NET 9.0 Runtime 失败", "sudo apt --fix-broken install")
+	})
+
+	for _, output := range []string{
+		"E: Unmet dependencies. Try 'apt --fix-broken install' with no packages (or specify a solution).",
+		"E: Unmet dependencies. Try 'apt-get -f install' with no packages (or specify a solution).",
+		"E: 有未能满足的依赖关系。请尝试不指明软件包的名字来运行“apt --fix-broken install”(也可以指定一个解决办法)。",
+	} {
+		if !isAptUnmetDependenciesError(output) {
+			t.Errorf("not detected: %q", output)
+		}
+	}
+	// A request apt cannot resolve is not a broken system; apt's output says why.
+	if isAptUnmetDependenciesError("The following packages have unmet dependencies:\n dotnet-runtime-9.0 : Depends: dotnet-host\nE: Unable to correct problems, you have held broken packages.") {
+		t.Error("an unresolvable request was taken for a broken system")
 	}
 }

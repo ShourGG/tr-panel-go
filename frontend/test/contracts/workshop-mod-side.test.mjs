@@ -162,6 +162,35 @@ test('downloading a client-only mod warns that a dedicated server does not load 
   assert.match(enUS.workshop.confirmClientOnlyMod, /dedicated server does not load/)
 })
 
+// api/mod.go sets mod_side_guessed when no tag declares the side and it was
+// inferred from topic tags such as "UI" or "Cosmetic". Such a guess can be
+// wrong, so the confirm presents it as a possibility, not as the mod's side.
+test('a guessed client-only side is confirmed as a possibility', async () => {
+  const confirmed = mountDownloadConfirm(true)
+  const client = PAGE.find(mod => mod.mod_type === 'client')
+  await confirmed.handleDownloadMod({ ...client, title: 'declared', mod_side_guessed: false })
+  await confirmed.handleDownloadMod({ ...client, title: 'guessed', mod_side_guessed: true })
+  // Results cached before the field existed have no flag; they keep the declared wording.
+  await confirmed.handleDownloadMod({ ...client, title: 'legacy' })
+  // A guessed "both" side needs no warning.
+  await confirmed.handleDownloadMod({ ...PAGE.find(mod => mod.mod_type === 'both'), title: 'guessed-both', mod_side_guessed: true })
+  assert.deepEqual(confirmed.prompts, [
+    'workshop.confirmClientOnlyMod|{"title":"declared"}',
+    'workshop.confirmGuessedClientOnlyMod|{"title":"guessed"}',
+    'workshop.confirmClientOnlyMod|{"title":"legacy"}',
+    'workshop.confirmDownload|{"title":"guessed-both"}',
+  ])
+  assert.equal(confirmed.downloads.length, 4)
+
+  for (const locale of [zhCN, enUS]) {
+    assert.match(locale.workshop.confirmGuessedClientOnlyMod, /\{title\}/)
+  }
+  assert.match(zhCN.workshop.confirmGuessedClientOnlyMod, /推测/)
+  assert.doesNotMatch(zhCN.workshop.confirmGuessedClientOnlyMod, /标记为仅客户端/)
+  assert.match(enUS.workshop.confirmGuessedClientOnlyMod, /may be client-only/)
+  assert.doesNotMatch(enUS.workshop.confirmGuessedClientOnlyMod, /is client-only/)
+})
+
 test('new Workshop strings exist in both locales', () => {
   for (const key of ['noSync', 'noModsOnPage']) {
     assert.equal(typeof zhCN.workshop[key], 'string', `zh-CN workshop.${key}`)

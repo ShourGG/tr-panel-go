@@ -648,9 +648,12 @@ const handleDownloadMod = async (mod: any) => {
     return
   }
   // tModLoader does not load client-side mods on a dedicated server, so say so
-  // before such a mod is put into the server's mod library.
+  // before such a mod is put into the server's mod library. The backend sets
+  // mod_side_guessed when the side was inferred from topic tags ("UI", "Cosmetic")
+  // instead of declared by the mod; that is only stated as a possibility.
   if (mod.mod_type === 'client') {
-    if (await confirmDialog({ description: t('workshop.confirmClientOnlyMod', { title: mod.title }) })) {
+    const confirmKey = mod.mod_side_guessed === true ? 'workshop.confirmGuessedClientOnlyMod' : 'workshop.confirmClientOnlyMod'
+    if (await confirmDialog({ description: t(confirmKey, { title: mod.title }) })) {
       await performDownload(mod, modId)
     }
     return

@@ -346,6 +346,102 @@ test('room action errors the client does not toast are still shown once', async 
   assert.equal(roomWorld.isRoomWorldConflictError(undefined), false)
 })
 
+const notInstalledResponse = config => ({
+  code: 'ERR_BAD_REQUEST', message: 'Request failed with status code 409', config, request: {},
+  response: { status: 409, data: { success: false, code: 'SERVER_NOT_INSTALLED', message: 'TShock 服务端未安装' } },
+})
+const offlineResponse = config => ({ code: 'ERR_NETWORK', message: 'Network Error', config, request: {} })
+
+const dashboardSource = read('features/dashboard/views/Dashboard.vue')
+
+// Runs the Dashboard's real executeRoomAction against the given room API.
+function loadDashboardRoomActions(roomApi) {
+  const toasts = []
+  const requestOptions = []
+  const call = kind => (id, options) => { requestOptions.push([kind, options]); return roomApi[kind](id, options) }
+  const context = createContext({
+    t: key => key,
+    message: { success() {}, error: (text, duration) => { toasts.push([text, duration]) } },
+    startRoom: call('start'),
+    stopRoom: call('stop'),
+    restartRoom: call('restart'),
+    loadData: async () => {},
+    window: { setTimeout() {} },
+    actionLoading: { value: false },
+    toastRoomActionError: roomWorld.toastRoomActionError,
+  })
+  const script = between(dashboardSource, 'const roomRequestOptions = {', 'const confirmRoomSelection')
+  runInContext(transpile(script, { target: ts.ScriptTarget.ES2022 }), context)
+  return { executeRoomAction: runInContext('executeRoomAction', context), toasts, requestOptions, actionLoading: context.actionLoading }
+}
+
+test('the Dashboard reports a room start or restart error once and keeps world errors readable', async () => {
+  assert.match(dashboardSource, /import \{ toastRoomActionError \} from '@\/features\/rooms\/utils\/roomWorld'/)
+  const messages = {
+    WORLD_NOT_FOUND: '找不到房间「A」选择的已有世界「Gone」',
+    WORLD_GENERATION_IN_PROGRESS: '房间「A」使用的世界「Pending」仍在生成中，请等待生成完成后再启动房间',
+    WORLD_VERSION_TOO_NEW: '世界「Old.wld」由更新版本的 Terraria 保存，当前服务端无法加载',
+  }
+  for (const [code, text] of Object.entries(messages)) {
+    for (const action of ['start', 'restart']) {
+      const client = loadApiClient()
+      const fail = (_id, options) => client.reject(conflictResponse(code, text, options))
+      const dashboard = loadDashboardRoomActions({ start: fail, restart: fail, stop: fail })
+      await dashboard.executeRoomAction(action, { id: 3, name: 'A' })
+      assert.deepEqual(client.toasts, [], `${code} ${action}: the client toast is skipped`)
+      assert.deepEqual(dashboard.toasts, [[text, roomWorld.ROOM_WORLD_ERROR_TOAST_MS]], `${code} ${action}`)
+      assert.deepEqual(plain(dashboard.requestOptions), [[action, { suppressErrorToast: true }]])
+      assert.equal(dashboard.actionLoading.value, false)
+    }
+  }
+
+  // Other errors keep the default duration; a request without a response says so.
+  const client = loadApiClient()
+  const dashboard = loadDashboardRoomActions({
+    start: (_id, options) => client.reject(notInstalledResponse(options)),
+    stop: (_id, options) => client.reject(offlineResponse(options)),
+    restart: () => Promise.reject(Object.assign(new Error('重启失败'), { status: 200 })),
+  })
+  for (const action of ['start', 'stop', 'restart']) {
+    await dashboard.executeRoomAction(action, { id: 5, name: 'B' })
+  }
+  assert.deepEqual(client.toasts, [])
+  assert.deepEqual(dashboard.toasts, [['TShock 服务端未安装', undefined], ['rooms.requestNetworkError', undefined], ['重启失败', undefined]])
+  assert.deepEqual(plain(dashboard.requestOptions.map(([kind, options]) => [kind, options])), [
+    ['start', { suppressErrorToast: true }],
+    ['stop', { suppressErrorToast: true }],
+    ['restart', { suppressErrorToast: true }],
+  ])
+})
+
+test('RoomList reports a stop or delete error once', async () => {
+  const client = loadApiClient()
+  const toasts = []
+  const requestOptions = []
+  const context = createContext({
+    t: key => key,
+    message: { success() {}, error: (text, duration) => { toasts.push([text, duration]) } },
+    confirmDialog: async () => true,
+    deleteRoom: (_id, options) => { requestOptions.push(['delete', options]); return client.reject(notInstalledResponse(options)) },
+    stopRoom: (_id, options) => { requestOptions.push(['stop', options]); return client.reject(offlineResponse(options)) },
+    loadData() {},
+    actionLoadingId: { value: null },
+    toastRoomActionError: roomWorld.toastRoomActionError,
+  })
+  const script = [
+    between(roomListSource, 'const roomRequestOptions = {', '\n'),
+    between(roomListSource, 'const reportRoomActionError =', '\n'),
+    between(roomListSource, 'const handleDelete = async', 'const handleStart'),
+    between(roomListSource, 'const handleStop = async', 'const handleRestart'),
+  ].join('\n')
+  runInContext(transpile(script, { target: ts.ScriptTarget.ES2022 }), context)
+  await runInContext('handleDelete', context)({ id: 6 })
+  await runInContext('handleStop', context)({ id: 6 })
+  assert.deepEqual(client.toasts, [])
+  assert.deepEqual(toasts, [['TShock 服务端未安装', undefined], ['rooms.requestNetworkError', undefined]])
+  assert.deepEqual(plain(requestOptions), [['delete', { suppressErrorToast: true }], ['stop', { suppressErrorToast: true }]])
+})
+
 // Loads the real useSharedWorldGeneration with a scripted backend and manual
 // timers (the full lifecycle is covered by world-generation.test.mjs).
 function loadSharedWorldGeneration(backend) {

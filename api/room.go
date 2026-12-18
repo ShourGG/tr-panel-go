@@ -88,6 +88,10 @@ func ImportWorld(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("仅支持导入 .wld 或 .twld 世界文件"))
 		return
 	}
+	// Store the extension in lower case. A room's world name always ends in
+	// ".wld"/".twld" (normalizeRoomWorldFile), and on a case-sensitive file
+	// system an imported "Foo.WLD" would not be found under that name.
+	filename = strings.TrimSuffix(filename, filepath.Ext(filename)) + ext
 
 	if err := os.MkdirAll(config.SharedWorldsDir, 0755); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建共享世界目录失败"))
@@ -95,7 +99,7 @@ func ImportWorld(c *gin.Context) {
 	}
 
 	targetPath := filepath.Join(config.SharedWorldsDir, filename)
-	if _, err := os.Stat(targetPath); err == nil {
+	if _, exists := findWorldFileInDir(config.SharedWorldsDir, filename); exists {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("同名世界文件已存在"))
 		return
 	}
@@ -732,8 +736,7 @@ func copyWorldFileFromSource(worldFileName string, targetPath string, serverType
 			if roomDir.IsDir() {
 				roomPath := filepath.Join(roomsDir, roomDir.Name())
 				for _, worldDir := range roomWorldDirectories(roomPath, serverType) {
-					sourcePath := filepath.Join(worldDir, worldFileName)
-					if _, err := os.Stat(sourcePath); err == nil {
+					if sourcePath, found := findWorldFileInDir(worldDir, worldFileName); found {
 						log.Printf("[INFO] 找到源世界文件: %s", sourcePath)
 						if checkSource != nil {
 							if err := checkSource(sourcePath); err != nil {
@@ -742,7 +745,7 @@ func copyWorldFileFromSource(worldFileName string, targetPath string, serverType
 						}
 						if err := copyFile(sourcePath, targetPath); err == nil {
 							log.Printf("[INFO] 世界文件复制成功: %s -> %s", sourcePath, targetPath)
-							copyBackupFiles(worldDir, filepath.Dir(targetPath), worldFileName, worldExt)
+							copyBackupFiles(worldDir, filepath.Dir(targetPath), filepath.Base(sourcePath), worldExt)
 							return true, nil
 						} else {
 							log.Printf("[ERROR] 复制世界文件失败: %v", err)
@@ -752,8 +755,7 @@ func copyWorldFileFromSource(worldFileName string, targetPath string, serverType
 			}
 		}
 	}
-	sourcePath := filepath.Join(config.SharedWorldsDir, worldFileName)
-	if _, err := os.Stat(sourcePath); err == nil {
+	if sourcePath, found := findWorldFileInDir(config.SharedWorldsDir, worldFileName); found {
 		log.Printf("[INFO] 找到共享世界文件: %s", sourcePath)
 		if checkSource != nil {
 			if err := checkSource(sourcePath); err != nil {
@@ -762,7 +764,7 @@ func copyWorldFileFromSource(worldFileName string, targetPath string, serverType
 		}
 		if err := copyFile(sourcePath, targetPath); err == nil {
 			log.Printf("[INFO] 世界文件复制成功: %s -> %s", sourcePath, targetPath)
-			copyBackupFiles(config.SharedWorldsDir, filepath.Dir(targetPath), worldFileName, worldExt)
+			copyBackupFiles(config.SharedWorldsDir, filepath.Dir(targetPath), filepath.Base(sourcePath), worldExt)
 			return true, nil
 		} else {
 			log.Printf("[ERROR] 复制世界文件失败: %v", err)
@@ -770,8 +772,11 @@ func copyWorldFileFromSource(worldFileName string, targetPath string, serverType
 	}
 	return false, nil
 }
+
+// copyBackupFiles copies the files next to the world file worldFileName (its
+// name in srcDir, whose extension may differ in case from worldExt).
 func copyBackupFiles(srcDir string, dstDir string, worldFileName string, worldExt string) {
-	worldBaseName := strings.TrimSuffix(worldFileName, worldExt)
+	worldBaseName := trimWorldExtension(worldFileName, worldExt)
 	pattern := filepath.Join(srcDir, worldBaseName+"*")
 	backupFiles, _ := filepath.Glob(pattern)
 	for _, srcBackupPath := range backupFiles {
@@ -795,8 +800,8 @@ func migrateOldWorldFile(room *models.Room, roomDir string, newWorldPath string,
 	default:
 		oldWorldsDir = config.WorldsDir
 	}
-	oldWorldPath := filepath.Join(oldWorldsDir, room.WorldFile)
-	if _, err := os.Stat(oldWorldPath); err != nil {
+	oldWorldPath, found := findWorldFileInDir(oldWorldsDir, room.WorldFile)
+	if !found {
 		return
 	}
 	log.Printf("[INFO] 发现旧世界文件，开始迁移: %s -> %s", oldWorldPath, newWorldPath)
@@ -1157,7 +1162,7 @@ func startRoomUnlocked(c *gin.Context, id int) {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse("房间配置无效: "+configErr.Error()))
 			return
 		}
-		warnChangedPercentPassword(room)
+		warnChangedPercentPassword(room, configPath)
 		if err := writeRoomServerConfigFile(configPath, configContent); err != nil {
 			log.Printf("[ERROR] 创建配置文件失败: %v", err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))
@@ -1183,7 +1188,6 @@ func startRoomUnlocked(c *gin.Context, id int) {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse("房间配置无效: "+configErr.Error()))
 			return
 		}
-		warnChangedPercentPassword(room)
 		var exePath string
 		var useDotNet bool = false
 		linuxExe := filepath.Join(tshockDir, "TShock.Server")
@@ -1316,6 +1320,7 @@ func startRoomUnlocked(c *gin.Context, id int) {
 		configDir := filepath.Join(config.DataDir, "configs")
 		os.MkdirAll(configDir, 0755)
 		configPath := filepath.Join(configDir, fmt.Sprintf("room-%d-tshock.properties", room.ID))
+		warnChangedPercentPassword(room, configPath)
 		if err := writeRoomServerConfigFile(configPath, configContent); err != nil {
 			log.Printf("[ERROR] 创建配置文件失败: %v", err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))

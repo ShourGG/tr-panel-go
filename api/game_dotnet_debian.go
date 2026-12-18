@@ -53,7 +53,7 @@ func installDebianDotNetRuntime(runner *packageCommandRunner, action, runtimeVer
 		return err
 	}
 	runner.report("更新 Debian 软件包列表", runtimeProgress)
-	updateWarning, updateOutput, err := runner.refreshDotNetPackageLists(runtimeProgress, "更新 Debian 软件包列表")
+	updateWarning, updateOutput, err := runner.refreshDotNetPackageLists(runtimeProgress, "更新 Debian 软件包列表", dotNetAptSourcesForRepo(debianDotNetRepo))
 	if actionErr, ok := asPackageCommandActionError(err); ok {
 		return actionErr
 	}

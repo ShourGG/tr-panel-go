@@ -172,7 +172,9 @@ func workshopCacheDir() string {
 // as fresh for workshopCacheTTL and as a stale fallback for workshopStaleTTL.
 // v2: v1.5.5 classifies mod_type from Steam's kv tags (modside), so results
 // cached by v1.5.4 carry the old, wrong mod_type.
-const workshopSearchCacheFormat = "v2"
+// v3: items carry mod_side_guessed; without it a guessed side would be shown
+// as a declared one.
+const workshopSearchCacheFormat = "v3"
 
 // workshopSearchCacheKey is the memory and disk cache key of one search page.
 func workshopSearchCacheKey(queryType, query, page, pageSize string) string {
@@ -911,18 +913,19 @@ func lookupWorkshopModSide(value string) (workshopModSide, bool) {
 
 // classifyWorkshopModSide reports whether a mod is needed on the server, the
 // client or both. The "modside" key-value tag is authoritative; plain tags are
-// only a fallback.
-func classifyWorkshopModSide(kvTags []steamWorkshopKVTag, tags []string) (modType, display string) {
+// only a fallback. guessed is true when no tag states the side and it was
+// inferred from topic words ("UI", "Content", ...), which can be wrong.
+func classifyWorkshopModSide(kvTags []steamWorkshopKVTag, tags []string) (modType, display string, guessed bool) {
 	for _, kv := range kvTags {
 		if strings.EqualFold(strings.TrimSpace(kv.Key), "modside") {
 			if side, ok := lookupWorkshopModSide(kv.Value); ok {
-				return side.modType, side.display
+				return side.modType, side.display, false
 			}
 		}
 	}
 	for _, tag := range tags {
 		if side, ok := lookupWorkshopModSide(tag); ok {
-			return side.modType, side.display
+			return side.modType, side.display, false
 		}
 	}
 
@@ -937,20 +940,20 @@ func classifyWorkshopModSide(kvTags []steamWorkshopKVTag, tags []string) (modTyp
 	for _, words := range tagWords {
 		switch {
 		case words["server"] && (words["side"] || words["only"]):
-			return "server", "服务端"
+			return "server", "服务端", false
 		case words["client"] && (words["side"] || words["only"]):
-			return "client", "客户端"
+			return "client", "客户端", false
 		case words["both"]:
-			return "both", "双端"
+			return "both", "双端", false
 		}
 	}
 	if hasAnyWorkshopTagWord(tagWords, workshopBothSideGuessWords) {
-		return "both", "双端（推测）"
+		return "both", "双端（推测）", true
 	}
 	if hasAnyWorkshopTagWord(tagWords, workshopClientSideGuessWords) {
-		return "client", "客户端（推测）"
+		return "client", "客户端（推测）", true
 	}
-	return "unknown", "未知"
+	return "unknown", "未知", false
 }
 
 func hasAnyWorkshopTagWord(tagWords []map[string]bool, wanted map[string]bool) bool {
@@ -1232,7 +1235,7 @@ func SearchWorkshopMods(c *gin.Context) {
 		for _, tag := range file.Tags {
 			tags = append(tags, tag.Tag)
 		}
-		modType, modTypeDisplay := classifyWorkshopModSide(file.KVTags, tags)
+		modType, modTypeDisplay, modSideGuessed := classifyWorkshopModSide(file.KVTags, tags)
 		item := gin.H{
 			"publishedfileid":  file.PublishedFileID,
 			"title":            file.Title,
@@ -1247,6 +1250,8 @@ func SearchWorkshopMods(c *gin.Context) {
 			"tags":             tags,
 			"mod_type":         modType,
 			"mod_type_display": modTypeDisplay,
+			// mod_type was inferred from topic tags, not declared by the mod.
+			"mod_side_guessed": modSideGuessed,
 		}
 		if file.VoteData.Score > 0 {
 			item["score"] = file.VoteData.Score

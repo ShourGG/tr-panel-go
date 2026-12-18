@@ -85,7 +85,26 @@ func TestDotNetPackageCommandHelperProcess(t *testing.T) {
 	case "dpkg-interrupted":
 		fmt.Println("E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.")
 		os.Exit(100)
-	case "update-other-source-fails", "update-other-source-fails-install-fails", "update-dotnet-source-fails", "update-unknown-failure", "update-microsoft-source-fails":
+	case "unmet-dependencies":
+		// apt refuses every install while installed packages are broken, for
+		// example after a failed mixed Microsoft/Ubuntu .NET install. Updates
+		// and add-apt-repository still work, and removing the broken .NET
+		// packages clears that state.
+		commandLine := strings.Join(args, " ")
+		removed := filepath.Join(dir, "broken-packages-removed")
+		if strings.HasPrefix(commandLine, "apt-get remove") && strings.Contains(commandLine, "dotnet*") {
+			_ = os.WriteFile(removed, nil, 0644)
+		}
+		if _, err := os.Stat(removed); err != nil && strings.HasPrefix(commandLine, "apt-get install") {
+			fmt.Println("You might want to run 'apt --fix-broken install' to correct these.")
+			fmt.Println("The following packages have unmet dependencies:")
+			fmt.Println(" dotnet-runtime-8.0 : Depends: dotnet-host (>= 8.0.11) but it is not installed")
+			fmt.Println("E: Unmet dependencies. Try 'apt --fix-broken install' with no packages (or specify a solution).")
+			os.Exit(100)
+		}
+		os.Exit(0)
+	case "update-other-source-fails", "update-other-source-fails-install-fails", "update-dotnet-source-fails", "update-unknown-failure",
+		"update-microsoft-source-fails", "update-ubuntu-microsoft-source-fails", "update-other-source-fails-dotnet-warnings":
 		// Only the strict refresh (Error-Mode=any) fails; apt's default mode
 		// turns the same transient fetch failure into a warning and exits 0.
 		commandLine := strings.Join(args, " ")
@@ -95,6 +114,21 @@ func TestDotNetPackageCommandHelperProcess(t *testing.T) {
 				fmt.Println("E: Failed to fetch https://ppa.launchpadcontent.net/dotnet/backports/ubuntu/dists/noble/InRelease  Could not connect to ppa.launchpadcontent.net:443 (185.125.190.80), connection timed out")
 			case "update-microsoft-source-fails":
 				fmt.Println("E: Failed to fetch https://packages.microsoft.com/debian/12/prod/dists/bookworm/InRelease  Could not resolve 'packages.microsoft.com'")
+			case "update-ubuntu-microsoft-source-fails":
+				// microsoft-prod.list from Microsoft's older .NET instructions; the
+				// Ubuntu install does not use it.
+				fmt.Println("E: Failed to fetch https://packages.microsoft.com/ubuntu/22.04/prod/dists/jammy/InRelease  Could not resolve 'packages.microsoft.com'")
+			case "update-other-source-fails-dotnet-warnings":
+				// Harmless warnings about sources that were refreshed, including
+				// both .NET sources; only an unrelated source failed.
+				for _, source := range []string{
+					"https://packages.microsoft.com/repos/code/dists/stable/InRelease",
+					"https://ppa.launchpadcontent.net/dotnet/backports/ubuntu/dists/jammy/InRelease",
+					"https://packages.microsoft.com/debian/12/prod/dists/bookworm/InRelease",
+				} {
+					fmt.Printf("W: %s: Key is stored in legacy trusted.gpg keyring (/etc/apt/trusted.gpg), see the DEPRECATION section in apt-key(8) for details.\n", source)
+				}
+				fmt.Println("E: Failed to fetch https://download.docker.com/linux/ubuntu/dists/jammy/InRelease  Could not connect to download.docker.com:443 (3.162.38.39), connection timed out")
 			case "update-unknown-failure":
 				// No line names a source, so the cause cannot be told apart.
 			default:
@@ -147,6 +181,11 @@ func newHelperPackageCommandRunner(t *testing.T, mode string) (*packageCommandRu
 		commandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
 			helperArgs := append([]string{"-test.run=^" + dotNetHelperTestName + "$", "--", name}, args...)
 			return exec.CommandContext(ctx, os.Args[0], helperArgs...)
+		},
+		// The host's PATH must not decide which commands run: by default no
+		// command is found, so software-properties-common is installed first.
+		lookPath: func(name string) (string, error) {
+			return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 		},
 		now:            time.Now,
 		sleep:          func(time.Duration) {},

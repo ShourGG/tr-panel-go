@@ -5,10 +5,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"terraria-panel/config"
 	"terraria-panel/models"
@@ -152,16 +152,83 @@ func escapeTerrariaSafeArgument(value string) string {
 	return strings.ReplaceAll(value, "%", "%25")
 }
 
-// percentEscapeSequence matches what Uri.UnescapeDataString decodes.
-var percentEscapeSequence = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+// unescapesAsTerrariaSafeArgument reports whether Terraria's
+// Uri.UnescapeDataString changes value. It decodes every %XX sequence of an
+// ASCII byte and every run of %XX sequences that forms valid UTF-8 ("%C3%A9"
+// is "é"); a sequence that is not valid UTF-8 ("%FF", a lone "%C3") is kept
+// as it is.
+func unescapesAsTerrariaSafeArgument(value string) bool {
+	var run []byte
+	flush := func() bool {
+		for len(run) > 0 {
+			// Every byte of the run is >= 0x80, so a decoded rune is at least
+			// two bytes long; an invalid byte decodes to (RuneError, 1).
+			_, size := utf8.DecodeRune(run)
+			if size > 1 {
+				return true
+			}
+			run = run[1:]
+		}
+		return false
+	}
+	for index := 0; index < len(value); {
+		if value[index] == '%' && index+2 < len(value) && isHexDigit(value[index+1]) && isHexDigit(value[index+2]) {
+			decoded := unhex(value[index+1])<<4 | unhex(value[index+2])
+			if decoded < utf8.RuneSelf {
+				return true
+			}
+			run = append(run, decoded)
+			index += 3
+			continue
+		}
+		if flush() {
+			return true
+		}
+		index++
+	}
+	return flush()
+}
 
-// warnChangedPercentPassword logs when a vanilla or TShock room password is
-// enforced differently than in v1.5.4 and earlier. Those versions wrote the
-// password unescaped, so Terraria decoded a %XX sequence ("abc%41" was
-// enforced as "abcA"); it is now enforced exactly as stored and shown in the
-// panel. tModLoader configs were already escaped.
-func warnChangedPercentPassword(room *models.Room) {
-	if !percentEscapeSequence.MatchString(room.Password) {
+func isHexDigit(c byte) bool {
+	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+}
+
+func unhex(c byte) byte {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0'
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10
+	default:
+		return c - 'A' + 10
+	}
+}
+
+// warnChangedPercentPassword logs when the start that is about to rewrite
+// configPath changes which password a vanilla or TShock room enforces. v1.5.4
+// and earlier wrote the password unescaped, so Terraria decoded its %XX
+// sequences ("abc%41" was enforced as "abcA"); it is now enforced exactly as
+// stored and shown in the panel. The warning is logged once per room: only
+// while the config on disk is still the unescaped one an earlier version
+// wrote for this password, and only if Terraria really decoded it. A room
+// created or started since the upgrade has no such config. tModLoader configs
+// were already escaped.
+func warnChangedPercentPassword(room *models.Room, configPath string) {
+	if !unescapesAsTerrariaSafeArgument(room.Password) {
+		return
+	}
+	content, err := os.ReadFile(configPath)
+	if err != nil {
+		return
+	}
+	oldFormat := false
+	for _, line := range strings.Split(string(content), "\n") {
+		if strings.TrimRight(line, "\r") == "password="+room.Password {
+			oldFormat = true
+			break
+		}
+	}
+	if !oldFormat {
 		return
 	}
 	log.Printf("[WARN] 房间 #%d 的密码包含 %%XX 形式的字符（例如 %%41）。v1.5.4 及更早版本写入 Vanilla/TShock 配置时，泰拉瑞亚会把这类字符解码，"+

@@ -72,6 +72,46 @@ func detectSingleRoomWorldFile(roomDir string, serverType string) string {
 	return ""
 }
 
+// findWorldFileInDir returns the path of the world file worldFileName in dir.
+// A file whose extension differs only in case also matches (Foo.WLD for
+// Foo.wld): the existing-world list (listRoomWorldFiles) offers such a file,
+// a room's world name always ends in a lower-case extension
+// (normalizeRoomWorldFile), and worlds imported before v1.5.5 kept the
+// uploaded extension. Without this a case-sensitive file system would not find
+// the world the user picked.
+func findWorldFileInDir(dir string, worldFileName string) (string, bool) {
+	exact := filepath.Join(dir, worldFileName)
+	if _, err := os.Stat(exact); err == nil {
+		return exact, true
+	}
+	ext := filepath.Ext(worldFileName)
+	if ext == "" {
+		return "", false
+	}
+	stem := strings.TrimSuffix(worldFileName, ext)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		entryExt := filepath.Ext(name)
+		if entry.IsDir() || !strings.EqualFold(entryExt, ext) || strings.TrimSuffix(name, entryExt) != stem {
+			continue
+		}
+		return filepath.Join(dir, name), true
+	}
+	return "", false
+}
+
+// trimWorldExtension removes worldExt from a world file name, ignoring case.
+func trimWorldExtension(worldFileName string, worldExt string) string {
+	if len(worldFileName) >= len(worldExt) && strings.EqualFold(worldFileName[len(worldFileName)-len(worldExt):], worldExt) {
+		return worldFileName[:len(worldFileName)-len(worldExt)]
+	}
+	return worldFileName
+}
+
 func roomWorldDirectories(roomDir string, serverType string) []string {
 	if strings.EqualFold(strings.TrimSpace(serverType), "tmodloader") {
 		return []string{filepath.Join(roomDir, "Worlds"), roomDir}
@@ -157,10 +197,16 @@ func listRoomWorldFiles(serverType string) []WorldInfo {
 			return
 		}
 		for _, file := range files {
-			if file.IsDir() || !strings.EqualFold(filepath.Ext(file.Name()), worldExt) || seen[file.Name()] {
+			if file.IsDir() || !strings.EqualFold(filepath.Ext(file.Name()), worldExt) {
 				continue
 			}
-			seen[file.Name()] = true
+			// Foo.WLD and Foo.wld are the same room world name: the copy at
+			// start ignores the extension's case (findWorldFileInDir).
+			key := trimWorldExtension(file.Name(), worldExt) + worldExt
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			worlds = append(worlds, WorldInfo{Name: file.Name(), Source: source, Path: filepath.Join(dir, file.Name())})
 		}
 	}

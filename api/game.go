@@ -2951,8 +2951,7 @@ func runUbuntuDotNetInstallSteps(runner *packageCommandRunner, systemLabel, repo
 	}
 
 	runner.report(fmt.Sprintf("检测到系统 %s，准备安装 .NET %s", systemLabel, runtimeVersion), 91)
-	runner.report("准备 Ubuntu .NET 软件源，正在安装 software-properties-common", 91)
-	if output, err := runner.run(91, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common"); err != nil {
+	if output, err := ensureAddAptRepository(runner, 91); err != nil {
 		return stepFailure(err, "安装 software-properties-common 失败", output)
 	}
 
@@ -2962,7 +2961,7 @@ func runUbuntuDotNetInstallSteps(runner *packageCommandRunner, systemLabel, repo
 	}
 
 	runner.report(fmt.Sprintf("已添加 %s 源，更新软件包列表...", repoName), 92)
-	updateWarning, output, err := runner.refreshDotNetPackageLists(92, "更新软件包列表")
+	updateWarning, output, err := runner.refreshDotNetPackageLists(92, "更新软件包列表", dotNetAptSourcesForRepo(repoName))
 	if err != nil {
 		return stepFailure(err, dotNetAptUpdateFailure, output)
 	}
@@ -2972,6 +2971,24 @@ func runUbuntuDotNetInstallSteps(runner *packageCommandRunner, systemLabel, repo
 		return stepFailure(err, fmt.Sprintf("安装 .NET %s 失败", runtimeVersion)+dotNetAptUpdateWarningHint(updateWarning), output)
 	}
 	return nil
+}
+
+// ensureAddAptRepository installs software-properties-common, which provides
+// add-apt-repository, only when that command is missing. Ubuntu server images
+// ship it. Skipping the install matters on a system whose packages have unmet
+// dependencies, for example after a failed install of mixed Microsoft and
+// Ubuntu .NET packages: apt refuses every install until that is fixed, and
+// the repair would stop here, while the steps that follow (adding the PPA,
+// refreshing the lists, removing the old .NET packages) still work and the
+// removal clears the broken .NET packages. If apt still refuses a step, the
+// runner says to run "apt --fix-broken install" (isAptUnmetDependenciesError).
+func ensureAddAptRepository(runner *packageCommandRunner, progress int) (string, error) {
+	if runner.hasCommand("add-apt-repository") {
+		runner.report("已有 add-apt-repository，跳过安装 software-properties-common", progress)
+		return "", nil
+	}
+	runner.report("准备 Ubuntu .NET 软件源，正在安装 software-properties-common", progress)
+	return runner.run(progress, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common")
 }
 
 // The apt configuration files of the repair are replaceable in tests, which
@@ -2995,8 +3012,9 @@ var (
 // a failure stops the repair while the current runtimes, which rooms of other
 // server types may still be using, keep working.
 func runUbuntuDotNetRepairSteps(runner *packageCommandRunner, repoName string) error {
-	// Errors that already say what to do (time limit, interrupted dpkg) are
-	// returned as is; other failures keep the command output for diagnosis.
+	// Errors that already say what to do (time limit, interrupted dpkg, unmet
+	// dependencies) are returned as is; other failures keep the command output
+	// for diagnosis.
 	stepError := func(stepErr error, failure, output string) error {
 		if actionErr, ok := asPackageCommandActionError(stepErr); ok {
 			return actionErr
@@ -3016,8 +3034,7 @@ func runUbuntuDotNetRepairSteps(runner *packageCommandRunner, repoName string) e
 	}
 	removeMicrosoftDotNetSourceFiles()
 
-	runner.report("安装 software-properties-common", 18)
-	if output, stepErr := runner.run(18, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common"); stepErr != nil {
+	if output, stepErr := ensureAddAptRepository(runner, 18); stepErr != nil {
 		return stepError(stepErr, "安装 software-properties-common 失败", output)
 	}
 
@@ -3032,7 +3049,7 @@ func runUbuntuDotNetRepairSteps(runner *packageCommandRunner, repoName string) e
 	}
 
 	runner.report("更新软件包列表", 40)
-	updateWarning, output, err := runner.refreshDotNetPackageLists(40, "更新软件包列表")
+	updateWarning, output, err := runner.refreshDotNetPackageLists(40, "更新软件包列表", dotNetAptSourcesForRepo(repoName))
 	if err != nil {
 		return stepError(err, dotNetAptUpdateFailure+"。已安装的 .NET 运行时尚未改动", output)
 	}

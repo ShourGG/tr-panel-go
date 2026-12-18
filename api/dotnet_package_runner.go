@@ -36,16 +36,36 @@ var aptUpdateArgs = []string{"update", "-qq", "-o", "APT::Update::Error-Mode=any
 // warning, and the lists of every other source are still refreshed.
 var aptUpdateLenientArgs = []string{"update", "-qq"}
 
-// dotNetAptSourceMarkers identify the .NET package sources in apt-get update
-// output: the Ubuntu backports PPA (current and old Launchpad host) and the
-// Microsoft repository used on Debian 12.
-var dotNetAptSourceMarkers = []string{
+// ubuntuDotNetAptSources identify the source the Ubuntu install and repair set
+// up, the dotnet/backports PPA (current and old Launchpad host), in apt-get
+// update output. Microsoft repositories are not among them: the Ubuntu path
+// does not install from them, and a host can have several (microsoft-prod from
+// Microsoft's older .NET instructions, VS Code, Azure CLI, SQL Server).
+var ubuntuDotNetAptSources = []string{
 	"ppa.launchpadcontent.net/dotnet/",
 	"ppa.launchpad.net/dotnet/",
-	"packages.microsoft.com",
+}
+
+// debianDotNetAptSources identify the Microsoft repository the Debian 12
+// install sets up (packages-microsoft-prod.deb lists
+// https://packages.microsoft.com/debian/12/prod). Other repositories on
+// packages.microsoft.com do not provide .NET for Debian 12.
+var debianDotNetAptSources = []string{
+	"packages.microsoft.com/debian/12/prod",
+}
+
+// dotNetAptSourcesForRepo returns the markers of the .NET source that the
+// install or repair for repoName (see dotNetRepoForDistro) refreshes.
+func dotNetAptSourcesForRepo(repoName string) []string {
+	if repoName == debianDotNetRepo {
+		return debianDotNetAptSources
+	}
+	return ubuntuDotNetAptSources
 }
 
 // refreshDotNetPackageLists runs apt-get update for a .NET install or repair.
+// dotNetSources are the markers of the .NET source being set up
+// (dotNetAptSourcesForRepo).
 //
 // The update is strict first, so a .NET source that cannot be fetched fails
 // right here with apt's own error lines. A failure that names only other
@@ -54,8 +74,11 @@ var dotNetAptSourceMarkers = []string{
 // concern .NET, and v1.5.4 and earlier ignored it on Ubuntu: the lists are then
 // refreshed again with apt's default behaviour and the install continues. The
 // returned warning names those sources so a later failure can mention them.
-// A failure whose output names no source at all stays a failure.
-func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel string) (warning string, output string, err error) {
+// Only apt's error lines decide whether the .NET source failed; a warning that
+// names it (for example "Key is stored in legacy trusted.gpg keyring") does not
+// mean it could not be fetched. A failure whose output names no source at all
+// stays a failure.
+func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel string, dotNetSources []string) (warning string, output string, err error) {
 	output, err = r.run(progress, stepLabel, "apt-get", aptUpdateArgs...)
 	if err == nil {
 		return "", output, nil
@@ -64,7 +87,16 @@ func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel
 		return "", output, err
 	}
 	failures := aptUpdateSourceFailureLines(output)
-	if len(failures) == 0 || mentionsDotNetAptSource(output) {
+	if mentionsAptSource(failures, dotNetSources) {
+		return "", output, err
+	}
+	if len(failures) == 0 {
+		// With Error-Mode=any apt reports every fetch failure as an error. If a
+		// failed update still names its sources only in warnings, keep the
+		// behaviour of v1.5.4: those sources do not stop the install.
+		failures = aptUpdateSourceWarningLines(output)
+	}
+	if len(failures) == 0 {
 		return "", output, err
 	}
 	warning = strings.Join(failures, "；")
@@ -77,30 +109,45 @@ func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel
 	return warning, lenientOutput, nil
 }
 
-// aptUpdateSourceFailureLines returns the lines of failed apt-get update
+// aptUpdateSourceFailureLines returns the error lines of failed apt-get update
 // output that name a source by URL ("E: Failed to fetch https://...",
-// "Err:3 https://...", "W: ... 'https://...' ..."). Progress lines of
-// successful fetches are skipped; with -qq apt does not print them anyway.
+// "E: The repository 'https://...' ...", "Err:3 https://..."). Warnings
+// ("W: ...") are not failures; progress lines of successful fetches are not
+// either, and with -qq apt does not print them anyway.
 func aptUpdateSourceFailureLines(output string) []string {
+	return aptUpdateSourceLines(output, "E:", "Err:")
+}
+
+// aptUpdateSourceWarningLines returns the "W:" lines that name a source by URL.
+func aptUpdateSourceWarningLines(output string) []string {
+	return aptUpdateSourceLines(output, "W:")
+}
+
+func aptUpdateSourceLines(output string, prefixes ...string) []string {
 	var lines []string
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.Contains(line, "://") {
 			continue
 		}
-		if strings.HasPrefix(line, "Hit:") || strings.HasPrefix(line, "Get:") || strings.HasPrefix(line, "Ign:") {
-			continue
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(line, prefix) {
+				lines = append(lines, line)
+				break
+			}
 		}
-		lines = append(lines, line)
 	}
 	return lines
 }
 
-func mentionsDotNetAptSource(output string) bool {
-	lower := strings.ToLower(output)
-	for _, marker := range dotNetAptSourceMarkers {
-		if strings.Contains(lower, marker) {
-			return true
+// mentionsAptSource reports whether one of lines names one of the sources.
+func mentionsAptSource(lines []string, sources []string) bool {
+	for _, line := range lines {
+		lower := strings.ToLower(line)
+		for _, source := range sources {
+			if strings.Contains(lower, source) {
+				return true
+			}
 		}
 	}
 	return false
@@ -139,6 +186,7 @@ func asPackageCommandActionError(err error) (*packageCommandActionError, bool) {
 // the budget is the single knob that gives it more time.
 type packageCommandRunner struct {
 	commandContext func(context.Context, string, ...string) *exec.Cmd
+	lookPath       func(string) (string, error) // exec.LookPath when nil
 	now            func() time.Time
 	sleep          func(time.Duration)
 	report         func(message string, progress int)
@@ -167,6 +215,7 @@ func newDotNetPackageCommandRunner(gameType, action, manual string) (*packageCom
 	}
 	runner := &packageCommandRunner{
 		commandContext: exec.CommandContext,
+		lookPath:       exec.LookPath,
 		now:            time.Now,
 		sleep:          time.Sleep,
 		report: func(message string, progress int) {
@@ -270,6 +319,13 @@ func (r *packageCommandRunner) run(progress int, stepLabel, name string, args ..
 			return output, &packageCommandActionError{message: stepLabel + " 失败：dpkg 上次运行被中断，系统软件包处于未完成状态。" +
 				"请先在服务器终端执行 sudo dpkg --configure -a（root 用户可省略 sudo），完成后再重试。"}
 		}
+		if isAptUnmetDependenciesError(output) {
+			return output, &packageCommandActionError{message: stepLabel + " 失败：系统中已有软件包的依赖关系未满足（apt 提示 Unmet dependencies），" +
+				"修好之前 apt 不会再安装或卸载任何软件包。请先在服务器终端执行 sudo apt --fix-broken install（root 用户可省略 sudo）并按提示确认，完成后再重试。" +
+				"如果这条命令因为 .NET 软件包互相冲突而失败（例如提示 trying to overwrite … dotnet），" +
+				"可以先执行 sudo apt-get remove 'dotnet*' 'aspnet*' 'netstandard*' 卸载全部 .NET 软件包（使用 .NET 的房间在重新安装前无法启动），" +
+				"再回到面板重试，面板会重新安装需要的 .NET 运行时。"}
+		}
 		if !isPackageManagerLockError(output) || attempt >= r.lockRetries {
 			return output, err
 		}
@@ -339,4 +395,24 @@ func (r *packageCommandRunner) commandEnv(name string) []string {
 // the command itself untranslated.
 func isDpkgInterruptedError(output string) bool {
 	return strings.Contains(output, "dpkg was interrupted") || strings.Contains(output, "dpkg --configure -a")
+}
+
+// isAptUnmetDependenciesError matches apt's refusal to change anything while
+// installed packages have unmet dependencies: "E: Unmet dependencies. Try 'apt
+// --fix-broken install' with no packages (or specify a solution)." (older apt:
+// 'apt-get -f install'). Translated locales keep the command untranslated. A
+// request that merely cannot be resolved ("you have held broken packages") is
+// a different failure and keeps apt's own output.
+func isAptUnmetDependenciesError(output string) bool {
+	return strings.Contains(output, "--fix-broken install") || strings.Contains(output, "apt-get -f install")
+}
+
+// hasCommand reports whether name is found on PATH.
+func (r *packageCommandRunner) hasCommand(name string) bool {
+	lookPath := r.lookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	_, err := lookPath(name)
+	return err == nil
 }

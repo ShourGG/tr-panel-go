@@ -922,6 +922,7 @@ export default {
     modDownloading: 'This mod is already downloading',
     confirmUnknownMod: 'The mod ({title}) has unknown type. Continue downloading?',
     confirmClientOnlyMod: 'The mod "{title}" is client-only: a tModLoader dedicated server does not load such mods, so downloading it to the server mod library has no effect in rooms. Players install it in their own game instead. Download anyway?',
+    confirmGuessedClientOnlyMod: 'The mod "{title}" does not declare which side it runs on; judging by its tags, it may be client-only. If so, a tModLoader dedicated server does not load it, and downloading it to the server mod library has no effect in rooms. If the guess is wrong, it loads normally. Download anyway?',
     confirmDownload: 'Download mod "{title}"?',
     prepareDownload: 'Preparing download...',
     downloadStarted: 'Download started, please wait...',

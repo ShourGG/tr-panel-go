@@ -421,7 +421,7 @@ import { importWorld, type WorldGenerationTask } from '@/api/world'
 import { useSharedWorldGeneration } from '@/features/rooms/composables/useSharedWorldGeneration'
 import { getModProfiles } from '@/api/modConfig'
 import { checkGameInstalled, type InstalledGameStatus, type RoomServerType } from '@/api/system'
-import { DEFAULT_ROOM_EVIL_TYPE, ROOM_WORLD_ERROR_TOAST_MS, canChooseRoomEvilType, isRoomWorldConflictError, roomEvilTypeForServer } from '@/features/rooms/utils/roomWorld'
+import { DEFAULT_ROOM_EVIL_TYPE, canChooseRoomEvilType, isRoomWorldConflictError, roomEvilTypeForServer, toastRoomActionError } from '@/features/rooms/utils/roomWorld'
 
 import Card from '@/components/ui/card/Card.vue'
 import CardHeader from '@/components/ui/card/CardHeader.vue'
@@ -630,27 +630,20 @@ const showEditModal = (room: any) => {
   createModalVisible.value = true
 }
 
-// Room create, update, start and restart requests are sent with
+// Room create, update, start, restart, stop and delete requests are sent with
 // suppressErrorToast, so the API client does not toast their errors and
 // RoomList reports each error exactly once. The world errors
 // (ROOM_WORLD_CONFLICT_CODES) are long explanations of what to do: a create
 // conflict stays inline in the dialog (roomFormError) and a start or restart
-// error is toasted for ROOM_WORLD_ERROR_TOAST_MS instead of the 3-second default.
+// error is toasted for ROOM_WORLD_ERROR_TOAST_MS instead of the 3-second default
+// (toastRoomActionError, shared with the Dashboard).
 const roomRequestOptions = { suppressErrorToast: true }
 const roomFormError = ref('')
 watch(
   () => [formData.value.serverType, formData.value.worldMode, formData.value.worldName, formData.value.worldFile],
   () => { roomFormError.value = '' }
 )
-const roomActionErrorText = (error: any) =>
-  error?.status === 0 ? t('rooms.requestNetworkError') : (error?.message || t('common.error'))
-const toastRoomActionError = (error: any) => {
-  if (isRoomWorldConflictError(error)) {
-    message.error(error.message, ROOM_WORLD_ERROR_TOAST_MS)
-    return
-  }
-  message.error(roomActionErrorText(error))
-}
+const reportRoomActionError = (error: unknown) => toastRoomActionError(error, message.error, t)
 
 const handleSave = async () => {
   if (savingRoom.value || (!isEditMode.value && !canCreateRoom.value)) return
@@ -707,7 +700,7 @@ const handleSave = async () => {
     if (createModalVisible.value && isRoomWorldConflictError(error)) {
       roomFormError.value = error.message
     } else {
-      toastRoomActionError(error)
+      reportRoomActionError(error)
     }
   } finally {
     savingRoom.value = false
@@ -806,11 +799,11 @@ const handleDelete = async (room: any) => {
   })
   if (!confirmed) return
   try {
-    await deleteRoom(room.id)
+    await deleteRoom(room.id, roomRequestOptions)
     message.success(t('common.success'))
     loadData()
   } catch (error: any) {
-    message.error(error.message || t('common.error'))
+    reportRoomActionError(error)
   }
 }
 
@@ -821,7 +814,7 @@ const handleStart = async (room: any) => {
     message.success(t('common.success'))
     loadData()
   } catch (error: any) {
-    toastRoomActionError(error)
+    reportRoomActionError(error)
   } finally {
     actionLoadingId.value = null
   }
@@ -830,11 +823,11 @@ const handleStart = async (room: any) => {
 const handleStop = async (room: any) => {
   actionLoadingId.value = room.id
   try {
-    await stopRoom(room.id)
+    await stopRoom(room.id, roomRequestOptions)
     message.success(t('common.success'))
     loadData()
   } catch (error: any) {
-    message.error(error.message || t('common.error'))
+    reportRoomActionError(error)
   } finally {
     actionLoadingId.value = null
   }
@@ -847,7 +840,7 @@ const handleRestart = async (room: any) => {
     message.success(t('common.success'))
     loadData()
   } catch (error: any) {
-    toastRoomActionError(error)
+    reportRoomActionError(error)
   } finally {
     actionLoadingId.value = null
   }

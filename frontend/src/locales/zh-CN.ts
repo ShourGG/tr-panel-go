@@ -922,6 +922,7 @@ export default {
     modDownloading: '此模组正在下载中',
     confirmUnknownMod: '该模组（{title}）的类型未知。你确定要继续下载吗？',
     confirmClientOnlyMod: '模组“{title}”标记为仅客户端：tModLoader 专用服务器不会加载这类模组，下载到服务器模组库后也不会在房间中生效，需要玩家在自己的客户端安装。仍要下载吗？',
+    confirmGuessedClientOnlyMod: '模组“{title}”没有声明运行端，面板根据它的标签推测它可能仅在客户端生效。如果确实如此，tModLoader 专用服务器不会加载它，下载到服务器模组库后也不会在房间中生效；如果推测有误，它会正常加载。仍要下载吗？',
     confirmDownload: '确定要下载模组 "{title}" 吗？',
     prepareDownload: '准备下载...',
     downloadStarted: '开始下载，请稍候...',

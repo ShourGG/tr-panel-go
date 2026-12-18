@@ -30,6 +30,28 @@ export function isRoomWorldConflictError(error: unknown): boolean {
   return status === 409 && typeof code === 'string' && ROOM_WORLD_CONFLICT_CODES.includes(code)
 }
 
+// Reports a failed room action (create, update, start, restart, stop, delete) once.
+// The caller sends the request with { suppressErrorToast: true }, so the API client
+// does not toast it as well. A world error is shown for ROOM_WORLD_ERROR_TOAST_MS
+// because its message is a long instruction; a request that got no response says
+// so; anything else shows the error's own message.
+export function toastRoomActionError(
+  error: unknown,
+  showError: (text: string, durationMs?: number) => void,
+  t: (key: string) => string
+): void {
+  const { message, status } = (error ?? {}) as { message?: unknown; status?: unknown }
+  if (isRoomWorldConflictError(error) && typeof message === 'string' && message) {
+    showError(message, ROOM_WORLD_ERROR_TOAST_MS)
+    return
+  }
+  if (status === 0) {
+    showError(t('rooms.requestNetworkError'))
+    return
+  }
+  showError(typeof message === 'string' && message ? message : t('common.error'))
+}
+
 // Only TShock has a world-evil launch option (-worldevil). The vanilla
 // dedicated server and tModLoader always pick Corruption or Crimson at random
 // when they create a world, so the choice is disabled for them.
