@@ -1,5 +1,5 @@
 <template>
-  <Dialog v-model="visible" :title="t('mods.uploadMod')" :close-on-outside="!uploading">
+  <Dialog v-model="visible" :title="t('mods.uploadMod')" :close-on-outside="!uploading" :before-close="allowClose">
     <div class="py-4">
       <div
         class="border-2 border-dashed rounded-xl p-8 text-center transition-colors cursor-pointer"
@@ -49,6 +49,20 @@
         ></progress>
       </div>
 
+      <!-- X / Esc / Cancel while uploading: closing aborts the upload, so ask here first. -->
+      <div
+        v-if="confirmingClose"
+        role="alert"
+        aria-live="assertive"
+        class="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-foreground"
+      >
+        <p>{{ t('mods.uploadCancelConfirm') }}</p>
+        <div class="mt-3 flex justify-end gap-2">
+          <Button size="sm" variant="outline" @click="keepUploading">{{ t('mods.uploadKeepGoing') }}</Button>
+          <Button size="sm" variant="destructive" @click="cancelUpload">{{ t('mods.uploadCancelAndClose') }}</Button>
+        </div>
+      </div>
+
       <!-- Inline error: stays next to the upload until the next attempt instead of in an auto-dismissed toast. -->
       <p
         v-if="uploadError"
@@ -60,7 +74,7 @@
 
     <template #footer>
       <div class="flex justify-end gap-2 mt-4">
-        <Button variant="outline" :disabled="uploading" @click="handleCancel">{{ t('common.cancel') }}</Button>
+        <Button variant="outline" @click="handleCancel">{{ t('common.cancel') }}</Button>
         <Button :loading="uploading" :disabled="!selectedFile" @click="handleOk">{{ t('common.upload') }}</Button>
       </div>
     </template>
@@ -88,9 +102,12 @@ const props = defineProps<Props>()
 const emit = defineEmits<{
   'update:open': [value: boolean]
   success: [payload: { name: string }]
-  // Only for failures after the modal was closed mid-upload (X / Esc) while the page
-  // is still mounted: the parent knows whether another dialog still covers the page
-  // and picks the error surface.
+  // A failure that arrives while the page is mounted but the modal is closed. The user
+  // cannot get there: X, Escape, the backdrop and the footer button all ask first
+  // (allowClose), and a confirmed close aborts the upload, which then ends silently.
+  // Only a parent that sets `open` to false mid-upload would reach it (none does);
+  // the parent then picks the error surface, since it knows whether another dialog
+  // still covers the page.
   error: [payload: { fileName: string; message: string }]
 }>()
 
@@ -104,10 +121,15 @@ const selectedFile = ref<File | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const isDragging = ref(false)
 const uploadError = ref('')
+// Shown when a close is requested while the upload runs (see allowClose).
+const confirmingClose = ref(false)
+// Aborts the running upload once the user confirms closing the modal.
+let uploadAbort: AbortController | null = null
 
 watch(() => props.open, (newVal) => {
   visible.value = newVal
   uploadError.value = ''
+  confirmingClose.value = false
   if (!newVal) {
     selectedFile.value = null
     isDragging.value = false
@@ -118,8 +140,9 @@ watch(visible, (newVal) => {
   emit('update:open', newVal)
 })
 
-// The request outlives the Mods page (no KeepAlive, no abort yet). Vue drops emits
-// from unmounted components, so after navigation the result must be toasted here.
+// The request outlives the Mods page (no KeepAlive; only a confirmed close aborts it).
+// Vue drops emits from unmounted components, so after navigation the result must be
+// toasted here.
 let unmounted = false
 onUnmounted(() => {
   unmounted = true
@@ -187,6 +210,8 @@ const handleOk = async () => {
     return
   }
   uploadError.value = ''
+  const abort = new AbortController()
+  uploadAbort = abort
 
   try {
     uploading.value = true
@@ -196,7 +221,7 @@ const handleOk = async () => {
       if (!total) return
       uploadPercent.value = Math.min(100, Math.floor((loaded / total) * 100))
       uploadSent.value = loaded >= total
-    })
+    }, abort.signal)
     if (!res?.success) {
       throw new Error(res?.error || '')
     }
@@ -210,6 +235,11 @@ const handleOk = async () => {
     // The parent knows which context opened the modal and reports success there.
     emit('success', { name })
   } catch (error) {
+    // Cancelled from the close confirmation: the user dropped this upload on purpose,
+    // so there is no failure to report anywhere.
+    if (abort.signal.aborted) {
+      return
+    }
     const text = modUploadErrorMessage(error, t)
     if (unmounted) {
       // Checked first: after a back navigation `visible` can still be true, but the
@@ -220,16 +250,48 @@ const handleOk = async () => {
       // close and reopen mid-upload no file is selected, so name the file that failed.
       uploadError.value = selectedFile.value === file ? text : t('mods.uploadFailedNamed', { name: file.name, reason: text })
     } else {
-      // Closed mid-upload: the inline alert is gone. The parent knows whether the
-      // profile editor is still open and keeps the failure next to it, so let it decide.
+      // The modal was closed through `open` without the close confirmation (see the
+      // 'error' emit): the inline alert is gone. The parent knows whether the profile
+      // editor is still open and keeps the failure next to it, so let it decide.
       emit('error', { fileName: file.name, message: text })
     }
   } finally {
     uploading.value = false
+    confirmingClose.value = false
+    if (uploadAbort === abort) {
+      uploadAbort = null
+    }
   }
 }
 
-const handleCancel = () => {
+// Every close path (Dialog X / Escape / backdrop and the footer button) asks here.
+// Closing aborts a running upload, so ask first. The question is shown inside the
+// modal, next to the progress it is about, and keeps the modal's own keyboard and
+// backdrop handling. (The global confirm dialog would also be visible here: it uses
+// Dialog's 'confirm' layer above page dialogs.)
+const allowClose = () => {
+  if (!uploading.value) {
+    return true
+  }
+  confirmingClose.value = true
+  return false
+}
+
+const keepUploading = () => {
+  confirmingClose.value = false
+}
+
+// Confirmed: stop sending the file (the server discards an incomplete upload),
+// then close. The aborted request settles silently in handleOk.
+const cancelUpload = () => {
+  confirmingClose.value = false
+  uploadAbort?.abort()
   visible.value = false
+}
+
+const handleCancel = () => {
+  if (allowClose()) {
+    visible.value = false
+  }
 }
 </script>

@@ -2,7 +2,11 @@ package api
 
 import (
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -17,6 +21,72 @@ const tModLoaderRoomConfigSuffix = "-tmodloader.txt"
 
 func tModLoaderRoomConfigPath(roomID int) string {
 	return filepath.Join(config.DataDir, "configs", fmt.Sprintf("room-%d%s", roomID, tModLoaderRoomConfigSuffix))
+}
+
+// writeRoomServerConfigFile publishes a generated server config. Every such
+// file carries the room password, so it is kept owner-readable only.
+// os.WriteFile keeps the mode of an existing file, and a file-manager save or
+// upload republishes these room-owned paths as 0644, so an existing file is
+// tightened before the password is written into it.
+func writeRoomServerConfigFile(path string, content string) error {
+	if err := os.Chmod(path, 0600); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("设置配置文件权限失败: %w", err)
+	}
+	return os.WriteFile(path, []byte(content), 0600)
+}
+
+// roomServerConfigPatterns match the generated per-room server configs in
+// data/configs (see generatedRoomConfigPaths).
+var roomServerConfigPatterns = []string{"room-*-config.txt", "room-*-tshock.properties", "room-*" + tModLoaderRoomConfigSuffix}
+
+// RestrictRoomServerConfigPermissions runs at startup and makes the existing
+// generated room configs owner-readable only. A start rewrites the config of
+// its room with mode 0600 (writeRoomServerConfigFile), but v1.5.4 and earlier
+// wrote the vanilla and TShock configs, which contain the room password, with
+// mode 0644, and a room that is not started again would keep such a file.
+// Only regular files with the generated names are changed (no symlinks). It
+// returns how many files were tightened. Windows has no such permission bits.
+func RestrictRoomServerConfigPermissions() (int, error) {
+	if runtime.GOOS == "windows" {
+		return 0, nil
+	}
+	configDir := filepath.Join(config.DataDir, "configs")
+	entries, err := os.ReadDir(configDir)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	tightened := 0
+	var failures []string
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !matchesRoomServerConfigName(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.Mode().Perm()&0077 == 0 {
+			continue
+		}
+		if err := os.Chmod(filepath.Join(configDir, entry.Name()), 0600); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", entry.Name(), err))
+			continue
+		}
+		tightened++
+	}
+	if len(failures) > 0 {
+		return tightened, fmt.Errorf("收紧房间配置文件权限失败: %s", strings.Join(failures, "; "))
+	}
+	return tightened, nil
+}
+
+func matchesRoomServerConfigName(name string) bool {
+	for _, pattern := range roomServerConfigPatterns {
+		if matched, _ := filepath.Match(pattern, name); matched {
+			return true
+		}
+	}
+	return false
 }
 
 // serverConfigWriter renders Terraria-style "key=value" server config lines.
@@ -72,8 +142,74 @@ func rejectServerConfigLineBreak(label string, value string) error {
 // the value through Main.ConvertFromSafeArgument (Uri.UnescapeDataString), so
 // a literal "%41" would otherwise become "A". Escaping only '%' is sufficient
 // for an exact round trip because no other percent sequences remain.
+//
+// This is not specific to tModLoader. The IL of Terraria.Main.LoadDedConfig
+// does the same in the vanilla 1.4.4.9 TerrariaServer.exe and in the
+// OTAPI.dll shipped with TShock 5.2.4 and 6.2.1 (the "password=" literal is
+// followed by a call to Main.ConvertFromSafeArgument, whose body calls
+// System.Uri.UnescapeDataString), so vanilla and TShock configs use it too.
 func escapeTerrariaSafeArgument(value string) string {
 	return strings.ReplaceAll(value, "%", "%25")
+}
+
+// percentEscapeSequence matches what Uri.UnescapeDataString decodes.
+var percentEscapeSequence = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+
+// warnChangedPercentPassword logs when a vanilla or TShock room password is
+// enforced differently than in v1.5.4 and earlier. Those versions wrote the
+// password unescaped, so Terraria decoded a %XX sequence ("abc%41" was
+// enforced as "abcA"); it is now enforced exactly as stored and shown in the
+// panel. tModLoader configs were already escaped.
+func warnChangedPercentPassword(room *models.Room) {
+	if !percentEscapeSequence.MatchString(room.Password) {
+		return
+	}
+	log.Printf("[WARN] 房间 #%d 的密码包含 %%XX 形式的字符（例如 %%41）。v1.5.4 及更早版本写入 Vanilla/TShock 配置时，泰拉瑞亚会把这类字符解码，"+
+		"实际生效的密码与面板中显示的不同；现在按面板中显示的原样生效，之前用解码后的密码进入的玩家需要改用面板中显示的密码", room.ID)
+}
+
+// buildVanillaServerConfig renders the vanilla dedicated server's -config
+// file. The dedicated server's config has no world-evil key and no launch
+// option for it, so autocreated vanilla worlds always get a random evil.
+func buildVanillaServerConfig(room *models.Room, worldPath string, roomDir string, worldExists bool) (string, error) {
+	writer := &serverConfigWriter{}
+	writer.set("maxplayers", "最大玩家数", strconv.Itoa(room.MaxPlayers))
+	writer.set("world", "世界文件路径", worldPath)
+	writer.set("worldpath", "世界目录", roomDir+"/")
+	writer.set("port", "端口", strconv.Itoa(room.Port))
+	// Escaping leaves CR/LF untouched, so set() still rejects them.
+	writer.set("password", "房间密码", escapeTerrariaSafeArgument(room.Password))
+	writer.set("worldname", "世界名称", strings.TrimSuffix(room.WorldFile, ".wld"))
+	writer.set("autocreate", "世界大小", roomAutocreateValue(worldExists, room.WorldSize))
+	writer.set("difficulty", "世界难度", roomDifficultyValue(room.Difficulty))
+	writer.set("worldrollbackstokeep", "", "10")
+	writer.set("language", "", "zh-Hans")
+	writer.set("seed", "世界种子", strings.TrimSpace(room.Seed))
+	return writer.content()
+}
+
+// buildTShockServerConfig renders the room's TShock -config file. Terraria's
+// config parser has no world-evil key; TShock takes the evil only from its
+// -worldevil launch option (see appendRoomWorldCreationArgs).
+func buildTShockServerConfig(room *models.Room, worldPath string, roomDir string, roomTShockDir string, worldExists bool) (string, error) {
+	writer := &serverConfigWriter{}
+	writer.comment(fmt.Sprintf(" TShock Server Configuration - Room %d", room.ID))
+	writer.set("config", "TShock 配置目录", roomTShockDir+"/")
+	writer.set("world", "世界文件路径", worldPath)
+	writer.set("worldpath", "世界目录", roomDir+"/")
+	writer.set("port", "端口", strconv.Itoa(room.Port))
+	writer.set("maxplayers", "最大玩家数", strconv.Itoa(room.MaxPlayers))
+	// Escaping leaves CR/LF untouched, so set() still rejects them.
+	writer.set("password", "房间密码", escapeTerrariaSafeArgument(room.Password))
+	writer.set("worldname", "世界名称", strings.TrimSuffix(room.WorldFile, ".wld"))
+	writer.set("autocreate", "世界大小", roomAutocreateValue(worldExists, room.WorldSize))
+	writer.set("difficulty", "世界难度", roomDifficultyValue(room.Difficulty))
+	writer.set("language", "", "zh-Hans")
+	writer.set("upnp", "", "0")
+	writer.set("priority", "", "1")
+	writer.set("motd", "TShock 配置目录", roomTShockDir+"/motd.txt")
+	writer.set("seed", "世界种子", strings.TrimSpace(room.Seed))
+	return writer.content()
 }
 
 // buildTModLoaderServerConfig renders the config passed with "-config".

@@ -3,6 +3,7 @@
     :model-value="confirmState.open"
     :title="confirmState.title || t('common.confirm')"
     class="max-w-md"
+    layer="confirm"
     @update:model-value="onModelChange"
   >
     <div class="flex items-start gap-3">

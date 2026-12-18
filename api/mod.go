@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -10,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -79,8 +82,47 @@ var (
 	workshopStaleTTL = 7 * 24 * time.Hour
 )
 
+// steamWorkshopTransportTimeouts bounds each phase of a Steam Web API request.
+type steamWorkshopTransportTimeouts struct {
+	dial           time.Duration
+	tlsHandshake   time.Duration
+	responseHeader time.Duration
+	// HTTP/2 health check: after http2ReadIdle without any frame from Steam the
+	// connection is pinged, and closed if the ping is not answered within http2Ping.
+	http2ReadIdle time.Duration
+	http2Ping     time.Duration
+}
+
+// The response header timeout is shorter than steamWorkshopRequestTTL so a
+// stalled attempt ends inside the transport, which releases its HTTP/2 stream
+// before Do returns, and leaves room for a retry within steamWorkshopSearchTTL.
+var steamWorkshopDefaultTransportTimeouts = steamWorkshopTransportTimeouts{
+	dial:           10 * time.Second,
+	tlsHandshake:   10 * time.Second,
+	responseHeader: 10 * time.Second,
+	http2ReadIdle:  10 * time.Second,
+	http2Ping:      5 * time.Second,
+}
+
+// newSteamWorkshopHTTPTransport returns the transport shared by all Steam Web
+// API requests. The default transport has no response header timeout and no
+// HTTP/2 health check: on a route that silently drops packets a dead HTTP/2
+// connection stayed in the pool, and every later search was multiplexed onto
+// it until the panel restarted.
+func newSteamWorkshopHTTPTransport(timeouts steamWorkshopTransportTimeouts) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: timeouts.dial, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = timeouts.tlsHandshake
+	transport.ResponseHeaderTimeout = timeouts.responseHeader
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: timeouts.http2ReadIdle,
+		PingTimeout:     timeouts.http2Ping,
+	}
+	return transport
+}
+
 var (
-	steamWorkshopHTTPClient = &http.Client{}
+	steamWorkshopHTTPClient = &http.Client{Transport: newSteamWorkshopHTTPTransport(steamWorkshopDefaultTransportTimeouts)}
 	steamWorkshopRequestTTL = 15 * time.Second
 	// Leave time to return stale data or a classified failure before the UI's 30-second timeout.
 	steamWorkshopSearchTTL  = 25 * time.Second
@@ -101,7 +143,11 @@ const (
 // Workshop search is optional and uses the player's own key, while installing
 // by Workshop ID (SteamCMD anonymous download) needs no key at all.
 var (
-	errSteamAPIKeyMissing = errors.New("创意工坊在线搜索需要你自己的 Steam Web API Key（STEAM_API_KEY，可选）；不配置密钥也可以按工坊 ID 安装模组（SteamCMD 匿名下载）。如需搜索，请通过 tr.sh 菜单 [14] 或面板安装目录下的 .env 设置后重启面板")
+	// config.Load re-reads .env on every search but only adds variables the
+	// process does not have yet (config_dotenv_reload_test.go): a first key is
+	// picked up without a restart, while a variable the panel already holds,
+	// even an empty one, only changes after a restart.
+	errSteamAPIKeyMissing = errors.New("创意工坊在线搜索需要你自己的 Steam Web API Key（STEAM_API_KEY，可选）；不配置密钥也可以按工坊 ID 安装模组（SteamCMD 匿名下载）。如需搜索，请通过 tr.sh 菜单 [14] 或面板安装目录下的 .env 设置：首次设置的密钥一般在下一次搜索时自动生效，无需重启；如果设置后仍提示未配置，请重启面板")
 	errSteamAPIKeyInvalid = errors.New("Steam 拒绝了当前的 Steam Web API Key，请确认 STEAM_API_KEY 正确且未被吊销，更新后重启面板")
 )
 
@@ -118,6 +164,19 @@ func steamWorkshopAPIKeyErrorCode(err error) string {
 
 func workshopCacheDir() string {
 	return filepath.Join(config.DataDir, "cache", "workshop")
+}
+
+// workshopSearchCacheFormat versions the cached search results. Bump it
+// whenever the shape or meaning of a cached result changes: the disk cache
+// survives restarts and upgrades, and an old entry would otherwise be served
+// as fresh for workshopCacheTTL and as a stale fallback for workshopStaleTTL.
+// v2: v1.5.5 classifies mod_type from Steam's kv tags (modside), so results
+// cached by v1.5.4 carry the old, wrong mod_type.
+const workshopSearchCacheFormat = "v2"
+
+// workshopSearchCacheKey is the memory and disk cache key of one search page.
+func workshopSearchCacheKey(queryType, query, page, pageSize string) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s", workshopSearchCacheFormat, queryType, query, page, pageSize)
 }
 
 func workshopCacheFilePath(key string) string {
@@ -673,6 +732,11 @@ type steamWorkshopTag struct {
 	Tag string `json:"tag"`
 }
 
+type steamWorkshopKVTag struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
 type steamWorkshopQueryFile struct {
 	PublishedFileID string                `json:"publishedfileid"`
 	Title           string                `json:"title"`
@@ -684,6 +748,7 @@ type steamWorkshopQueryFile struct {
 	Views           int                   `json:"views"`
 	VoteData        steamWorkshopVoteData `json:"vote_data"`
 	Tags            []steamWorkshopTag    `json:"tags"`
+	KVTags          []steamWorkshopKVTag  `json:"kvtags"`
 	TimeCreated     int64                 `json:"time_created"`
 	TimeUpdated     int64                 `json:"time_updated"`
 }
@@ -812,6 +877,93 @@ func scoreWorkshopSearchCandidate(title, description string, tags []string, quer
 	return score
 }
 
+type workshopModSide struct {
+	modType string
+	display string
+}
+
+// tModLoader publishes each mod's side (build.txt "side", ModSide.ToFriendlyString)
+// both as the "modside" key-value tag and as a plain tag.
+var workshopModSidesByName = map[string]workshopModSide{
+	"both":   {modType: "both", display: "双端"},
+	"client": {modType: "client", display: "客户端"},
+	"server": {modType: "server", display: "服务端"},
+	"nosync": {modType: "nosync", display: "不同步（双端可选）"},
+}
+
+// Whole-word guesses for items without tModLoader's side metadata. Content
+// and gameplay changes need the mod on both sides, so they win over
+// presentation hints. "Quality of Life" says nothing about the side.
+var (
+	workshopBothSideGuessWords = map[string]bool{
+		"gameplay": true, "content": true, "boss": true, "bosses": true, "weapon": true,
+		"weapons": true, "item": true, "items": true, "npc": true, "npcs": true,
+	}
+	workshopClientSideGuessWords = map[string]bool{
+		"ui": true, "visual": true, "cosmetic": true, "cosmetics": true, "minimap": true,
+	}
+)
+
+func lookupWorkshopModSide(value string) (workshopModSide, bool) {
+	side, ok := workshopModSidesByName[strings.ReplaceAll(normalizeWorkshopSearchText(value), " ", "")]
+	return side, ok
+}
+
+// classifyWorkshopModSide reports whether a mod is needed on the server, the
+// client or both. The "modside" key-value tag is authoritative; plain tags are
+// only a fallback.
+func classifyWorkshopModSide(kvTags []steamWorkshopKVTag, tags []string) (modType, display string) {
+	for _, kv := range kvTags {
+		if strings.EqualFold(strings.TrimSpace(kv.Key), "modside") {
+			if side, ok := lookupWorkshopModSide(kv.Value); ok {
+				return side.modType, side.display
+			}
+		}
+	}
+	for _, tag := range tags {
+		if side, ok := lookupWorkshopModSide(tag); ok {
+			return side.modType, side.display
+		}
+	}
+
+	tagWords := make([]map[string]bool, 0, len(tags))
+	for _, tag := range tags {
+		words := map[string]bool{}
+		for _, word := range strings.Fields(normalizeWorkshopSearchText(tag)) {
+			words[word] = true
+		}
+		tagWords = append(tagWords, words)
+	}
+	for _, words := range tagWords {
+		switch {
+		case words["server"] && (words["side"] || words["only"]):
+			return "server", "服务端"
+		case words["client"] && (words["side"] || words["only"]):
+			return "client", "客户端"
+		case words["both"]:
+			return "both", "双端"
+		}
+	}
+	if hasAnyWorkshopTagWord(tagWords, workshopBothSideGuessWords) {
+		return "both", "双端（推测）"
+	}
+	if hasAnyWorkshopTagWord(tagWords, workshopClientSideGuessWords) {
+		return "client", "客户端（推测）"
+	}
+	return "unknown", "未知"
+}
+
+func hasAnyWorkshopTagWord(tagWords []map[string]bool, wanted map[string]bool) bool {
+	for _, words := range tagWords {
+		for word := range words {
+			if wanted[word] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage, apiPageSize int, query string) (steamWorkshopQueryResponse, error) {
 	cfg := config.Load()
 	apiURL, err := buildSteamWorkshopQueryURL(cfg.SteamAPIKey, queryType, apiPage, apiPageSize, query)
@@ -837,6 +989,7 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 		if requestErr != nil {
 			cancel()
 			lastErr = classifySteamWorkshopRequestError(requestErr)
+			dropSteamWorkshopIdleConnections()
 		} else {
 			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 				status := resp.StatusCode
@@ -859,6 +1012,7 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 				cancel()
 				if attemptErr != nil {
 					lastErr = classifySteamWorkshopRequestError(attemptErr)
+					dropSteamWorkshopIdleConnections()
 				} else if decodeErr != nil {
 					return steamWorkshopQueryResponse{}, fmt.Errorf("Steam Workshop API 返回数据格式无效")
 				} else {
@@ -889,6 +1043,15 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 	return steamWorkshopQueryResponse{}, lastErr
 }
 
+// dropSteamWorkshopIdleConnections runs after a timeout or transport error. An
+// HTTP/2 connection survives a cancelled request and would carry the retry
+// too, so close the pooled connections to make the next attempt dial afresh.
+// Connections still busy with other searches are left alone; the HTTP/2 health
+// check closes them if they are dead.
+func dropSteamWorkshopIdleConnections() {
+	steamWorkshopHTTPClient.CloseIdleConnections()
+}
+
 func classifySteamWorkshopRequestError(err error) error {
 	if errors.Is(err, context.Canceled) {
 		return fmt.Errorf("Steam Workshop 请求已取消")
@@ -914,6 +1077,8 @@ func buildSteamWorkshopQueryURL(apiKey, queryType string, apiPage, apiPageSize i
 	params.Set("numperpage", strconv.Itoa(apiPageSize))
 	params.Set("appid", TMODLOADER_APPID)
 	params.Set("return_tags", "true")
+	// tModLoader stores each mod's side in the "modside" key-value tag.
+	params.Set("return_kv_tags", "true")
 	params.Set("return_vote_data", "true")
 	params.Set("return_previews", "true")
 	params.Set("return_short_description", "true")
@@ -923,13 +1088,12 @@ func buildSteamWorkshopQueryURL(apiKey, queryType string, apiPage, apiPageSize i
 	return "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/?" + params.Encode(), nil
 }
 
+// GetMods lists the global mod library. It has no "enabled" flag: rooms load the
+// mods ticked in their mod profile from their own -modpath and enabled.json, so the
+// library's enabled.json (written by uploads and Workshop installs up to v1.5.4) is
+// not read by any room and must not be reported as the mod's state.
 func GetMods(c *gin.Context) {
 	modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
-	enabledFile := filepath.Join(modDir, "enabled.json")
-	var enabledMods []string
-	if data, err := os.ReadFile(enabledFile); err == nil {
-		json.Unmarshal(data, &enabledMods)
-	}
 	workshopMapping := loadWorkshopMapping()
 	reverseMapping := make(map[string]ModMappingData)
 	for wid, data := range workshopMapping {
@@ -954,13 +1118,6 @@ func GetMods(c *gin.Context) {
 			if strings.HasSuffix(file.Name(), ".tmod") {
 				modName := strings.TrimSuffix(file.Name(), ".tmod")
 				info, _ := file.Info()
-				enabled := false
-				for _, enabledMod := range enabledMods {
-					if enabledMod == modName {
-						enabled = true
-						break
-					}
-				}
 				var workshopId string
 				var previewUrl string
 				for wid, data := range workshopMapping {
@@ -973,7 +1130,6 @@ func GetMods(c *gin.Context) {
 				modItem := gin.H{
 					"name":       modName,
 					"fileName":   file.Name(),
-					"enabled":    enabled,
 					"size":       info.Size(),
 					"workshopId": workshopId,
 				}
@@ -1013,7 +1169,13 @@ func SearchWorkshopMods(c *gin.Context) {
 			queryType = "3"
 		}
 	}
-	cacheKey := fmt.Sprintf("%s|%s|%s|%s", queryType, query, page, pageSize)
+	cacheKey := workshopSearchCacheKey(queryType, query, page, pageSize)
+	// Check the key before the cache, or a cached query would hide the
+	// missing-key notice that every uncached query shows.
+	if strings.TrimSpace(config.Load().SteamAPIKey) == "" {
+		respondWorkshopSearchFailure(c, cacheKey, errSteamAPIKeyMissing)
+		return
+	}
 	if cached, ok := getWorkshopCache(cacheKey); ok {
 		log.Printf("Steam API 缓存命中: sortBy=%s, query=%s, page=%s", sortBy, query, page)
 		c.Header("X-Workshop-Cache", "hit")
@@ -1070,45 +1232,7 @@ func SearchWorkshopMods(c *gin.Context) {
 		for _, tag := range file.Tags {
 			tags = append(tags, tag.Tag)
 		}
-		modType := "unknown"
-		modTypeDisplay := "未知"
-		tagsLower := make([]string, len(tags))
-		for i, tag := range tags {
-			tagsLower[i] = strings.ToLower(tag)
-		}
-		for _, tag := range tagsLower {
-			if strings.Contains(tag, "server") && (strings.Contains(tag, "side") || strings.Contains(tag, "only")) {
-				modType = "server"
-				modTypeDisplay = "服务端"
-				break
-			} else if strings.Contains(tag, "client") && (strings.Contains(tag, "side") || strings.Contains(tag, "only")) {
-				modType = "client"
-				modTypeDisplay = "客户端"
-				break
-			} else if strings.Contains(tag, "both") {
-				modType = "both"
-				modTypeDisplay = "双端"
-				break
-			}
-		}
-		if modType == "unknown" {
-			for _, tag := range tagsLower {
-				if strings.Contains(tag, "ui") || strings.Contains(tag, "quality of life") ||
-					strings.Contains(tag, "qol") || strings.Contains(tag, "visual") ||
-					strings.Contains(tag, "cosmetic") || strings.Contains(tag, "minimap") {
-					modType = "client"
-					modTypeDisplay = "客户端（推测）"
-					break
-				}
-				if strings.Contains(tag, "gameplay") || strings.Contains(tag, "content") ||
-					strings.Contains(tag, "boss") || strings.Contains(tag, "weapon") ||
-					strings.Contains(tag, "item") || strings.Contains(tag, "npc") {
-					modType = "both"
-					modTypeDisplay = "双端（推测）"
-					break
-				}
-			}
-		}
+		modType, modTypeDisplay := classifyWorkshopModSide(file.KVTags, tags)
 		item := gin.H{
 			"publishedfileid":  file.PublishedFileID,
 			"title":            file.Title,
@@ -1456,10 +1580,7 @@ func InstallMod(c *gin.Context) {
 				BroadcastModProgress(req.WorkshopID, "下载完成，正在安装...")
 				modName := extractModName(fileName)
 				log.Printf("提取的模组名称: %s (原文件名: %s)", modName, fileName)
-				log.Printf("启用MOD: %s", modName)
-				if err := enableModByName(modName); err != nil {
-					log.Printf("启用 MOD 失败: %v", err)
-				}
+				// Only added to the library: rooms load the mods ticked in their mod profile.
 				fileNameWithoutExt := strings.TrimSuffix(fileName, ".tmod")
 				log.Printf("保存映射: WorkshopID=%s -> FileName=%s, ModName=%s, PreviewURL=%s",
 					req.WorkshopID, fileNameWithoutExt, modName, req.PreviewURL)
@@ -1722,22 +1843,10 @@ func backupExistingModFile(dst string) (string, error) {
 	}
 	return backupPath, nil
 }
-func enableModByName(modName string) error {
-	modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
-	enabledFile := filepath.Join(modDir, "enabled.json")
-	var enabledMods []string
-	if data, err := os.ReadFile(enabledFile); err == nil {
-		json.Unmarshal(data, &enabledMods)
-	}
-	for _, mod := range enabledMods {
-		if mod == modName {
-			return nil
-		}
-	}
-	enabledMods = append(enabledMods, modName)
-	data, _ := json.MarshalIndent(enabledMods, "", "  ")
-	return os.WriteFile(enabledFile, data, 0644)
-}
+
+// EnableMod and DisableMod only edit the library's legacy enabled.json. The panel
+// UI no longer calls them and no room reads that file (see GetMods); they are
+// kept so existing API clients do not break.
 func EnableMod(c *gin.Context) {
 	modName := c.Param("name")
 	modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
@@ -1850,33 +1959,266 @@ func DeleteMod(c *gin.Context) {
 	log.Printf("MOD 删除成功: %s", modName)
 	c.JSON(http.StatusOK, models.MessageResponse("MOD 删除成功"))
 }
+
+// Stable machine-readable codes for mod upload failures. The upload modal
+// (modUploadErrorMessage in the frontend) keys on them, so do not rename them.
+const (
+	modUploadErrorCodeNoFile        = "MOD_UPLOAD_NO_FILE"
+	modUploadErrorCodeBadFileName   = "MOD_UPLOAD_BAD_FILENAME"
+	modUploadErrorCodeInvalidFormat = "MOD_UPLOAD_INVALID_FORMAT"
+	modUploadErrorCodeTooLarge      = "MOD_UPLOAD_TOO_LARGE"
+	modUploadErrorCodeIncomplete    = "MOD_UPLOAD_INCOMPLETE"
+	modUploadErrorCodeSaveFailed    = "MOD_UPLOAD_SAVE_FAILED"
+)
+
+const (
+	// Big content mods with bundled music stay far below 1 GiB; MOD_UPLOAD_MAX_MB
+	// (whole MiB) raises or lowers the limit.
+	defaultModUploadMaxMiB = 1024
+	// 1 TiB; keeps the byte count far from overflowing int64.
+	maxModUploadMaxMiB = 1 << 20
+	// Room for the multipart boundaries, part headers and small form fields
+	// sent along with the file.
+	modUploadMultipartOverhead = 1 << 20
+	// Mode of an uploaded library .tmod file: the mode v1.5.4 saved uploads
+	// with (gin SaveUploadedFile under the usual 022 umask).
+	modUploadFileMode os.FileMode = 0644
+)
+
+// Every .tmod file written by tModLoader starts with these four ASCII bytes.
+var tmodFileMagic = []byte("TMOD")
+
+// modUploadMaxBytes is the largest .tmod file UploadMod accepts.
+func modUploadMaxBytes() int64 {
+	raw := strings.TrimSpace(os.Getenv("MOD_UPLOAD_MAX_MB"))
+	if raw != "" {
+		mib, err := strconv.ParseInt(raw, 10, 64)
+		if err == nil && mib > 0 && mib <= maxModUploadMaxMiB {
+			return mib << 20
+		}
+		log.Printf("[WARN] MOD_UPLOAD_MAX_MB=%q 无效（应为 1-%d 之间的整数，单位 MiB），使用默认值 %d MiB", raw, maxModUploadMaxMiB, defaultModUploadMaxMiB)
+	}
+	return defaultModUploadMaxMiB << 20
+}
+
+// modUploadTooLargeMessage says how to allow bigger uploads. Without a
+// MOD_UPLOAD_MAX_MB in the process, a line added to .env applies to the next
+// upload (UploadMod re-reads .env); changing a value already read needs a
+// restart, which stops running rooms.
+func modUploadTooLargeMessage(maxBytes int64) string {
+	message := fmt.Sprintf("文件过大：模组文件不能超过 %d MiB。", maxBytes>>20)
+	if _, set := os.LookupEnv("MOD_UPLOAD_MAX_MB"); set {
+		return message + "如需上传更大的模组，请在面板的 .env 中调大 MOD_UPLOAD_MAX_MB 后重启面板（重启会停止运行中的房间）"
+	}
+	return message + fmt.Sprintf("如需上传更大的模组，请在面板的 .env 中添加一行 MOD_UPLOAD_MAX_MB=大于文件大小的 MiB 数（例如 %d），保存后重新上传即可，不需要重启面板",
+		2*(maxBytes>>20))
+}
+
+func respondModUploadError(c *gin.Context, status int, code, message string) {
+	c.JSON(status, gin.H{
+		"success": false,
+		"code":    code,
+		"error":   message,
+	})
+}
+
+// readModUploadHeader fills header like io.ReadFull, but returns the reader's own
+// error: io.EOF means the file part ended cleanly (the file is shorter than the
+// header), anything else means the request body broke off.
+func readModUploadHeader(r io.Reader, header []byte) (int, error) {
+	read := 0
+	for read < len(header) {
+		n, err := r.Read(header[read:])
+		read += n
+		if err != nil {
+			return read, err
+		}
+	}
+	return read, nil
+}
+
+// modUploadSource remembers read errors so a failed io.Copy can be blamed on the
+// request (dropped connection, body over the limit) rather than on the disk.
+type modUploadSource struct {
+	reader io.Reader
+	err    error
+}
+
+func (s *modUploadSource) Read(p []byte) (int, error) {
+	n, err := s.reader.Read(p)
+	if err != nil && err != io.EOF {
+		s.err = err
+	}
+	return n, err
+}
+
+// UploadMod streams the "file" part of a multipart request into the global mod
+// library. The file is written to a hidden temp file in the library and renamed
+// over the target only when it is complete, so a rejected, interrupted or failed
+// upload never leaves a partial file and never damages an existing mod.
+// The mod is only added to the library: rooms load the mods ticked in their mod
+// profile, so the legacy global enabled.json is not touched.
 func UploadMod(c *gin.Context) {
-	file, err := c.FormFile("file")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("未找到文件"))
+	// A MOD_UPLOAD_MAX_MB added to .env after the panel started applies to this
+	// upload; a value the panel has already read only changes with a restart.
+	config.ReloadDotEnv()
+	maxBytes := modUploadMaxBytes()
+	respondTooLarge := func() {
+		respondModUploadError(c, http.StatusRequestEntityTooLarge, modUploadErrorCodeTooLarge, modUploadTooLargeMessage(maxBytes))
+	}
+	respondReadFailure := func(err error) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			respondTooLarge()
+			return
+		}
+		log.Printf("[WARN] MOD 上传未完成: %v", err)
+		respondModUploadError(c, http.StatusBadRequest, modUploadErrorCodeIncomplete, "上传未完成：连接中断或上传的数据不完整，文件未保存，请重试")
+	}
+	respondNoFile := func() {
+		respondModUploadError(c, http.StatusBadRequest, modUploadErrorCodeNoFile, "未找到上传的文件，请选择 .tmod 文件后重试")
+	}
+
+	bodyLimit := maxBytes + modUploadMultipartOverhead
+	if c.Request.ContentLength > bodyLimit {
+		respondTooLarge()
 		return
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, bodyLimit)
+
+	// Stream the part instead of c.FormFile, which spools uploads over 32 MiB to
+	// the system temp directory and would then copy them a second time.
+	reader, err := c.Request.MultipartReader()
+	if err != nil {
+		respondNoFile()
+		return
+	}
+	var part *multipart.Part
+	for {
+		part, err = reader.NextPart()
+		if err != nil {
+			// io.EOF: the form ended (or was empty) without a file part.
+			if errors.Is(err, io.EOF) {
+				respondNoFile()
+			} else {
+				respondReadFailure(err)
+			}
+			return
+		}
+		if part.FormName() == "file" && part.FileName() != "" {
+			break
+		}
+	}
+	// Close drains the rest of the file part (bounded by the body limit) before the
+	// response is flushed, so after a rejection the browser reads the error instead
+	// of hitting a reset connection.
+	defer part.Close()
+
 	// The upload modal accepts the extension in any case; compare the same way.
-	extension := filepath.Ext(file.Filename)
+	fileName := part.FileName()
+	extension := filepath.Ext(fileName)
 	if !strings.EqualFold(extension, ".tmod") {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("只能上传 .tmod 文件"))
+		respondModUploadError(c, http.StatusBadRequest, modUploadErrorCodeBadFileName, "只能上传 .tmod 文件")
 		return
 	}
 	// The mod library listing and room profiles only match the lowercase
 	// extension, so store "Foo.TMOD" as "Foo.tmod".
-	modName := strings.TrimSuffix(file.Filename, extension)
-	modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
-	os.MkdirAll(modDir, 0755)
-	destPath := filepath.Join(modDir, modName+".tmod")
-	if err := c.SaveUploadedFile(file, destPath); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存文件失败"))
+	modName := strings.TrimSuffix(fileName, extension)
+	if strings.TrimSpace(modName) == "" {
+		respondModUploadError(c, http.StatusBadRequest, modUploadErrorCodeBadFileName, "文件名无效：.tmod 文件名中缺少模组名称")
 		return
 	}
-	enableModByName(modName)
+
+	header := make([]byte, len(tmodFileMagic))
+	headerLength, err := readModUploadHeader(part, header)
+	if err != nil && err != io.EOF {
+		respondReadFailure(err)
+		return
+	}
+	if headerLength != len(tmodFileMagic) || !bytes.Equal(header, tmodFileMagic) {
+		respondModUploadError(c, http.StatusBadRequest, modUploadErrorCodeInvalidFormat,
+			"文件不是有效的 tModLoader 模组：.tmod 文件应以 TMOD 文件头开始。请上传 tModLoader 生成的原始 .tmod 文件，不要上传改了扩展名的压缩包或网页")
+		return
+	}
+
+	modDir := filepath.Join(config.DataDir, "tModLoader", "Mods")
+	destPath := filepath.Join(modDir, modName+".tmod")
+	respondSaveFailure := func(stage string, err error) {
+		log.Printf("[ERROR] 保存上传的 MOD 失败（%s）: %s: %v", stage, destPath, err)
+		respondModUploadError(c, http.StatusInternalServerError, modUploadErrorCodeSaveFailed, "保存模组文件失败，原有的同名模组未受影响。请检查面板数据目录的磁盘空间和权限后重试")
+	}
+	if err := os.MkdirAll(modDir, 0755); err != nil {
+		respondSaveFailure("创建模组目录", err)
+		return
+	}
+	// Not named *.tmod, so neither the library listing nor a room start picks up
+	// an upload that is still being written.
+	tempFile, err := os.CreateTemp(modDir, ".mod-copy-*")
+	if err != nil {
+		respondSaveFailure("创建临时文件", err)
+		return
+	}
+	tempPath := tempFile.Name()
+	installed := false
+	defer func() {
+		_ = tempFile.Close()
+		if !installed {
+			_ = os.Remove(tempPath)
+		}
+	}()
+
+	if _, err := tempFile.Write(header); err != nil {
+		respondSaveFailure("写入临时文件", err)
+		return
+	}
+	// Read at most one byte past the limit to tell "exactly at" from "over" it.
+	source := &modUploadSource{reader: io.LimitReader(part, maxBytes-int64(len(header))+1)}
+	copied, err := io.Copy(tempFile, source)
+	if err != nil {
+		if source.err != nil {
+			respondReadFailure(source.err)
+		} else {
+			respondSaveFailure("写入临时文件", err)
+		}
+		return
+	}
+	size := int64(len(header)) + copied
+	if size > maxBytes {
+		respondTooLarge()
+		return
+	}
+	if err := tempFile.Sync(); err != nil {
+		respondSaveFailure("写入临时文件", err)
+		return
+	}
+	// os.CreateTemp creates the file 0600 and the rename keeps that mode, while
+	// uploads used to be saved 0644 (and room copies inherit the library
+	// file's mode), so the published file gets the previous mode back.
+	if err := tempFile.Chmod(modUploadFileMode); err != nil {
+		respondSaveFailure("设置文件权限", err)
+		return
+	}
+	if err := tempFile.Close(); err != nil {
+		respondSaveFailure("写入临时文件", err)
+		return
+	}
+	// The browser aborted (the upload dialog was closed) after sending the last
+	// byte: honour the cancel and keep the existing file.
+	if err := c.Request.Context().Err(); err != nil {
+		log.Printf("[WARN] MOD 上传在保存前被客户端取消，已丢弃: %s", destPath)
+		respondModUploadError(c, http.StatusBadRequest, modUploadErrorCodeIncomplete, "上传已取消，文件未保存")
+		return
+	}
+	if err := replaceModFile(tempPath, destPath); err != nil {
+		respondSaveFailure("替换模组文件", err)
+		return
+	}
+	installed = true
+	log.Printf("MOD 上传成功: %s (%d bytes)", destPath, size)
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
 		"message": "MOD 上传成功",
 		"name":    modName,
-		"size":    file.Size,
+		"size":    size,
 	}))
 }
 func installSteamCMD() error {

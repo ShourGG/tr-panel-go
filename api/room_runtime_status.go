@@ -1035,7 +1035,11 @@ func syncRoomRuntimeState(room *models.Room) bool {
 		// GET /rooms and the system summary are read paths with a historical
 		// boolean contract. Keep that contract while making every reconciliation
 		// uncertainty visible and preserving the fail-closed active result.
-		log.Printf("[WARN] 房间 %d 运行状态同步未完成: %v", roomIDForRuntimeSync(room), err)
+		// Repeats of the same warning are rate-limited per room (see
+		// roomRuntimeSyncWarnings); a different error is logged at once.
+		roomRuntimeSyncWarnings.warn(roomIDForRuntimeSync(room), "房间 %d 运行状态同步未完成: %v", roomIDForRuntimeSync(room), err)
+	} else {
+		roomRuntimeSyncWarnings.forgetRoom(roomIDForRuntimeSync(room))
 	}
 	return active
 }
@@ -1089,13 +1093,13 @@ func syncRoomRuntimeStateWithError(room *models.Room) (bool, error) {
 	state, guardErr := guardUnregisteredRoomProcess(room)
 	if guardErr != nil {
 		_, processRunning, _ := inspectRoomRegistryProcess(room)
-		log.Printf("[WARN] 保留房间 %d 的持久化运行状态，拒绝把未注册 PID %d 当作已退出: state=%s error=%v",
+		roomRuntimeSyncWarnings.warn(room.ID, "保留房间 %d 的持久化运行状态，拒绝把未注册 PID %d 当作已退出: state=%s error=%v",
 			room.ID, room.PID, state, guardErr)
 		return processRunning || isRoomActiveStatus(room.Status), guardErr
 	}
 	process, processRunning, registryErr := inspectRoomRegistryProcess(room)
 	if registryErr != nil {
-		log.Printf("[WARN] 房间 %d 运行 registry 与持久化身份不一致，拒绝同步: %v", room.ID, registryErr)
+		roomRuntimeSyncWarnings.warn(room.ID, "房间 %d 运行 registry 与持久化身份不一致，拒绝同步: %v", room.ID, registryErr)
 		return processRunning || isRoomActiveStatus(room.Status), registryErr
 	}
 
@@ -1143,7 +1147,7 @@ func syncRoomRuntimeStateWithError(room *models.Room) (bool, error) {
 		return true, nil
 	}
 	if err := normalizeUnregisteredDeadRoom(room, state); err != nil {
-		log.Printf("[WARN] 房间 %d 的已退出持久化进程状态收尾失败: %v", room.ID, err)
+		roomRuntimeSyncWarnings.warn(room.ID, "房间 %d 的已退出持久化进程状态收尾失败: %v", room.ID, err)
 		if errors.Is(err, errRoomRuntimeIdentityChanged) {
 			return isRoomActiveStatus(room.Status), err
 		}

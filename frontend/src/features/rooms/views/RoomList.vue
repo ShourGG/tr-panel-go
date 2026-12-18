@@ -251,7 +251,14 @@
                 {{ world.name }} · {{ world.source }}
               </option>
             </select>
+            <p v-if="!isEditMode && worldGenerating && worldGenerationTask" role="status" class="text-xs text-muted-foreground">
+              {{ t('rooms.worldGeneratingHint', { name: worldGenerationTask.filename }) }}
+            </p>
           </div>
+
+          <p v-if="roomFormError" role="alert" class="whitespace-pre-wrap break-words rounded-md border border-destructive/30 bg-destructive/10 p-2 text-sm text-destructive">
+            {{ roomFormError }}
+          </p>
 
           <div class="grid grid-cols-2 gap-4">
             <div class="space-y-2">
@@ -286,12 +293,16 @@
               <label class="text-sm font-medium">{{ t('rooms.evilType') }}</label>
               <select
                 v-model="formData.evilType"
-                :disabled="isEditMode"
+                :disabled="isEditMode || !canChooseRoomEvilType(formData.serverType)"
                 class="flex h-10 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
               >
+                <option value="random">{{ t('rooms.evilRandom') }}</option>
                 <option value="corruption">{{ t('rooms.corruption') }}</option>
                 <option value="crimson">{{ t('rooms.crimson') }}</option>
               </select>
+              <p v-if="formData.serverType && !canChooseRoomEvilType(formData.serverType)" class="text-xs text-muted-foreground">
+                {{ t('rooms.evilTypeRandomHint') }}
+              </p>
             </div>
             <div class="space-y-2">
               <label class="text-sm font-medium">{{ t('rooms.seed') }}</label>
@@ -333,16 +344,16 @@
       <div class="space-y-4">
         <div class="space-y-2">
           <label class="text-sm font-medium">{{ t('rooms.worldName') }}</label>
-          <input v-model="worldCreateForm.name" type="text" :placeholder="t('rooms.worldNamePlaceholder')" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" />
+          <input v-model="worldCreateForm.name" type="text" :disabled="worldGenerating" :placeholder="t('rooms.worldNamePlaceholder')" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-60" />
         </div>
         <div class="space-y-2">
           <label class="text-sm font-medium">{{ t('rooms.worldFilename') }}</label>
-          <input v-model="worldCreateForm.filename" type="text" placeholder="shared-world.wld" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" />
+          <input v-model="worldCreateForm.filename" type="text" :disabled="worldGenerating" placeholder="shared-world.wld" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-60" />
         </div>
         <div class="grid grid-cols-2 gap-4">
           <div class="space-y-2">
             <label class="text-sm font-medium">{{ t('rooms.worldSize') }}</label>
-            <select v-model.number="worldCreateForm.size" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm">
+            <select v-model.number="worldCreateForm.size" :disabled="worldGenerating" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-60">
               <option :value="1">{{ t('rooms.small') }}</option>
               <option :value="2">{{ t('rooms.medium') }}</option>
               <option :value="3">{{ t('rooms.large') }}</option>
@@ -350,13 +361,26 @@
           </div>
           <div class="space-y-2">
             <label class="text-sm font-medium">{{ t('rooms.seed') }}</label>
-            <input v-model="worldCreateForm.seed" type="text" :placeholder="t('rooms.seedPlaceholder')" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" />
+            <input v-model="worldCreateForm.seed" type="text" :disabled="worldGenerating" :placeholder="t('rooms.seedPlaceholder')" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-60" />
           </div>
         </div>
+        <div v-if="worldGenerating" role="status" aria-live="polite" class="flex items-start gap-2 rounded-md border border-border bg-muted/40 p-3 text-sm">
+          <RefreshCw class="w-4 h-4 mt-0.5 shrink-0 animate-spin text-muted-foreground" />
+          <div class="min-w-0 space-y-1">
+            <p class="font-medium">{{ t('rooms.worldCreateStarted') }}</p>
+            <p class="text-muted-foreground">{{ t('rooms.worldGenerating', { name: worldGenerationTask?.filename || worldCreateForm.filename }) }}</p>
+            <p v-if="worldGenerationTask?.progress" class="text-xs text-muted-foreground break-words">
+              {{ t('rooms.worldGenerationProgress', { progress: worldGenerationTask.progress }) }}
+            </p>
+          </div>
+        </div>
+        <p v-else-if="worldGenerationErrorText" role="alert" class="whitespace-pre-wrap break-words rounded-md border border-destructive/30 bg-destructive/10 p-2 text-sm text-destructive">
+          {{ worldGenerationErrorText }}
+        </p>
       </div>
       <template #footer>
-        <Button variant="outline" @click="worldCreateModalVisible = false">{{ t('common.cancel') }}</Button>
-        <Button @click="handleCreateSharedWorld" :loading="creatingWorld">{{ t('rooms.createSharedWorld') }}</Button>
+        <Button variant="outline" @click="worldCreateModalVisible = false">{{ worldGenerating ? t('common.close') : t('common.cancel') }}</Button>
+        <Button @click="handleCreateSharedWorld" :loading="worldGenerating">{{ t('rooms.createSharedWorld') }}</Button>
       </template>
     </Dialog>
 
@@ -393,9 +417,11 @@ import {
   Server, Plus, Upload, Play, Power, RefreshCw, Terminal, Settings, Trash2 
 } from 'lucide-vue-next'
 import { getRooms, createRoom, updateRoom, deleteRoom, startRoom, stopRoom, restartRoom, getAvailableWorlds } from '@/api/room'
-import { createWorld, importWorld } from '@/api/world'
+import { importWorld, type WorldGenerationTask } from '@/api/world'
+import { useSharedWorldGeneration } from '@/features/rooms/composables/useSharedWorldGeneration'
 import { getModProfiles } from '@/api/modConfig'
 import { checkGameInstalled, type InstalledGameStatus, type RoomServerType } from '@/api/system'
+import { DEFAULT_ROOM_EVIL_TYPE, ROOM_WORLD_ERROR_TOAST_MS, canChooseRoomEvilType, isRoomWorldConflictError, roomEvilTypeForServer } from '@/features/rooms/utils/roomWorld'
 
 import Card from '@/components/ui/card/Card.vue'
 import CardHeader from '@/components/ui/card/CardHeader.vue'
@@ -425,7 +451,6 @@ const serverStatusError = ref(false)
 let serverStatusRequest = 0
 const importingWorld = ref(false)
 const worldCreateModalVisible = ref(false)
-const creatingWorld = ref(false)
 const availableWorlds = ref<Array<{ name: string; source: string }>>([])
 const modProfiles = ref<Array<{ id: number; name: string }>>([])
 
@@ -445,7 +470,7 @@ const formData = ref({
   worldFile: '',
   worldSize: 'medium',
   difficulty: 'normal',
-  evilType: 'corruption',
+  evilType: DEFAULT_ROOM_EVIL_TYPE as string,
   seed: '',
   modProfile: ''
 })
@@ -525,6 +550,7 @@ const selectCreateServerType = (type: RoomServerType) => {
   formData.value.modProfile = ''
   availableWorlds.value = []
   formData.value.serverType = type
+  formData.value.evilType = roomEvilTypeForServer(type, formData.value.evilType)
 }
 
 const loadInstalledServers = async () => {
@@ -570,11 +596,12 @@ const showCreateModal = () => {
     worldFile: '',
     worldSize: 'medium',
     difficulty: 'normal',
-    evilType: 'corruption',
+    evilType: DEFAULT_ROOM_EVIL_TYPE,
     seed: '',
     modProfile: ''
   }
   availableWorlds.value = []
+  roomFormError.value = ''
   createModalVisible.value = true
   void loadInstalledServers()
 }
@@ -593,13 +620,36 @@ const showEditModal = (room: any) => {
     worldFile: room.worldFile || '',
     worldSize: room.worldSize || 'medium',
     difficulty: room.difficulty || 'normal',
-    evilType: room.evilType || 'corruption',
+    evilType: roomEvilTypeForServer(room.serverType, room.evilType),
     seed: room.seed || '',
     modProfile: room.modProfile || ''
   }
+  roomFormError.value = ''
   void loadAvailableWorlds()
   void loadModProfiles()
   createModalVisible.value = true
+}
+
+// Room create, update, start and restart requests are sent with
+// suppressErrorToast, so the API client does not toast their errors and
+// RoomList reports each error exactly once. The world errors
+// (ROOM_WORLD_CONFLICT_CODES) are long explanations of what to do: a create
+// conflict stays inline in the dialog (roomFormError) and a start or restart
+// error is toasted for ROOM_WORLD_ERROR_TOAST_MS instead of the 3-second default.
+const roomRequestOptions = { suppressErrorToast: true }
+const roomFormError = ref('')
+watch(
+  () => [formData.value.serverType, formData.value.worldMode, formData.value.worldName, formData.value.worldFile],
+  () => { roomFormError.value = '' }
+)
+const roomActionErrorText = (error: any) =>
+  error?.status === 0 ? t('rooms.requestNetworkError') : (error?.message || t('common.error'))
+const toastRoomActionError = (error: any) => {
+  if (isRoomWorldConflictError(error)) {
+    message.error(error.message, ROOM_WORLD_ERROR_TOAST_MS)
+    return
+  }
+  message.error(roomActionErrorText(error))
 }
 
 const handleSave = async () => {
@@ -618,6 +668,7 @@ const handleSave = async () => {
   }
 
   savingRoom.value = true
+  roomFormError.value = ''
   try {
     const payload = {
       id: formData.value.id,
@@ -629,63 +680,122 @@ const handleSave = async () => {
       worldFile,
       worldSize: formData.value.worldSize,
       difficulty: formData.value.difficulty,
-      evilType: formData.value.evilType,
       seed: formData.value.seed,
       modProfile: formData.value.modProfile
     }
     if (isEditMode.value) {
-      await updateRoom(formData.value.id!, payload)
+      // The evil select is disabled while editing, so evilType is omitted and
+      // the backend keeps the stored value (it may be a legacy alias such as
+      // 'corrupt' or '1' that TShock still honours).
+      await updateRoom(formData.value.id!, payload, roomRequestOptions)
       message.success(t('common.success'))
     } else {
-      await createRoom(payload)
+      // A "new" room always generates its own world; the backend rejects a
+      // name that already belongs to another world (WORLD_NAME_CONFLICT).
+      await createRoom({
+        ...payload,
+        evilType: roomEvilTypeForServer(formData.value.serverType, formData.value.evilType),
+        worldSource: formData.value.worldMode
+      }, roomRequestOptions)
       message.success(t('common.success'))
     }
     createModalVisible.value = false
     loadData()
   } catch (error: any) {
-    message.error(error.message || t('common.error'))
+    // The dialog stays open; a world error is shown next to the world fields
+    // until the user changes them.
+    if (createModalVisible.value && isRoomWorldConflictError(error)) {
+      roomFormError.value = error.message
+    } else {
+      toastRoomActionError(error)
+    }
   } finally {
     savingRoom.value = false
   }
 }
 
-const showWorldCreateModal = () => {
-  worldCreateForm.value = {
-    name: '',
-    filename: '',
-    size: 2,
-    seed: ''
+// The generated world becomes selectable only once its task is ready; it is
+// not in the world list before that. It is selected only in the form it was
+// generated for (worldGenerationTarget), and only if the user has not picked
+// another world or server type there in the meantime: generation takes
+// minutes, and a choice made meanwhile must not be replaced silently (the
+// world cannot be changed after the room is created). Otherwise the success
+// toast is the only notice.
+const handleWorldGenerationReady = async (task: WorldGenerationTask) => {
+  message.success(t('rooms.worldGenerationReady', { name: task.filename }))
+  const target = worldGenerationTarget
+  worldGenerationTarget = null
+  await loadAvailableWorlds()
+  const listed = availableWorlds.value.some(world => world.name === task.filename)
+  const form = formData.value
+  const untouched = !!target && form === target.form &&
+    form.serverType === target.serverType && form.worldFile === target.worldFile
+  if (listed && untouched && createModalVisible.value && !isEditMode.value && form.worldMode === 'existing') {
+    formData.value.worldFile = task.filename
   }
+  worldCreateModalVisible.value = false
+}
+
+// The world dialog shows failures inline. A failure that arrives while it is
+// closed (the dialog says closing does not stop the generation) is announced
+// with a toast, and the next reopen keeps the failed form and its reason.
+let unseenWorldGenerationFailure = false
+const handleWorldGenerationFailed = (reason: string) => {
+  if (worldCreateModalVisible.value) return
+  unseenWorldGenerationFailure = true
+  message.error(reason || t('rooms.worldGenerationFailed'))
+}
+
+const {
+  worldGenerationTask,
+  worldGenerating,
+  worldGenerationError,
+  startWorldGeneration,
+  resetWorldGeneration
+} = useSharedWorldGeneration(handleWorldGenerationReady, handleWorldGenerationFailed)
+
+const worldGenerationErrorText = computed(() => worldGenerationError.value ||
+  (worldGenerationTask.value?.status === 'failed' ? t('rooms.worldGenerationFailed') : ''))
+
+const showWorldCreateModal = () => {
+  // Reopening while a world is generating shows its progress instead of a new
+  // form, and reopening after an unseen failure shows that failure once.
+  if (!worldGenerating.value && !unseenWorldGenerationFailure) {
+    resetWorldGeneration()
+    worldCreateForm.value = {
+      name: '',
+      filename: '',
+      size: 2,
+      seed: ''
+    }
+  }
+  unseenWorldGenerationFailure = false
   worldCreateModalVisible.value = true
 }
 
+// The create-room form a shared world is generated for, recorded when the
+// generation starts: the form object itself (showCreateModal and showEditModal
+// replace it), its server type and the world that was selected then.
+let worldGenerationTarget: { form: object; serverType: string; worldFile: string } | null = null
+
 const handleCreateSharedWorld = async () => {
+  if (worldGenerating.value) return
   if (!worldCreateForm.value.name.trim() || !worldCreateForm.value.filename.trim()) {
     message.warning(t('rooms.worldCreateRequired'))
     return
   }
-  creatingWorld.value = true
-  try {
-    const res = await createWorld({
-      name: worldCreateForm.value.name.trim(),
-      filename: worldCreateForm.value.filename.trim(),
-      size: worldCreateForm.value.size,
-      seed: worldCreateForm.value.seed.trim() || undefined
-    })
-    if (res.success) {
-      message.success(t('rooms.worldCreateStarted'))
-      formData.value.worldMode = 'existing'
-      formData.value.worldFile = worldCreateForm.value.filename.endsWith('.wld')
-        ? worldCreateForm.value.filename
-        : `${worldCreateForm.value.filename}.wld`
-      worldCreateModalVisible.value = false
-      await loadAvailableWorlds()
-    }
-  } catch (error: any) {
-    message.error(error.message || t('common.error'))
-  } finally {
-    creatingWorld.value = false
+  worldGenerationTarget = {
+    form: formData.value,
+    serverType: formData.value.serverType,
+    worldFile: formData.value.worldFile
   }
+  await startWorldGeneration({
+    name: worldCreateForm.value.name.trim(),
+    filename: worldCreateForm.value.filename.trim(),
+    size: worldCreateForm.value.size,
+    seed: worldCreateForm.value.seed.trim() || undefined,
+    serverType: formData.value.serverType === 'tshock' ? 'tshock' : 'vanilla'
+  })
 }
 
 const handleDelete = async (room: any) => {
@@ -707,11 +817,11 @@ const handleDelete = async (room: any) => {
 const handleStart = async (room: any) => {
   actionLoadingId.value = room.id
   try {
-    await startRoom(room.id)
+    await startRoom(room.id, roomRequestOptions)
     message.success(t('common.success'))
     loadData()
   } catch (error: any) {
-    message.error(error.message || t('common.error'))
+    toastRoomActionError(error)
   } finally {
     actionLoadingId.value = null
   }
@@ -733,11 +843,11 @@ const handleStop = async (room: any) => {
 const handleRestart = async (room: any) => {
   actionLoadingId.value = room.id
   try {
-    await restartRoom(room.id)
+    await restartRoom(room.id, roomRequestOptions)
     message.success(t('common.success'))
     loadData()
   } catch (error: any) {
-    message.error(error.message || t('common.error'))
+    toastRoomActionError(error)
   } finally {
     actionLoadingId.value = null
   }

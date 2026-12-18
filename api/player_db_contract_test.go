@@ -112,6 +112,7 @@ func setupPlayerDBContractFixture(t *testing.T) playerDBContractFixture {
 	if err := db.Init(dbPath); err != nil {
 		t.Fatalf("init test database: %v", err)
 	}
+	isolateRoomProcessExitRecords(t)
 	t.Cleanup(func() {
 		_ = db.Close()
 		db.DB = oldDB

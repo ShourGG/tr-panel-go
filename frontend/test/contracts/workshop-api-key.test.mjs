@@ -252,8 +252,9 @@ function mountLoadMods(queryMods) {
   const context = createContext({
     workshopBlocked: ref(false), loading: ref(false), mods: ref([{ title: 'old' }]), totalMods: ref(7),
     currentPage: ref(1), pageSize: ref(10), searchKeyword: ref(''), sortBy: ref('trend_days'),
-    selectedType: ref('server_and_both'), modTypeFilter: ref('server_and_both'), apiKeyNotice: ref(null),
+    selectedType: ref('all'), modTypeFilter: ref('all'), apiKeyNotice: ref(null),
     queryMods, classifyWorkshopSearchError: helpers.classifyWorkshopSearchError,
+    filterWorkshopModsByType: helpers.filterWorkshopModsByType,
     message: { error: text => toasts.push(text) },
     t: key => key,
   })
@@ -489,6 +490,18 @@ test('missing-key texts present the key as optional in both locales', () => {
   // Any panel restart, including one after a manual .env edit, stops every running room.
   assert.match(zh.apiKeyStepRestart, /停止所有运行中的游戏房间/)
   assert.match(en.apiKeyStepRestart, /stops every running game room/)
+  // The running panel re-reads .env on every search but only adds variables it does not
+  // have yet: a first key works on retry, replacing a key in use needs a restart. The
+  // restart is therefore conditional, not the first step.
+  assert.match(zh.apiKeyStepRestart, /^点击「重试搜索」/)
+  assert.match(zh.apiKeyStepRestart, /首次设置的密钥一般无需重启即可生效/)
+  assert.match(zh.apiKeyStepRestart, /仍提示未配置.*更换的是已在使用的密钥.*需要重启面板/)
+  assert.match(en.apiKeyStepRestart, /^Click "Retry Search"/)
+  assert.match(en.apiKeyStepRestart, /a first key usually works without a restart/)
+  assert.match(en.apiKeyStepRestart, /If the notice remains, or you replaced a key that was already in use, the panel has to be restarted/)
+  for (const text of [zh.apiKeyStepRestart, en.apiKeyStepRestart]) {
+    assert.doesNotMatch(text, /^(重启面板|Restart the panel)/, 'a restart is not required for a first key')
+  }
 })
 
 test('install-by-ID completion says the mod only reached the mod library', () => {

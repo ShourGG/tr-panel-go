@@ -36,8 +36,19 @@ type Config struct {
 	R2Endpoint                string
 }
 
-func Load() *Config {
+// ReloadDotEnv reads .env from the working directory again. Like every Load, it
+// only adds variables the process does not have yet: a setting added to .env
+// while the panel runs takes effect at the next call, while changing or
+// removing a value that was already read needs a panel restart. Settings read
+// with os.Getenv at the point of use (TR_PANEL_DOTNET_PROXY,
+// TR_PANEL_DOTNET_INSTALL_TIMEOUT, MOD_UPLOAD_MAX_MB) call it first, so their
+// messages can promise that a newly added setting needs no restart.
+func ReloadDotEnv() {
 	_ = godotenv.Load()
+}
+
+func Load() *Config {
+	ReloadDotEnv()
 	useGitHubMirror := getEnv("USE_GITHUB_MIRROR", "true") == "true"
 	enableMultiThread := getEnv("ENABLE_MULTI_THREAD", "false") == "true"
 	downloadAccelEnabled := getEnv("DOWNLOAD_ACCEL_ENABLED", "false") == "true"

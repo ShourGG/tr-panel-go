@@ -9,6 +9,7 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $syncScript = Join-Path $PSScriptRoot "sync-frontend-dist.ps1"
 $verifyScript = Join-Path $PSScriptRoot "verify-frontend-dist.ps1"
+$checksumsScript = Join-Path $PSScriptRoot "release-checksums.ps1"
 
 function Invoke-Native {
     param(
@@ -35,6 +36,10 @@ if (-not (Test-Path -LiteralPath $syncScript -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $verifyScript -PathType Leaf)) {
     throw "Frontend verification script is missing: $verifyScript"
 }
+if (-not (Test-Path -LiteralPath $checksumsScript -PathType Leaf)) {
+    throw "Release checksum helpers are missing: $checksumsScript"
+}
+. $checksumsScript
 
 if ([string]::IsNullOrWhiteSpace($FrontendDir)) {
     $FrontendDir = $env:TR_PANEL_FRONTEND_DIR
@@ -161,7 +166,9 @@ try {
         throw "The worktree changed during the build."
     }
     $hash = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    Set-Content -LiteralPath $checksumsPath -Value "$hash  terraria-panel" -Encoding ascii
+    # LF, no BOM: Linux users verify with a plain `sha256sum -c SHA256SUMS`.
+    Write-ReleaseChecksums -Path $checksumsPath -Sha256 $hash
+    Assert-ReleaseChecksums -Path $checksumsPath -Sha256 $hash
     $frontendIndexHash = (Get-FileHash -LiteralPath (Join-Path $stagingDir "index.html") -Algorithm SHA256).Hash.ToLowerInvariant()
     $buildManifest = [ordered]@{
         version = $Version

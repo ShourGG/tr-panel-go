@@ -88,6 +88,8 @@ test('an installed Vanilla server with no recognized version is not shown as up 
     repairing: { value: {} },
     hasRuntimeRepairIssue: () => false,
     isActionLocked: () => false,
+    isTShockLeftover: () => false,
+    isTShockDataKept: () => false,
     t: key => key,
     vanillaCatalogNote: { value: '' }
   })

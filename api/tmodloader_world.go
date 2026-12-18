@@ -30,10 +30,23 @@ type tModLoaderWorldCandidate struct {
 // either the complete published set or the already-configured world.
 var tModLoaderWorldPreparationMu sync.Mutex
 
+type tModLoaderWorldOptions struct {
+	// OwnWorldOnly is set for rooms created with a new world: a missing
+	// world is generated instead of being adopted from another location.
+	OwnWorldOnly bool
+	// CheckCopySource vets a candidate .wld before it is copied; its error
+	// aborts preparation without copying anything.
+	CheckCopySource func(worldPath string) error
+}
+
 // prepareTModLoaderWorld resolves the primary .wld and optional .twld sidecar.
 // A .twld contains mod data only; its size is not comparable to the .wld and
 // must never be used as a corruption signal.
 func prepareTModLoaderWorld(roomDir string, configuredWorldFile string) (tModLoaderWorldPreparation, error) {
+	return prepareTModLoaderRoomWorld(roomDir, configuredWorldFile, tModLoaderWorldOptions{})
+}
+
+func prepareTModLoaderRoomWorld(roomDir string, configuredWorldFile string, options tModLoaderWorldOptions) (tModLoaderWorldPreparation, error) {
 	tModLoaderWorldPreparationMu.Lock()
 	defer tModLoaderWorldPreparationMu.Unlock()
 
@@ -71,6 +84,9 @@ func prepareTModLoaderWorld(roomDir string, configuredWorldFile string) (tModLoa
 	} else if exists {
 		return result, orphanedTModLoaderSidecarError(result.SidecarPath, result.WorldPath)
 	}
+	if options.OwnWorldOnly {
+		return result, nil
+	}
 
 	candidates := []tModLoaderWorldCandidate{
 		{basePath: filepath.Join(roomDir, worldBase), source: "legacy-room-root"},
@@ -105,6 +121,11 @@ func prepareTModLoaderWorld(roomDir string, configuredWorldFile string) (tModLoa
 			continue
 		}
 		if candidateExists {
+			if options.CheckCopySource != nil {
+				if checkErr := options.CheckCopySource(candidateWorld); checkErr != nil {
+					return result, checkErr
+				}
+			}
 			if copyErr := copyTModLoaderWorldSet(candidate.basePath, targetBasePath); copyErr != nil {
 				return result, fmt.Errorf("copy %s tModLoader world: %w", candidate.source, copyErr)
 			}

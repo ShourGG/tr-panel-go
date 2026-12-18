@@ -1056,6 +1056,12 @@ change_port() {
 # drop-in 中的 Environment="STEAM_API_KEY=..." 优先于 .env：重装时会迁移它，
 # 菜单 [14] 会删除它（只删除单独设置 STEAM_API_KEY 的行；与其他变量写在同一行等
 # 无法识别的设置只提示、不修改，以免删掉同一行的其他变量），并在重启后检查是否仍有外部来源覆盖 .env。
+# 面板运行期间每次读取配置（config.Load：启动时，以及每次在线搜索等请求）都会重新执行
+# godotenv.Load()，同样只补充进程中还没有的变量：进程中还没有 STEAM_API_KEY 时，写入 .env 的
+# 密钥会在下一次在线搜索时自动生效，无需重启；一旦读取过（值为空也算），更换或清除都要重启面板后
+# 才生效。菜单 [14] 不重启面板时按这个规则提示（见 running_panel_steam_api_key_state），只在能确认时
+# 说"已经读取过"或"没有读取过"，否则两种情况都说明；重启后仍会覆盖 .env 的 systemd 设置
+# （见 steam_api_key_override_after_restart）也会提示。
 # 这些函数可能经由 `|| true` 或 `if !` 调用，此时 set -e 不生效，因此每一步都显式检查。
 # 任何输出都不包含密钥本身。
 
@@ -1077,6 +1083,13 @@ env_file_has_steam_api_key() {
     local env_file="$1"
     [ -f "$env_file" ] || return 1
     LC_ALL=C grep -aEq "^[[:space:]]*(export[[:space:]]+)?STEAM_API_KEY[[:space:]]*=[[:space:]]*[\"']?[^[:space:]\"'#]" "$env_file"
+}
+
+# .env 中是否有 STEAM_API_KEY 行，值为空也算：godotenv 会把空值也设置到进程环境中。
+env_file_sets_steam_api_key() {
+    local env_file="$1"
+    [ -f "$env_file" ] || return 1
+    LC_ALL=C grep -aEq '^[[:space:]]*(export[[:space:]]+)?STEAM_API_KEY[[:space:]]*=' "$env_file"
 }
 
 # 原子替换 .env 中的 STEAM_API_KEY，保留其他所有行；KEY 为空表示清除。文件权限 600。
@@ -1204,6 +1217,104 @@ panel_process_has_external_steam_api_key() {
     tr '\0' '\n' < "/proc/$main_pid/environ" | grep -q '^STEAM_API_KEY='
 }
 
+# 运行中的面板是否已经读取过 STEAM_API_KEY（值为空也算），用于说明不重启时修改何时生效。
+# 必须在修改 .env 之前调用。只有能确认时才输出 absent 或 loaded：
+#   absent  - 面板未运行；或启动环境中没有这个变量，且 .env 自面板启动以来没有改过、其中也没有
+#             STEAM_API_KEY 行（.env 不存在时看安装目录：目录自启动以来没有变化，说明 .env 期间
+#             从未存在过）。新密钥会在下一次在线搜索时自动生效
+#   loaded  - 启动环境中有这个变量（外部来源），或 .env 中的 STEAM_API_KEY 行在面板启动前就已存在、
+#             之后没有改过（启动时的 config.Load 已经读取了它）。更换或清除要重启面板后才生效
+#   unknown - .env（或手动删除 .env 后的安装目录）在面板启动后改过，期间可能读取过密钥；
+#             或无法确定面板启动时间
+running_panel_steam_api_key_state() {
+    local env_file="$1" main_pid now uptime mtime reference
+    main_pid=$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)
+    if ! [[ "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo absent
+        return 0
+    fi
+    if panel_process_has_external_steam_api_key; then
+        echo loaded
+        return 0
+    fi
+    reference="$env_file"
+    [ -e "$env_file" ] || reference=$(dirname "$env_file")
+    # 先取当前时间再取运行时长，估算的启动时间只会偏早；再留 2 秒抵消秒级取整。
+    now=$(date +%s)
+    uptime=$(ps -o etimes= -p "$main_pid" 2>/dev/null | tr -d '[:space:]')
+    mtime=$(stat -L -c %Y "$reference" 2>/dev/null)
+    if ! [[ "$now" =~ ^[0-9]+$ && "$uptime" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ ]] ||
+        [ "$mtime" -gt $((now - uptime - 2)) ]; then
+        echo unknown
+    elif env_file_sets_steam_api_key "$env_file"; then
+        echo loaded
+    else
+        echo absent
+    fi
+}
+
+# 输出重启面板后仍会给面板进程设置 STEAM_API_KEY、从而覆盖 .env 的 systemd 来源（只输出来源，
+# 不输出值）；没有则不输出。必须在 daemon-reload 之后调用：此时 service 文件中本脚本能管理的行
+# 已经删除，剩下的是无法自动修改的行（例如与其他变量写在同一行）、drop-in、EnvironmentFile=
+# 和 systemd 全局环境。
+steam_api_key_override_after_restart() {
+    local unit_file="$1" env_file="$2" sources=() file joined=""
+    if service_unit_has_unmanaged_steam_api_key "$unit_file" ||
+        systemctl show -p Environment --value "$SERVICE_NAME" 2>/dev/null | grep -Eq '(^|[[:space:]"])STEAM_API_KEY='; then
+        sources+=("service 文件或 drop-in 中的 Environment=")
+    fi
+    while IFS= read -r file; do
+        file="${file%% (ignore_errors=*}"
+        file="${file#-}"
+        [ -n "$file" ] && [ -r "$file" ] || continue
+        # 用户自己把 .env 配成 EnvironmentFile= 时，它不是覆盖 .env 的来源。
+        [ -e "$env_file" ] && [ "$file" -ef "$env_file" ] && continue
+        if LC_ALL=C grep -aEq '^[[:space:]]*(export[[:space:]]+)?STEAM_API_KEY[[:space:]]*=' "$file"; then
+            sources+=("EnvironmentFile=${file}")
+        fi
+    done < <(systemctl show -p EnvironmentFiles --value "$SERVICE_NAME" 2>/dev/null || true)
+    if systemctl show-environment 2>/dev/null | grep -q '^STEAM_API_KEY='; then
+        sources+=("systemd 全局环境（systemctl show-environment）")
+    fi
+    [ "${#sources[@]}" -gt 0 ] || return 0
+    for file in "${sources[@]}"; do
+        joined="${joined:+${joined}、}${file}"
+    done
+    [ -z "$joined" ] || printf '%s\n' "$joined"
+}
+
+# 不重启面板时，说明刚保存（set）或清除（clear）的设置何时生效。STATE 见 running_panel_steam_api_key_state；
+# OVERRIDE 是 steam_api_key_override_after_restart 的输出，非空时重启也不会让 .env 中的设置生效。
+steam_api_key_change_pending_message() {
+    local action="$1" state="$2" override="${3:-}"
+    local restart_hint="（例如在房间空闲时选择菜单 [3] 重启服务）"
+    if [ -n "$override" ]; then
+        case "$action/$state" in
+            set/absent)
+                echo "面板未重启。新密钥会在下一次在线搜索时生效，但只到面板下次重启为止：重启后 ${override} 中的 STEAM_API_KEY 优先于 .env。" ;;
+            set/*)
+                echo "面板未重启。${override} 中的 STEAM_API_KEY 优先于 .env：面板重启后使用的也是那里的值，而不是刚保存的新密钥。" ;;
+            *)
+                echo "面板未重启。${override} 中的 STEAM_API_KEY 优先于 .env：即使重启面板，在线搜索仍会使用那里的密钥。" ;;
+        esac
+        return 0
+    fi
+    case "$action/$state" in
+        set/absent)
+            echo "面板未重启。运行中的面板尚未读取过 STEAM_API_KEY，新密钥会在下一次在线搜索时自动生效，无需重启。" ;;
+        set/loaded)
+            echo "面板未重启。运行中的面板已经读取过 STEAM_API_KEY，重启前会继续使用旧的设置；新密钥在下次重启面板后生效${restart_hint}。" ;;
+        set/*)
+            echo "面板未重启。无法确认运行中的面板是否已经读取过 STEAM_API_KEY：如果没有，新密钥会在下一次在线搜索时自动生效；如果读取过，新密钥在下次重启面板后生效${restart_hint}。" ;;
+        clear/absent)
+            echo "面板未重启。运行中的面板尚未读取过 STEAM_API_KEY，清除已生效，无需重启。" ;;
+        clear/loaded)
+            echo "面板未重启。运行中的面板已经读取过 STEAM_API_KEY，重启前会继续使用旧密钥；清除在下次重启面板后生效${restart_hint}。" ;;
+        *)
+            echo "面板未重启。无法确认运行中的面板是否已经读取过 STEAM_API_KEY：如果读取过，重启前它会继续使用旧密钥，清除在下次重启面板后生效${restart_hint}。" ;;
+    esac
+}
+
 # 游戏房间、插件服、SteamCMD 下载等都是面板用 exec.Command 直接启动的子进程，与面板在同一个
 # systemd cgroup 中。本脚本生成的 service 没有设置 KillMode=，即默认的 control-group：
 # systemctl restart/stop 会终止该 cgroup 中的所有进程。面板启动时不会接管旧进程，也不会自动启动房间。
@@ -1236,8 +1347,9 @@ panel_service_child_process_count() {
 }
 
 # 重启会停止面板启动的所有进程。检测到这类进程或无法确认时先询问，默认不重启；返回 0 表示可以重启。
+# 可选的 NOTE 在询问前显示（例如说明本次修改无需重启即可生效）。
 confirm_panel_restart_with_running_rooms() {
-    local running confirm=""
+    local note="${1:-}" running confirm=""
     running=$(panel_service_child_process_count)
     if [ "$running" = 0 ]; then
         return 0
@@ -1247,6 +1359,9 @@ confirm_panel_restart_with_running_rooms() {
     else
         echo -e "${YELLOW}注意: 无法确认面板是否有运行中的房间。如果有，重启面板会同时停止它们，在线玩家会断开连接，面板重启后也不会自动启动房间。${NC}"
     fi
+    if [ -n "$note" ]; then
+        echo -e "${GREEN}${note}${NC}"
+    fi
     read -r -p "现在重启面板吗？[y/N]: " confirm || confirm=""
     case "$confirm" in
         y|Y|yes|YES|Yes) return 0 ;;
@@ -1254,16 +1369,29 @@ confirm_panel_restart_with_running_rooms() {
     return 1
 }
 
+# ACTION 为 set 或 clear；STATE 是修改 .env 之前 running_panel_steam_api_key_state 的结果。
 restart_panel_after_steam_api_key_change() {
-    local unit_file="$1" health_port
+    local unit_file="$1" action="$2" state="$3" health_port note="" color="$YELLOW" override=""
     if [ ! -f "$unit_file" ]; then
-        echo -e "${YELLOW}面板服务尚未安装，密钥会在安装并启动面板后生效${NC}"
+        if [ "$action" = clear ]; then
+            echo -e "${YELLOW}面板服务尚未安装，无需重启${NC}"
+        else
+            echo -e "${YELLOW}面板服务尚未安装，密钥会在安装并启动面板后生效${NC}"
+        fi
         return 0
     fi
     # 先 daemon-reload：即使暂不重启，下次重启也会用到已移除 STEAM_API_KEY 的 service。
     systemctl daemon-reload 2>/dev/null || true
-    if ! confirm_panel_restart_with_running_rooms; then
-        echo -e "${YELLOW}面板未重启。已保存的设置会在下次重启面板后生效（例如在房间空闲时选择菜单 [3] 重启服务）。${NC}"
+    if [ "$action/$state" = set/absent ]; then
+        note="新密钥无需重启即可生效：运行中的面板会在下一次在线搜索时读取它。"
+    fi
+    if ! confirm_panel_restart_with_running_rooms "$note"; then
+        override=$(steam_api_key_override_after_restart "$unit_file" "$(steam_api_key_env_file)")
+        [ "$state" = absent ] && [ -z "$override" ] && color="$GREEN"
+        echo -e "${color}$(steam_api_key_change_pending_message "$action" "$state" "$override")${NC}"
+        if [ -n "$override" ]; then
+            echo -e "${YELLOW}警告: 请从上述来源中删除 STEAM_API_KEY（查看：systemctl cat ${SERVICE_NAME}、systemctl show-environment），执行 systemctl daemon-reload 后再重启面板，.env 中的设置才会生效。${NC}"
+        fi
         return 0
     fi
     echo -e "${GREEN}正在重启面板...${NC}"
@@ -1286,7 +1414,7 @@ restart_panel_after_steam_api_key_change() {
 # 设置或清除 Steam Web API Key
 configure_steam_api_key() {
     check_root
-    local env_file unit_file choice key="" unit_has_key=0 unit_unmanaged=0
+    local env_file unit_file choice key="" unit_has_key=0 unit_unmanaged=0 action key_state
     env_file=$(steam_api_key_env_file)
     unit_file=$(service_unit_file)
     [ -n "$(service_unit_steam_api_key "$unit_file")" ] && unit_has_key=1
@@ -1328,6 +1456,8 @@ configure_steam_api_key() {
                 echo -e "${RED}错误: 密钥格式无效，应为 32 位十六进制字符（0-9、A-F）。未做任何修改。${NC}"
                 return 0
             fi
+            action=set
+            key_state=$(running_panel_steam_api_key_state "$env_file")
             if ! write_env_steam_api_key "$env_file" "$key"; then
                 unset key
                 echo -e "${RED}错误: 无法写入 ${env_file}，未做任何修改，面板未重启${NC}"
@@ -1345,6 +1475,8 @@ configure_steam_api_key() {
                 fi
                 return 0
             fi
+            action=clear
+            key_state=$(running_panel_steam_api_key_state "$env_file")
             if ! write_env_steam_api_key "$env_file" ""; then
                 echo -e "${RED}错误: 无法更新 ${env_file}，未做任何修改，面板未重启${NC}"
                 return 1
@@ -1365,7 +1497,7 @@ configure_steam_api_key() {
         echo -e "${RED}错误: 无法从 ${unit_file} 移除 STEAM_API_KEY，它仍会覆盖 .env；面板未重启${NC}"
         return 1
     fi
-    restart_panel_after_steam_api_key_change "$unit_file"
+    restart_panel_after_steam_api_key_change "$unit_file" "$action" "$key_state"
 }
 
 # 卸载面板

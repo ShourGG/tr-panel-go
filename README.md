@@ -155,6 +155,23 @@ bash ./tr.sh --init --port 8800 --steamcmd-deps
 
 Linux 上，SteamCMD 初始化自更新会先使用 Valve 的 Akamai 更新源，失败后自动切换到 SteamCMD 内置源重试，每次尝试最多等待 15 分钟。若要让两次尝试都使用内置源，可在面板进程环境或工作目录的 `.env` 中设置 `STEAMCMD_UPDATE_CDN=default`，重启面板后再准备 SteamCMD。`STEAMCMD_UPDATE_CDN=akamai` 与默认配置一致。使用安装脚本部署时，面板的工作目录为 `/opt/tr-panel`。
 
+### .NET 运行时安装慢或超时
+
+TShock 5、tModLoader、TShock 6 分别需要 .NET 6、8、9。面板用 apt 安装：Ubuntu 22.04/24.04 使用 `ppa:dotnet/backports`（ppa.launchpadcontent.net），Debian 12 使用 packages.microsoft.com。服务器访问这些软件源很慢时（国内常见），安装进度会长时间停在 91%～93%。
+
+- **总时限**：一次 .NET 安装或修复最多 30 分钟，其中各条 apt 命令共用这个时限，单条命令（如下载运行时）可以用满剩余时间。超时后安装停止，并提示可以怎么处理。要延长，在 `/opt/tr-panel/.env` 中设置 `TR_PANEL_DOTNET_INSTALL_TIMEOUT=60m`（也可以直接写分钟数，如 `60`）。
+- **代理**：在 `/opt/tr-panel/.env` 中设置 `TR_PANEL_DOTNET_PROXY=http://代理主机:端口`，保存后重新安装。这个代理只用于 .NET 的安装和修复（apt-get、add-apt-repository 和下载 Microsoft 软件源包），以 `http_proxy`/`https_proxy` 环境变量传给这些命令，不会出现在命令行里，因此可以带用户名和密码。如果 `/etc/apt` 中已经配置了 `Acquire::http::Proxy`，apt 以该配置为准。云服务器的内网软件源镜像（如 `mirrors.tencentyun.com`、`mirrors.cloud.aliyuncs.com`）通常不能经外部代理访问，这时在 `.env` 中再加一行 `no_proxy=该镜像域名`（多个用逗号分隔），apt 会直连这些主机。
+- **自行安装**：也可以用自己的镜像或代理先在服务器上装好运行时。`dotnet --list-runtimes` 能列出所需版本（如 `Microsoft.NETCore.App 9.0.x`）时，面板会跳过这一步。
+- **dpkg 被中断**：提示 dpkg 上次运行被中断时，先在服务器上执行 `sudo dpkg --configure -a`，完成后再重试。
+- **软件源报错**：更新软件包列表时先严格检查（`APT::Update::Error-Mode=any`）：.NET 软件源（`ppa.launchpadcontent.net` 上的 dotnet PPA 或 packages.microsoft.com）无法更新时，这一步立即失败，避免之后只报“找不到 dotnet-runtime 软件包”；只有其他软件源出错时（例如服务器访问不到的第三方源），面板记录警告，按 apt 的默认方式重新更新后继续安装，之后安装失败时会一并列出这些软件源。错误信息中看不出是哪个软件源出错时同样会失败，请按其中的 `E:` 行修复。
+- **修复 .NET**：修复会先添加 .NET 软件源并更新软件包列表，成功后才卸载旧的 .NET 运行时再重新安装，所以软件源出错时，现有的运行时保持不变。
+
+面板每次开始 .NET 安装或修复时都会重新读取 `.env`，但只补充它还没有的变量：新添加的设置保存后直接重试即可生效，不需要重启面板；修改或删除面板已经读取过的设置，要执行 `systemctl restart tr-panel` 才生效。重启面板会停止所有运行中的房间，请在房间空闲时执行。
+
+### 模组上传大小限制
+
+「上传 MOD」默认最多接受 1024 MiB（1 GiB）的 `.tmod` 文件，并检查文件头，不是 tModLoader 生成的 `.tmod` 文件会被拒绝。要调整上限，在 `/opt/tr-panel/.env` 中设置 `MOD_UPLOAD_MAX_MB`（整数，单位 MiB，例如 `MOD_UPLOAD_MAX_MB=2048`）。面板每次上传前都会重新读取 `.env`，新添加的这一行保存后重新上传即可生效，不需要重启；修改面板已经读取过的值，则要重启面板（同样会停止运行中的房间）。通过 Nginx 等反向代理访问时，还要调大代理自身的上传大小限制和超时（如 `client_max_body_size`、`proxy_read_timeout`），否则大文件会在到达面板前被代理拒绝或中断。
+
 ### 脚本管理菜单一览
 
 ```text
@@ -184,14 +201,14 @@ Linux 上，SteamCMD 初始化自更新会先使用 Valve 的 Akamai 更新源�
 
 1. 登录 Steam 后在 <https://steamcommunity.com/dev/apikey> 申请密钥（32 位十六进制字符）。
 2. 任选一种方式保存密钥：
-   - **脚本菜单（推荐）**：运行 `tr.sh`，选择 **`[14] 设置 Steam API Key`**。输入内容不会显示，格式会先校验。密钥保存到 `/opt/tr-panel/.env`（权限 `600`），然后重启面板并做健康检查。重启面板会停止所有运行中的房间（包括插件服和进行中的模组下载），面板重启后也不会自动启动它们，所以检测到这类进程（或无法确认）时，`[14]` 会先询问是否立即重启，默认不重启。选择不重启时密钥照样保存，下次重启面板后生效。菜单中没有 `[14]` 时，先选择 `[6] 更新脚本`。
+   - **脚本菜单（推荐）**：运行 `tr.sh`，选择 **`[14] 设置 Steam API Key`**。输入内容不会显示，格式会先校验。密钥保存到 `/opt/tr-panel/.env`（权限 `600`），然后重启面板并做健康检查。重启面板会停止所有运行中的房间（包括插件服和进行中的模组下载），面板重启后也不会自动启动它们，所以检测到这类进程（或无法确认）时，`[14]` 会先询问是否立即重启，默认不重启。选择不重启时密钥照样保存：运行中的面板每次读取配置（例如每次在线搜索）都会重新读取 `.env`，但只补充它还没有的变量，所以首次设置的密钥会在下一次在线搜索时自动生效，更换或清除已读取过的密钥则要在下次重启面板后生效；`[14]` 会按当时的情况说明何时生效。菜单中没有 `[14]` 时，先选择 `[6] 更新脚本`。
    - **手动配置**：在 `/opt/tr-panel/.env` 中写入一行（下面是示例假密钥）：
 
      ```bash
      STEAM_API_KEY=0123456789ABCDEF0123456789ABCDEF
      ```
 
-     然后执行 `chmod 600 /opt/tr-panel/.env && systemctl restart tr-panel`。重启同样会停止运行中的房间，请在房间空闲时执行。
+     然后执行 `chmod 600 /opt/tr-panel/.env`。首次设置的密钥一般在下一次在线搜索时自动生效，无需重启；如果仍提示未配置，或替换、删除的是面板已读取过的密钥，再执行 `systemctl restart tr-panel`。重启同样会停止运行中的房间，请在房间空闲时执行。
 3. 回到创意工坊页，点击「重试搜索」。
 
 - **优先级**：面板从工作目录 `/opt/tr-panel` 读取 `.env`，但不会覆盖进程环境中已有的变量。如果 systemd service 或 drop-in 中设置了 `Environment="STEAM_API_KEY=..."`，以 service 中的值为准。`[0]` 下载并启动、`[5]` 强制更新和 `--install` 会把 service 中的 `STEAM_API_KEY` 迁移到 `.env`；`[14]` 保存或清除密钥时会移除 service 中的该行，并在 drop-in 等外部来源仍覆盖 `.env` 时给出警告。

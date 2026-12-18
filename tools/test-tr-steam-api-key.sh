@@ -17,6 +17,7 @@ FAKE_C=fake-steam-key-c
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
+skipped=0
 
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
@@ -25,6 +26,11 @@ fail() {
 
 pass() {
     printf 'ok - %s\n' "$*"
+}
+
+skip() {
+    printf 'SKIP: %s\n' "$*"
+    skipped=$((skipped + 1))
 }
 
 # (1) Sourcing must only define functions: no menu, no install flow.
@@ -54,14 +60,45 @@ service_unit_file() { printf '%s' "$UNIT"; }
 FAKE_MAIN_PID=0
 FAKE_CONTROL_GROUP=/system.slice/tr-panel.service
 PANEL_CGROUP_FS_ROOT="$tmp/cgroup"
+# Environment= assignments of drop-ins, EnvironmentFile= paths (one per line, as
+# `systemctl show -p EnvironmentFiles --value` prints them) and the manager's global
+# environment, for steam_api_key_override_after_restart.
+FAKE_DROPIN_ENVIRONMENT=""
+FAKE_ENVIRONMENT_FILES=""
+FAKE_GLOBAL_ENVIRONMENT=""
 systemctl() {
     printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
     case "$1 ${3:-}" in
         "show MainPID") printf '%s\n' "$FAKE_MAIN_PID" ;;
         "show ControlGroup") printf '%s\n' "$FAKE_CONTROL_GROUP" ;;
+        "show Environment")
+            # Like systemd: every Environment= assignment of the unit and its drop-ins, on one line.
+            { sed -n -E 's/^[[:space:]]*Environment[[:space:]]*=[[:space:]]*//p' "$UNIT" 2>/dev/null; printf '%s\n' "$FAKE_DROPIN_ENVIRONMENT"; } |
+                tr -d "\"'" | tr '\n' ' '
+            printf '\n' ;;
+        "show EnvironmentFiles") [ -z "$FAKE_ENVIRONMENT_FILES" ] || printf '%s\n' "$FAKE_ENVIRONMENT_FILES" ;;
+        "show-environment ") [ -z "$FAKE_GLOBAL_ENVIRONMENT" ] || printf '%s\n' "$FAKE_GLOBAL_ENVIRONMENT" ;;
         show\ *) printf '\n' ;;
     esac
     return 0
+}
+# Age of the fake panel in seconds as `ps -o etimes=` reports it; empty: ps cannot tell.
+FAKE_PANEL_ETIMES=""
+ps() {
+    if [ "$*" = "-o etimes= -p $FAKE_MAIN_PID" ] && [ -n "$FAKE_PANEL_ETIMES" ]; then
+        printf '%8s\n' "$FAKE_PANEL_ETIMES"
+        return 0
+    fi
+    return 1
+}
+# A fixed clock for `date +%s` while FAKE_NOW is set.
+FAKE_NOW=""
+date() {
+    if [ -n "$FAKE_NOW" ] && [ "$*" = "+%s" ]; then
+        printf '%s\n' "$FAKE_NOW"
+        return 0
+    fi
+    command date "$@"
 }
 wait_for_service_health() {
     local next
@@ -86,6 +123,11 @@ reset_sandbox() {
     HEALTH_SEQUENCE=""
     FAKE_MAIN_PID=0
     FAKE_CONTROL_GROUP=/system.slice/tr-panel.service
+    FAKE_PANEL_ETIMES=""
+    FAKE_NOW=""
+    FAKE_DROPIN_ENVIRONMENT=""
+    FAKE_ENVIRONMENT_FILES=""
+    FAKE_GLOBAL_ENVIRONMENT=""
 }
 
 # Starts the fake panel (MainPID 4242) with COUNT other processes in its cgroup,
@@ -123,6 +165,17 @@ is_posix_fs() {
         MINGW*|MSYS*|CYGWIN*) return 1 ;;
     esac
     return 0
+}
+
+# Owner-only (0600) checks. MINGW/MSYS/Cygwin on NTFS cannot represent POSIX modes, so there
+# the check is reported as skipped (and counted in the summary) instead of silently passing.
+assert_mode_600() {
+    local file="$1" what="$2"
+    if ! is_posix_fs; then
+        skip "$what: mode 600 not checked, $(uname -s) cannot represent POSIX file modes"
+        return 0
+    fi
+    [ "$(file_mode "$file")" = 600 ] || fail "$what mode is $(file_mode "$file"), want 600"
 }
 
 # Equivalent spellings of one STEAM_API_KEY assignment: systemd allows blanks around
@@ -171,9 +224,7 @@ write_env_steam_api_key "$ENV_FILE" "$FAKE_B"
 before=$(cksum < "$ENV_FILE")
 write_env_steam_api_key "$ENV_FILE" "$FAKE_B"
 [ "$(cksum < "$ENV_FILE")" = "$before" ] || fail "writing the same key twice changed the file"
-if is_posix_fs; then
-    [ "$(file_mode "$ENV_FILE")" = 600 ] || fail ".env mode is $(file_mode "$ENV_FILE"), want 600"
-fi
+assert_mode_600 "$ENV_FILE" ".env written by write_env_steam_api_key"
 ls -A "$INSTALL_DIR" | grep -q '^\.env\.' && fail "temporary .env file left behind"
 nested="$tmp/fresh/dir/.env"
 write_env_steam_api_key "$nested" "$FAKE_A" && grep -qx "STEAM_API_KEY=$FAKE_A" "$nested" || fail "missing file and directory were not created"
@@ -334,9 +385,7 @@ case "$output" in *"注意: 面板当前有"*|*"无法确认面板"*) fail "set 
 # The intro presents the key as optional and names the limited-account requirement.
 case "$output" in *"密钥是可选的"*"按工坊 ID 安装"*) ;; *) fail "menu intro does not say the key is optional" ;; esac
 case "$output" in *"受限账号"*"5 美元"*) ;; *) fail "menu intro does not mention the limited-account requirement" ;; esac
-if is_posix_fs; then
-    [ "$(file_mode "$ENV_FILE")" = 600 ] || fail "menu-written .env mode is $(file_mode "$ENV_FILE")"
-fi
+assert_mode_600 "$ENV_FILE" "menu-written .env"
 pass "menu [1] stores the key without echoing it and restarts the panel"
 
 # (6b) A key on a unit line that also sets other variables: reported, never edited.
@@ -456,7 +505,9 @@ for answer in EOF '' n N no 'maybe'; do
     grep -Eq '^(restart|stop|start)' "$SYSTEMCTL_LOG" && fail "declined restart still restarted the panel (answer '$answer')"
     grep -q '^health' "$SYSTEMCTL_LOG" && fail "declined restart ran a health check (answer '$answer')"
     case "$output" in *"面板当前有 2 个由它启动的进程"*"停止"*) ;; *) fail "no running-rooms warning (answer '$answer')" ;; esac
-    case "$output" in *"面板未重启"*"下次重启面板后生效"*) ;; *) fail "declined restart did not say when the key takes effect (answer '$answer')" ;; esac
+    # The panel was started with the unit key, so it keeps that key until it is restarted.
+    case "$output" in *"面板未重启"*"已经读取过 STEAM_API_KEY"*"新密钥在下次重启面板后生效"*) ;; *) fail "declined restart did not say when the key takes effect (answer '$answer')" ;; esac
+    case "$output" in *"无需重启"*) fail "declined restart claimed that a replaced unit key applies without a restart (answer '$answer')" ;; esac
     case "$output" in *"新配置已生效"*|*"正在重启面板"*) fail "declined restart claimed a restart (answer '$answer')" ;; esac
     case "$output" in *"$FAKE_A"*|*"$FAKE_C"*) fail "declined restart printed a key (answer '$answer')" ;; esac
 done
@@ -490,7 +541,8 @@ rc=$?
 [ "$rc" = 0 ] || fail "declined clear returned $rc"
 [ "$(count_key_lines "$ENV_FILE")" = 0 ] && grep -qx 'OTHER=value' "$ENV_FILE" || fail "declined clear did not keep the cleared .env"
 grep -q '^restart' "$SYSTEMCTL_LOG" && fail "declined clear restarted the panel"
-case "$output" in *"面板未重启"*"下次重启面板后生效"*) ;; *) fail "declined clear did not say when it takes effect" ;; esac
+case "$output" in *"面板未重启"*"继续使用旧密钥"*"清除在下次重启面板后生效"*) ;; *) fail "declined clear did not say when it takes effect" ;; esac
+case "$output" in *"无需重启"*) fail "declined clear claimed that it applies without a restart" ;; esac
 case "$output" in *"$FAKE_A"*) fail "declined clear printed the old key" ;; esac
 printf 'STEAM_API_KEY=%s\n' "$FAKE_A" > "$ENV_FILE"
 : > "$SYSTEMCTL_LOG"
@@ -503,12 +555,19 @@ pass "menu [2] with running rooms asks before restarting"
 reset_sandbox
 write_unit ''
 FAKE_MAIN_PID=4242
+# The install directory (and so the missing .env) has not changed since the panel started.
+touch -d "@$(($(date +%s) - 3600))" "$INSTALL_DIR"
+FAKE_PANEL_ETIMES=600
 output=$(run_key_menu 1 "$FAKE_A" EOF)
 rc=$?
 [ "$rc" = 0 ] && grep -qx "STEAM_API_KEY=$FAKE_A" "$ENV_FILE" || fail "unknown room state lost the key"
 grep -q '^restart' "$SYSTEMCTL_LOG" && fail "unknown room state restarted without confirmation"
 case "$output" in *"无法确认面板是否有运行中的房间"*) ;; *) fail "unknown room state was not reported" ;; esac
-case "$output" in *"下次重启面板后生效"*) ;; *) fail "unknown room state did not say when the key takes effect" ;; esac
+# No .env since the panel started and no unit key: the running panel has never had STEAM_API_KEY,
+# so the first key is picked up by the next online search (godotenv.Load adds missing variables
+# on every config read).
+case "$output" in *"面板未重启"*"下一次在线搜索时自动生效"*"无需重启"*) ;; *) fail "unknown room state did not say when the key takes effect: $output" ;; esac
+case "$output" in *"下次重启面板后生效"*) fail "a first key was said to need a restart" ;; esac
 
 # A running panel without other processes restarts without asking.
 reset_sandbox
@@ -519,6 +578,253 @@ grep -qx 'restart tr-panel' "$SYSTEMCTL_LOG" || fail "an idle panel was not rest
 case "$output" in *"注意: 面板当前有"*|*"无法确认面板"*|*"面板未重启"*) fail "an idle panel asked before restarting" ;; esac
 case "$output" in *"新配置已生效"*) ;; *) fail "an idle panel restart did not report success" ;; esac
 pass "menu [14] asks when the room state is unknown and not when the panel is idle"
+
+# (11f) What [14] says when the restart is declined. The panel re-runs godotenv.Load() on every
+#       config read (at start and on each online search); it only adds variables the process
+#       does not have yet, an empty value included. So a first key applies without a restart,
+#       while replacing or clearing a key the panel has already read needs one.
+# Sets the mtime of FILE to SECONDS ago (the fake panel's age is FAKE_PANEL_ETIMES).
+set_age() {
+    touch -d "@$(($(date +%s) - $2))" "$1"
+}
+# Runs menu [14] against a running panel (one room) and answers No to the restart.
+decline_restart() {
+    fake_panel_cgroup v2 1
+    run_key_menu "$1" "${2:-}" n
+}
+expect_no_restart() {
+    grep -Eq '^(restart|stop|start)' "$SYSTEMCTL_LOG" && fail "$1: the panel was restarted although the restart was declined"
+}
+expect_applies_now() {
+    case "$output" in *"面板未重启"*"尚未读取过 STEAM_API_KEY"*"新密钥会在下一次在线搜索时自动生效，无需重启"*) ;; *) fail "$1: did not say that the key applies without a restart: $output" ;; esac
+    case "$output" in *"下次重启面板后生效"*|*"无法确认运行中的面板"*) fail "$1: also claimed that a restart may be needed" ;; esac
+}
+expect_needs_restart() {
+    case "$output" in *"面板未重启"*"已经读取过 STEAM_API_KEY"*"重启前会继续使用旧的设置"*"新密钥在下次重启面板后生效"*) ;; *) fail "$1: did not say that the key needs a restart: $output" ;; esac
+    case "$output" in *"无需重启"*|*"无法确认"*) fail "$1: claimed that the key applies without a restart, or was unsure" ;; esac
+}
+expect_maybe_restart() {
+    case "$output" in *"面板未重启"*"无法确认运行中的面板是否已经读取过 STEAM_API_KEY"*"如果没有，新密钥会在下一次在线搜索时自动生效"*"如果读取过，新密钥在下次重启面板后生效"*) ;; *) fail "$1: did not explain both outcomes: $output" ;; esac
+    case "$output" in *"无需重启"*|*"已经读取过 STEAM_API_KEY，"*) fail "$1: stated an outcome as certain: $output" ;; esac
+}
+
+# First key, no .env since the panel started (the install directory is unchanged since then):
+# applies on the next search; the prompt says so before asking.
+reset_sandbox
+write_unit ''
+set_age "$INSTALL_DIR" 3600
+FAKE_PANEL_ETIMES=600
+output=$(decline_restart 1 "$FAKE_A")
+expect_no_restart "first key without .env"
+expect_applies_now "first key without .env"
+case "$output" in *"面板当前有 1 个由它启动的进程"*"新密钥无需重启即可生效"*"面板未重启"*) ;; *) fail "first key: the restart question was not preceded by the no-restart note" ;; esac
+grep -qx "STEAM_API_KEY=$FAKE_A" "$ENV_FILE" || fail "first key without .env was not stored"
+
+# A .env deleted by hand after the panel started may have held a key the panel still uses:
+# the missing file is not proof that the panel never read one.
+reset_sandbox
+write_unit ''
+printf 'STEAM_API_KEY=%s\n' "$FAKE_B" > "$ENV_FILE"
+rm -f "$ENV_FILE"
+set_age "$INSTALL_DIR" 60
+FAKE_PANEL_ETIMES=3600
+output=$(decline_restart 1 "$FAKE_A")
+expect_no_restart "first key after a manual .env deletion"
+expect_maybe_restart "first key after a manual .env deletion"
+
+# First key, .env with other settings that has not changed since the panel started.
+reset_sandbox
+write_unit ''
+printf 'OTHER=value\n' > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+FAKE_PANEL_ETIMES=600
+output=$(decline_restart 1 "$FAKE_A")
+expect_no_restart "first key, old .env"
+expect_applies_now "first key, old .env"
+
+# An empty STEAM_API_KEY= line still defines the variable: the status says "not configured",
+# but the running panel holds an empty value and only a restart replaces it.
+reset_sandbox
+write_unit ''
+printf 'STEAM_API_KEY=\n' > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+FAKE_PANEL_ETIMES=600
+output=$(decline_restart 1 "$FAKE_A")
+case "$output" in *"当前状态: "*"未配置"*) ;; *) fail "an empty .env value was not shown as not configured" ;; esac
+expect_no_restart "empty .env value"
+expect_needs_restart "empty .env value"
+
+# Replacing a key that was in .env before the panel started: the startup config.Load read it.
+reset_sandbox
+write_unit ''
+printf 'STEAM_API_KEY=%s\n' "$FAKE_B" > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+FAKE_PANEL_ETIMES=600
+output=$(decline_restart 1 "$FAKE_A")
+expect_no_restart "replaced .env key"
+expect_needs_restart "replaced .env key"
+grep -qx "STEAM_API_KEY=$FAKE_A" "$ENV_FILE" || fail "replaced .env key was not stored"
+
+# A key line written to .env after the panel started (by hand, with no search since) may not
+# have been read yet: a line in .env is not proof that the running panel holds the key. Same
+# when the panel age is unknown.
+for etimes in 3600 ''; do
+    reset_sandbox
+    write_unit ''
+    printf 'STEAM_API_KEY=%s\n' "$FAKE_B" > "$ENV_FILE"
+    set_age "$ENV_FILE" 60
+    FAKE_PANEL_ETIMES=$etimes
+    output=$(decline_restart 1 "$FAKE_A")
+    expect_no_restart "key line written after the start (age '$etimes')"
+    expect_maybe_restart "key line written after the start (age '$etimes')"
+done
+
+# .env changed after the panel started (for example a key set and cleared since): it may hold
+# a key read in between, so both outcomes are explained. Same when ps cannot report its age.
+for etimes in 3600 ''; do
+    reset_sandbox
+    write_unit ''
+    printf 'OTHER=value\n' > "$ENV_FILE"
+    set_age "$ENV_FILE" 60
+    FAKE_PANEL_ETIMES=$etimes
+    output=$(decline_restart 1 "$FAKE_A")
+    expect_no_restart "first key, .env changed since start (age '$etimes')"
+    expect_maybe_restart "first key, .env changed since start (age '$etimes')"
+done
+
+# Clearing a key the running panel never read (its unit gained the line after it started,
+# and there has been no .env since before the start).
+reset_sandbox
+write_unit "Environment=\"STEAM_API_KEY=$FAKE_C\""
+set_age "$INSTALL_DIR" 3600
+FAKE_PANEL_ETIMES=600
+output=$(
+    panel_process_has_external_steam_api_key() { return 1; }
+    decline_restart 2
+)
+expect_no_restart "clear of an unread key"
+case "$output" in *"面板未重启"*"尚未读取过 STEAM_API_KEY"*"清除已生效，无需重启"*) ;; *) fail "clearing an unread key did not say it applies now: $output" ;; esac
+grep -q 'STEAM_API_KEY' "$UNIT" && fail "clearing an unread key left the unit line"
+case "$(steam_api_key_change_pending_message clear unknown)" in
+    *"无法确认运行中的面板是否已经读取过 STEAM_API_KEY"*"清除在下次重启面板后生效"*) ;;
+    *) fail "the clear message for an unknown state does not mention the restart" ;;
+esac
+
+# Without an installed unit, clearing does not promise that a key will take effect.
+reset_sandbox
+printf 'STEAM_API_KEY=%s\n' "$FAKE_A" > "$ENV_FILE"
+output=$(run_key_menu 2 '' EOF)
+case "$output" in *"面板服务尚未安装，无需重启"*) ;; *) fail "clearing before install printed: $output" ;; esac
+case "$output" in *"密钥会在安装并启动面板后生效"*) fail "clearing before install said a key will take effect" ;; esac
+
+# running_panel_steam_api_key_state compares the .env mtime with the panel start time,
+# with a 2-second margin for the whole-second clocks (fixed clock: panel started at now-100).
+reset_sandbox
+printf 'OTHER=value\n' > "$ENV_FILE"
+[ "$(running_panel_steam_api_key_state "$ENV_FILE")" = absent ] || fail "a stopped panel was reported as holding a key"
+FAKE_MAIN_PID=4242
+FAKE_PANEL_ETIMES=100
+FAKE_NOW=$(command date +%s)
+for age in 3600 102; do
+    set_age "$ENV_FILE" "$age"
+    [ "$(running_panel_steam_api_key_state "$ENV_FILE")" = absent ] || fail ".env last changed ${age}s ago was reported as possibly read"
+done
+for age in 101 100 0; do
+    set_age "$ENV_FILE" "$age"
+    [ "$(running_panel_steam_api_key_state "$ENV_FILE")" = unknown ] || fail ".env changed ${age}s ago (panel age 100s) was reported as $(running_panel_steam_api_key_state "$ENV_FILE")"
+done
+printf 'export STEAM_API_KEY=""\n' > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+[ "$(running_panel_steam_api_key_state "$ENV_FILE")" = loaded ] || fail "an empty exported .env value was not reported as read"
+set_age "$ENV_FILE" 50
+[ "$(running_panel_steam_api_key_state "$ENV_FILE")" = unknown ] || fail "a key line written after the panel started was reported as read"
+rm -f "$ENV_FILE"
+set_age "$INSTALL_DIR" 50
+[ "$(running_panel_steam_api_key_state "$ENV_FILE")" = unknown ] || fail "a .env deleted after the panel started was reported as $(running_panel_steam_api_key_state "$ENV_FILE")"
+set_age "$INSTALL_DIR" 3600
+[ "$(running_panel_steam_api_key_state "$ENV_FILE")" = absent ] || fail "a .env missing since before the start was not reported as unread"
+write_unit "Environment=\"STEAM_API_KEY=$FAKE_C\""
+[ "$(running_panel_steam_api_key_state "$ENV_FILE")" = loaded ] || fail "a key in the panel's start environment was not reported as read"
+pass "menu [14] says when a key change applies if the panel is not restarted"
+
+# (11g) Declining the restart while systemd still sets STEAM_API_KEY for the panel: that value
+#       wins over .env after the next restart too, so [14] must not promise that the saved or
+#       cleared setting takes effect after a restart, and it names the source to remove.
+expect_override() {
+    local what="$1" source="$2"
+    case "$output" in *"面板未重启"*"${source}"*"优先于 .env"*) ;; *) fail "$what: did not name the overriding source: $output" ;; esac
+    case "$output" in *"警告: 请从上述来源中删除 STEAM_API_KEY"*"systemctl daemon-reload"*) ;; *) fail "$what: no instruction to remove the override: $output" ;; esac
+    case "$output" in *"在下次重启面板后生效"*) fail "$what: promised that a restart applies the .env setting: $output" ;; esac
+    case "$output" in *"$FAKE_A"*|*"$FAKE_B"*|*"$FAKE_C"*) fail "$what: printed a key" ;; esac
+}
+expect_no_override() {
+    case "$output" in *"优先于 .env"*|*"请从上述来源中删除"*) fail "$1: reported an override that does not exist: $output" ;; esac
+}
+
+# A multi-variable unit line [14] cannot edit (unit_unmanaged): the panel was started with it.
+reset_sandbox
+write_unit "Environment=\"STEAM_API_KEY=$FAKE_C\" \"TZ=Asia/Shanghai\""
+output=$(decline_restart 1 "$FAKE_A")
+expect_no_restart "set with an unmanaged unit line"
+expect_override "set with an unmanaged unit line" "service 文件或 drop-in 中的 Environment="
+case "$output" in *"面板重启后使用的也是那里的值，而不是刚保存的新密钥"*) ;; *) fail "set with an unmanaged unit line: did not say the new key loses after a restart: $output" ;; esac
+grep -q 'TZ=Asia/Shanghai' "$UNIT" || fail "the unmanaged unit line was modified"
+
+# Clearing while the unmanaged line keeps a key.
+reset_sandbox
+write_unit "Environment=\"STEAM_API_KEY=$FAKE_C\" \"TZ=Asia/Shanghai\""
+printf 'STEAM_API_KEY=%s\n' "$FAKE_B" > "$ENV_FILE"
+output=$(decline_restart 2)
+expect_no_restart "clear with an unmanaged unit line"
+expect_override "clear with an unmanaged unit line" "service 文件或 drop-in 中的 Environment="
+case "$output" in *"即使重启面板，在线搜索仍会使用那里的密钥"*) ;; *) fail "clear with an unmanaged unit line: did not say the key survives a restart: $output" ;; esac
+
+# A drop-in added after the panel started: the first key works now, but only until a restart.
+reset_sandbox
+write_unit ''
+printf 'OTHER=value\n' > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+FAKE_PANEL_ETIMES=600
+FAKE_DROPIN_ENVIRONMENT="STEAM_API_KEY=$FAKE_C"
+output=$(decline_restart 1 "$FAKE_A")
+expect_no_restart "first key with a drop-in"
+expect_override "first key with a drop-in" "service 文件或 drop-in 中的 Environment="
+case "$output" in *"新密钥会在下一次在线搜索时生效，但只到面板下次重启为止"*) ;; *) fail "first key with a drop-in: did not limit the effect to the current run: $output" ;; esac
+case "$output" in *"无需重启。"*) fail "first key with a drop-in: plain no-restart claim despite the override" ;; esac
+
+# An EnvironmentFile= that sets the key, and the systemd global environment.
+reset_sandbox
+write_unit ''
+printf 'OTHER=value\n' > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+FAKE_PANEL_ETIMES=600
+printf 'LANG=C\nexport STEAM_API_KEY=%s\n' "$FAKE_C" > "$tmp/extra.env"
+FAKE_ENVIRONMENT_FILES="$tmp/extra.env (ignore_errors=no)"
+output=$(decline_restart 1 "$FAKE_A")
+expect_override "first key with an EnvironmentFile" "EnvironmentFile=$tmp/extra.env"
+reset_sandbox
+write_unit ''
+printf 'OTHER=value\n' > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+FAKE_PANEL_ETIMES=600
+FAKE_GLOBAL_ENVIRONMENT=$(printf 'LANG=C.UTF-8\nSTEAM_API_KEY=%s' "$FAKE_C")
+output=$(decline_restart 1 "$FAKE_A")
+expect_override "first key with a global systemd environment" "systemd 全局环境"
+
+# Not overrides: .env itself used as an EnvironmentFile=, and other variables elsewhere.
+reset_sandbox
+write_unit ''
+printf 'OTHER=value\n' > "$ENV_FILE"
+set_age "$ENV_FILE" 3600
+FAKE_PANEL_ETIMES=600
+FAKE_ENVIRONMENT_FILES="$ENV_FILE (ignore_errors=yes)
+$tmp/missing.env (ignore_errors=yes)"
+FAKE_GLOBAL_ENVIRONMENT='LANG=C.UTF-8'
+FAKE_DROPIN_ENVIRONMENT='TZ=Asia/Shanghai'
+output=$(decline_restart 1 "$FAKE_A")
+expect_no_override "first key with harmless systemd settings"
+expect_applies_now "first key with harmless systemd settings"
+pass "menu [14] warns when systemd will still override .env after a declined restart"
 
 # Runs a tr.sh install/update function like the menu does (set -e, own subshell)
 # with release lookup, downloads and host tools stubbed out. Call it as
@@ -582,11 +888,9 @@ case "$output" in *"$FAKE_C"*) fail "install_service printed the key from a mult
 case "$output" in *"无法自动迁移"*|*"$OPTIONAL_KEY_HINT"*) fail "install_service did not migrate the multi-variable key line" ;; esac
 service_backups=("$INSTALL_DIR"/rollback/tr-panel.*.service.bak)
 [ -f "${service_backups[0]}" ] || fail "install_service did not back up the old unit"
-if is_posix_fs; then
-    for backup in "${service_backups[@]}"; do
-        [ "$(file_mode "$backup")" = 600 ] || fail "service backup mode is $(file_mode "$backup"), want 600"
-    done
-fi
+for backup in "${service_backups[@]}"; do
+    assert_mode_600 "$backup" "install_service backup of the old unit"
+done
 pass "install_service migrates a unit key into .env before rewriting the unit"
 
 # (13) A key already in .env is left byte-for-byte untouched by a reinstall.
@@ -635,11 +939,9 @@ for unit_line in '' "Environment=\"STEAM_API_KEY=$FAKE_B\""; do
     [ "$(cksum < "$ENV_FILE")" = "$before_env" ] || fail "update_panel modified .env"
     [ "$(cksum < "$UNIT")" = "$before_unit" ] || fail "update_panel modified the unit (line: $unit_line)"
     case "$output" in *"$FAKE_A"*|*"$FAKE_B"*) fail "update_panel printed a key" ;; esac
-    if is_posix_fs; then
-        for backup in "$INSTALL_DIR"/rollback/tr-panel.*.service.bak; do
-            [ "$(file_mode "$backup")" = 600 ] || fail "update_panel service backup mode is $(file_mode "$backup"), want 600"
-        done
-    fi
+    for backup in "$INSTALL_DIR"/rollback/tr-panel.*.service.bak; do
+        assert_mode_600 "$backup" "update_panel backup of the unit"
+    done
 done
 pass "menu [4] keeps the key in .env and in the unit"
 
@@ -654,7 +956,11 @@ case "$output" in *"$OPTIONAL_KEY_HINT"*"[14]"*"按工坊 ID 安装"*) ;; *) fai
 pass "a fresh install without a key points to menu [14]"
 
 if [ "$failures" -ne 0 ]; then
-    printf '%d assertion(s) failed\n' "$failures" >&2
+    printf '%d assertion(s) failed, %d check(s) skipped\n' "$failures" "$skipped" >&2
     exit 1
 fi
-echo "all tr.sh Steam API key checks passed"
+if [ "$skipped" -ne 0 ]; then
+    echo "all tr.sh Steam API key checks passed, $skipped check(s) skipped (see SKIP lines)"
+else
+    echo "all tr.sh Steam API key checks passed"
+fi

@@ -59,6 +59,40 @@ test('generic or empty errors fall back to localized text', () => {
   }
 })
 
+// The upload has no client timeout any more, so "no response" is the usual failure on a slow uplink.
+test('a request that got no response maps to the network message whatever its code', () => {
+  // status 0 = sent but unanswered (toApiError), e.g. a socket reset with an unusual axios code.
+  assert.equal(modUploadErrorMessage({ status: 0, message: 'socket hang up' }, t), 'mods.uploadErrorNetwork')
+  assert.equal(modUploadErrorMessage({ code: 'ERR_BAD_RESPONSE', status: 0, message: 'xhr failed' }, t), 'mods.uploadErrorNetwork')
+  assert.equal(modUploadErrorMessage({ code: 'ETIMEDOUT', status: 0, message: 'connect ETIMEDOUT' }, t), 'mods.uploadErrorTimeout')
+  // Never sent: there is no connection to blame, keep the local text.
+  assert.equal(modUploadErrorMessage({ code: 'ERR_BAD_OPTION_VALUE', message: 'bad option' }, t), 'bad option')
+})
+
+test('reverse proxy timeouts map to the timeout message', () => {
+  assert.equal(modUploadErrorMessage({ code: 'ERR_BAD_RESPONSE', status: 504, message: 'Request failed with status code 504' }, t), 'mods.uploadErrorTimeout')
+  assert.equal(modUploadErrorMessage({ code: 'ERR_BAD_REQUEST', status: 408, message: '' }, t), 'mods.uploadErrorTimeout')
+  // A JSON 504 with its own text keeps it.
+  assert.equal(modUploadErrorMessage({ code: 'ERR_BAD_RESPONSE', status: 504, message: '上游超时' }, t), '上游超时')
+})
+
+test('panel upload error codes map to clear messages', () => {
+  // A renamed HTML page or archive: explain what a .tmod file is in the UI language.
+  assert.equal(modUploadErrorMessage({ code: 'MOD_UPLOAD_INVALID_FORMAT', status: 400, message: '文件不是有效的 tModLoader 模组' }, t), 'mods.uploadErrorInvalidFormat')
+  // The panel's own 413 names its configured limit and MOD_UPLOAD_MAX_MB; never blame a proxy for it.
+  const panelLimit = '文件过大：模组文件不能超过 1024 MiB。如需上传更大的模组，请在面板的 .env 中调大 MOD_UPLOAD_MAX_MB 后重启面板'
+  assert.equal(modUploadErrorMessage({ code: 'MOD_UPLOAD_TOO_LARGE', status: 413, message: panelLimit }, t), panelLimit)
+  // Other panel codes carry their Chinese text through.
+  for (const [code, status, text] of [
+    ['MOD_UPLOAD_NO_FILE', 400, '未找到上传的文件，请选择 .tmod 文件后重试'],
+    ['MOD_UPLOAD_BAD_FILENAME', 400, '只能上传 .tmod 文件'],
+    ['MOD_UPLOAD_INCOMPLETE', 400, '上传未完成：连接中断或上传的数据不完整，文件未保存，请重试'],
+    ['MOD_UPLOAD_SAVE_FAILED', 500, '保存模组文件失败，原有的同名模组未受影响。请检查面板数据目录的磁盘空间和权限后重试'],
+  ]) {
+    assert.equal(modUploadErrorMessage({ code, status, message: text }, t), text, code)
+  }
+})
+
 test('success text depends on the context and on whether the profile already ticks the mod', () => {
   assert.equal(modUploadSuccessMessage('library', 'CalamityMod', t), 'mods.uploadSuccessLibrary|{"name":"CalamityMod"}')
   assert.equal(modUploadSuccessMessage('profileEditor', 'CalamityMod', t), 'mods.uploadSuccessProfileEditor|{"name":"CalamityMod"}')
@@ -190,6 +224,19 @@ test('API client rejects upload failures with the unified ApiError code and stat
   assert.deepEqual(client.removed, ['token', 'userInfo'])
 })
 
+test('a request the caller aborted is never toasted as a network failure', async () => {
+  const client = loadClient()
+  // axios' CanceledError after AbortController.abort(), without the upload's opt-out.
+  const canceled = await rejection(client.reject({ code: 'ERR_CANCELED', message: 'canceled', config: {}, request: {} }))
+  assert.equal(canceled.code, 'ERR_CANCELED')
+  assert.equal(canceled.status, 0)
+  assert.deepEqual(client.toasts, [])
+
+  // A real dropped connection still toasts once.
+  await rejection(client.reject({ code: 'ERR_NETWORK', message: 'Network Error', config: {}, request: {} }))
+  assert.deepEqual(client.toasts, ['网络错误，请检查网络连接'])
+})
+
 test('uploadMod opts out of the global error toast', async () => {
   const calls = []
   class FormDataStub {
@@ -205,17 +252,23 @@ test('uploadMod opts out of the global error toast', async () => {
   })
   const file = { name: 'CalamityMod.tmod' }
   const onProgress = () => {}
-  await uploadMod(file, onProgress)
+  const abort = new AbortController()
+  await uploadMod(file, onProgress, abort.signal)
   assert.equal(calls.length, 1)
   const [url, data, config] = calls[0]
   assert.equal(url, '/mods/upload')
   assert.deepEqual(data.entries, [['file', file]])
   assert.equal(config.suppressErrorToast, true)
   assert.equal(config.onUploadProgress, onProgress)
+  // Report M4: the shared 5-minute client timeout cut off big mods on slow uplinks.
+  // 0 disables axios' timeout for this request only.
+  assert.equal(config.timeout, 0)
+  assert.equal(config.signal, abort.signal, 'the modal must be able to abort the upload')
+  assert.match(read('api/client.ts'), /timeout: 300000/, 'other requests keep the shared timeout')
 
   const client = read('api/client.ts')
   assert.match(client, /type RequestConfig<D = any> = AxiosRequestConfig<D> & \{ suppressErrorToast\?: boolean \}/)
-  assert.match(client, /if \(error\.config\?\.suppressErrorToast\) \{\r?\n\s+return Promise\.reject\(toApiError\(getErrorMessage\(error\), error\.response, error\)\)/)
+  assert.match(client, /if \(error\.config\?\.suppressErrorToast \|\| error\.code === 'ERR_CANCELED'\) \{\r?\n\s+return Promise\.reject\(toApiError\(getErrorMessage\(error\), error\.response, error\)\)/)
   // Every reject path goes through the one helper; no bare Error is rejected.
   assert.doesNotMatch(client, /Promise\.reject\(new Error\(/)
 })
@@ -230,6 +283,7 @@ function loadModal() {
   const watchers = []
   const unmountHooks = []
   const uploads = []
+  const signals = []
   const props = { open: true }
   const state = { unmounted: false }
   const context = createContext({
@@ -244,11 +298,15 @@ function loadModal() {
       warning: text => toasts.push(['warning', text]),
       success: (text, duration) => toasts.push(['success', text, duration]),
     },
-    uploadMod: (file, onProgress) => {
+    // vm contexts only have JS built-ins; the browser provides AbortController.
+    AbortController,
+    uploadMod: (file, onProgress, signal) => {
       assert.equal(typeof onProgress, 'function')
+      assert.ok(signal instanceof AbortSignal, 'every upload must be abortable')
+      signals.push(signal)
       const next = uploads.shift()
       assert.ok(next, 'unexpected upload request')
-      return next(file)
+      return next(file, signal)
     },
     modUploadErrorMessage,
     modUploadSuccessMessage,
@@ -262,15 +320,28 @@ function loadModal() {
   assert.equal(unmountHooks.length, 1, 'the modal must track its own unmount')
 
   return {
-    toasts, emitted, droppedEmits, uploads,
+    toasts, emitted, droppedEmits, uploads, signals,
     uploadError: evaluate('uploadError'),
     selectedFile: evaluate('selectedFile'),
     visible: evaluate('visible'),
     uploading: evaluate('uploading'),
+    confirmingClose: evaluate('confirmingClose'),
     handleOk: () => evaluate('handleOk()'),
     pick: (...files) => evaluate('handleFileChange')({ target: { files } }),
     drop: (...files) => evaluate('handleDrop')({ dataTransfer: { files } }),
-    // Dialog X / backdrop / Esc: v-model sets visible, the parent mirrors it into props.open.
+    // Dialog's beforeClose guard (X / Esc / backdrop) and the modal's own buttons.
+    allowClose: () => evaluate('allowClose()'),
+    keepUploading: () => evaluate('keepUploading()'),
+    cancelUpload: () => evaluate('cancelUpload()'),
+    handleCancel: () => evaluate('handleCancel()'),
+    // After the modal set visible itself: Vue runs the watcher and the parent mirrors v-model into props.open.
+    syncVisible() {
+      visibleWatcher.callback(this.visible.value)
+      props.open = this.visible.value
+      openWatcher.callback(this.visible.value)
+    },
+    // A close that bypasses Dialog's beforeClose guard (X / Esc go through allowClose):
+    // visible turns false, the parent mirrors it into props.open.
     close() {
       this.visible.value = false
       visibleWatcher.callback(false)
@@ -398,7 +469,129 @@ test('a failure while the modal is open stays inline and is not emitted', async 
   assert.deepEqual(modal.toasts, [])
 })
 
-// Starts an upload, closes the modal (X / Esc) unless `closeFirst` is false, then leaves the page.
+// Queues an upload that settles when the test says so, or rejects like axios when its signal aborts.
+function pendingUpload(modal) {
+  const control = {}
+  modal.uploads.push((_file, signal) => new Promise((resolve, reject) => {
+    control.resolve = resolve
+    control.reject = reject
+    signal.addEventListener('abort', () => reject({ code: 'ERR_CANCELED', message: 'canceled', status: 0 }))
+  }))
+  return control
+}
+
+// Report M5: closing the modal did not cancel the upload.
+test('X / Escape / Cancel while uploading ask first instead of closing, and keep uploading continues', async () => {
+  const modal = loadModal()
+  // Without a running upload every close path closes right away.
+  assert.equal(modal.allowClose(), true)
+  modal.handleCancel()
+  assert.equal(modal.visible.value, false)
+  assert.equal(modal.confirmingClose.value, false)
+  modal.syncVisible()
+  modal.reopen()
+
+  modal.pick(calamity)
+  const upload = pendingUpload(modal)
+  const pending = modal.handleOk()
+  assert.equal(modal.uploading.value, true)
+  assert.equal(modal.allowClose(), false, 'the Dialog must not close mid-upload')
+  assert.equal(modal.confirmingClose.value, true)
+  modal.keepUploading()
+  modal.handleCancel()
+  assert.equal(modal.confirmingClose.value, true, 'the footer Cancel asks too')
+  assert.equal(modal.visible.value, true)
+
+  modal.keepUploading()
+  assert.equal(modal.confirmingClose.value, false)
+  assert.equal(modal.signals[0].aborted, false, 'keep uploading must not abort')
+  upload.resolve({ success: true, data: { name: 'CalamityMod' } })
+  await pending
+  assert.equal(modal.visible.value, false)
+  assert.deepEqual(plain(modal.emitted.filter(([event]) => event === 'success')), [['success', { name: 'CalamityMod' }]])
+  assert.deepEqual(modal.toasts, [])
+})
+
+test('confirming the cancel aborts the request, closes only the modal and reports nothing', async () => {
+  const modal = loadModal()
+  modal.pick(calamity)
+  pendingUpload(modal)
+  const pending = modal.handleOk()
+  assert.equal(modal.allowClose(), false)
+  modal.cancelUpload()
+  assert.equal(modal.signals[0].aborted, true, 'the request is aborted so the server stops receiving it')
+  assert.equal(modal.visible.value, false)
+  assert.equal(modal.confirmingClose.value, false)
+  modal.syncVisible()
+  await pending
+  assert.equal(modal.uploading.value, false)
+  // An abort the user asked for is not a failure: no toast, no inline alert, nothing handed to the parent.
+  assert.deepEqual(modal.toasts, [])
+  assert.equal(modal.uploadError.value, '')
+  assert.deepEqual(modal.emitted.filter(([event]) => event === 'error' || event === 'success'), [])
+  assert.deepEqual(plain(modal.emitted), [['update:open', false]])
+
+  // The next upload gets a fresh signal.
+  modal.reopen()
+  assert.equal(modal.confirmingClose.value, false)
+  modal.pick(calamity)
+  modal.uploads.push(() => Promise.resolve({ success: true, data: { name: 'CalamityMod' } }))
+  await modal.handleOk()
+  assert.equal(modal.signals.length, 2)
+  assert.equal(modal.signals[1].aborted, false)
+  assert.deepEqual(plain(modal.emitted.filter(([event]) => event === 'success')), [['success', { name: 'CalamityMod' }]])
+})
+
+test('a cancelled upload stays silent even if the page is left before it settles', async () => {
+  const modal = loadModal()
+  modal.pick(calamity)
+  pendingUpload(modal)
+  const pending = modal.handleOk()
+  modal.allowClose()
+  modal.cancelUpload()
+  modal.unmount()
+  await pending
+  assert.deepEqual(modal.toasts, [])
+  assert.deepEqual(modal.droppedEmits, [])
+})
+
+test('the close confirmation disappears when the upload settles on its own', async () => {
+  const modal = loadModal()
+  modal.pick(calamity)
+  const upload = pendingUpload(modal)
+  const pending = modal.handleOk()
+  modal.allowClose()
+  upload.reject({ code: 'MOD_UPLOAD_INVALID_FORMAT', status: 400, message: '文件不是有效的 tModLoader 模组' })
+  await pending
+  assert.equal(modal.confirmingClose.value, false)
+  assert.equal(modal.visible.value, true)
+  assert.equal(modal.uploadError.value, 'mods.uploadErrorInvalidFormat')
+  assert.equal(modal.signals[0].aborted, false)
+  // Nothing runs any more, so closing needs no confirmation.
+  assert.equal(modal.allowClose(), true)
+  assert.deepEqual(modal.toasts, [])
+})
+
+test('upload modal markup routes every close path through the guard and asks inline', () => {
+  assert.match(modalSource, /<Dialog v-model="visible"[^>]*:before-close="allowClose"/)
+  const confirm = modalSource.match(/<div\b[^>]*v-if="confirmingClose"[^>]*>[\s\S]*?<\/div>\s*<\/div>/)
+  assert.ok(confirm, 'missing inline close confirmation')
+  assert.match(confirm[0].match(/^<div\b[^>]*>/)[0], /role="alert"/)
+  assert.ok(confirm[0].includes("{{ t('mods.uploadCancelConfirm') }}"))
+  assert.match(confirm[0], /@click="keepUploading"[^>]*>\{\{ t\('mods\.uploadKeepGoing'\) \}\}/)
+  assert.match(confirm[0], /@click="cancelUpload"[^>]*>\{\{ t\('mods\.uploadCancelAndClose'\) \}\}/)
+  // The footer Cancel stays usable while uploading and asks through the same guard.
+  const footerCancel = modalSource.match(/<Button\b[^>]*@click="handleCancel"[^>]*>/)
+  assert.ok(footerCancel && !footerCancel[0].includes(':disabled'), 'footer Cancel must not be disabled mid-upload')
+  assert.match(between(modalSource, 'const handleCancel', '</script>'), /if \(allowClose\(\)\) \{/)
+  // A user abort is recognised before any failure text is built.
+  const handleOk = between(modalSource, 'const handleOk', 'const allowClose')
+  assert.match(handleOk, /await uploadMod\(file, [\s\S]*?, abort\.signal\)/)
+  assert.ok(handleOk.indexOf('if (abort.signal.aborted) {') >= 0)
+  assert.ok(handleOk.indexOf('if (abort.signal.aborted) {') < handleOk.indexOf('modUploadErrorMessage(error, t)'))
+})
+
+// Starts an upload, closes the modal without the guard (see close()) unless `closeFirst` is false, then leaves the page.
 async function uploadThenLeavePage(settle, { closeFirst = true } = {}) {
   const modal = loadModal()
   modal.pick(calamity)
@@ -633,15 +826,17 @@ function loadDialogs() {
     const onMounted = hook => mountedHooks.push(hook)
     const onUnmounted = hook => unmountedHooks.push(hook)
     ${setup}
-    return { watchers, mountedHooks, unmountedHooks }
+    return { watchers, mountedHooks, unmountedHooks, close }
   })`, context)
-  const mount = (open = false) => {
-    const props = { modelValue: open, title: '', closeOnOutside: true }
+  const mount = (open = false, extraProps = {}) => {
+    const props = { modelValue: open, title: '', closeOnOutside: true, ...extraProps }
     const emitted = []
     const hooks = instantiate(props, emitted)
     for (const hook of hooks.mountedHooks) hook()
     return {
       emitted,
+      // The X button and an allowed backdrop click both call close().
+      clickClose: () => hooks.close(),
       // v-model: the parent mirrors the new value into the prop and Vue runs the watcher.
       setOpen(value) {
         props.modelValue = value
@@ -708,6 +903,54 @@ test('an unmounted or closed dialog hands Escape back to the dialog below it', (
   assert.ok(closedOther(first) && !closedOther(second))
 })
 
+test('a beforeClose guard keeps a dialog open on X, backdrop and Escape', () => {
+  const { mount, press, closed } = loadDialogs()
+  let allow = false
+  let asked = 0
+  const dialog = mount(true, { beforeClose: () => { asked++; return allow } })
+  dialog.clickClose()
+  press('Escape')
+  assert.equal(asked, 2)
+  assert.ok(!closed(dialog))
+  allow = true
+  press('Escape')
+  assert.ok(closed(dialog))
+  assert.ok(dialog.emitted.some(([event]) => event === 'close'))
+
+  // Dialogs without the guard close as before.
+  const other = loadDialogs()
+  const unguarded = other.mount(true)
+  unguarded.clickClose()
+  assert.ok(other.closed(unguarded))
+})
+
+test('Escape mid-upload over the profile editor closes neither dialog; a confirmed cancel closes only the upload modal', async () => {
+  const { mount, press, closed } = loadDialogs()
+  const modal = loadModal()
+  const editor = mount(true)
+  const uploadDialog = mount(true, { beforeClose: () => modal.allowClose() })
+  modal.pick(calamity)
+  pendingUpload(modal)
+  const pending = modal.handleOk()
+
+  press('Escape')
+  uploadDialog.clickClose()
+  assert.ok(!closed(uploadDialog) && !closed(editor), 'nothing closes while the upload runs')
+  assert.equal(modal.confirmingClose.value, true)
+  assert.equal(modal.signals[0].aborted, false)
+
+  modal.cancelUpload()
+  modal.syncVisible()
+  uploadDialog.setOpen(false) // v-model hands the closed state back to the Dialog
+  await pending
+  assert.equal(modal.signals[0].aborted, true)
+  assert.ok(!closed(editor), 'the profile editor and its unsaved edits stay open')
+  assert.deepEqual(modal.toasts, [])
+  // Only now is the editor the topmost dialog again.
+  press('Escape')
+  assert.ok(closed(editor))
+})
+
 test('toasts stack above dialogs so messages raised under an open dialog stay readable', () => {
   const zIndex = source => Number(source.match(/\bz-\[(\d+)\]/)[1])
   assert.ok(zIndex(read('components/ui/toast/Toaster.vue')) > zIndex(dialogSource))
@@ -719,6 +962,7 @@ const en = loadLocale('en-US')
 const NEW_KEYS = [
   'uploadLibraryHint', 'uploadSuccessLibrary', 'uploadSuccessProfileEditor', 'uploadSuccessProfileEditorSelected',
   'uploadFailedWithStatus', 'uploadFailedNamed', 'uploadErrorTimeout', 'uploadErrorNetwork', 'uploadErrorTooLarge',
+  'uploadErrorInvalidFormat', 'uploadCancelConfirm', 'uploadKeepGoing', 'uploadCancelAndClose',
 ]
 const ENABLE_GUIDANCE = ['uploadLibraryHint', 'uploadSuccessLibrary', 'uploadSuccessProfileEditor', 'uploadSuccessProfileEditorSelected']
 
@@ -765,6 +1009,22 @@ test('upload locale strings are in parity and never claim the mod is enabled', (
   // Rooms regenerate their Mods folder from the profile on every start/restart.
   assert.ok(!zh.rooms.modProfileHint.includes('首次') && zh.rooms.modProfileHint.includes('重启'))
   assert.ok(!/first start/i.test(en.rooms.modProfileHint) && en.rooms.modProfileHint.includes('restart'))
+})
+
+test('timeout, network, format and cancel texts tell the user what happened and what to do', () => {
+  // Report M4: no raw English axios error, and a clear "retry".
+  for (const key of ['uploadErrorTimeout', 'uploadErrorNetwork']) {
+    assert.ok(zh.mods[key].includes('重试'), `zh ${key}`)
+    assert.ok(/try again/i.test(en.mods[key]), `en ${key}`)
+  }
+  assert.ok(zh.mods.uploadErrorTimeout.startsWith('上传超时') && zh.mods.uploadErrorNetwork.includes('连接中断'))
+  // The panel may reject an oversized upload before the browser finishes sending it,
+  // which some browsers only report as a dropped connection.
+  assert.ok(zh.mods.uploadErrorNetwork.includes('MOD_UPLOAD_MAX_MB') && en.mods.uploadErrorNetwork.includes('MOD_UPLOAD_MAX_MB'))
+  assert.ok(zh.mods.uploadErrorInvalidFormat.includes('tModLoader') && zh.mods.uploadErrorInvalidFormat.includes('TMOD'))
+  assert.ok(en.mods.uploadErrorInvalidFormat.includes('tModLoader') && en.mods.uploadErrorInvalidFormat.includes('TMOD'))
+  assert.ok(zh.mods.uploadCancelConfirm.includes('中止') && zh.mods.uploadCancelConfirm.includes('重新上传'))
+  assert.ok(/cancels/.test(en.mods.uploadCancelConfirm) && /upload the file again/.test(en.mods.uploadCancelConfirm))
 })
 
 test('upload locale strings compile and interpolate in vue-i18n', () => {

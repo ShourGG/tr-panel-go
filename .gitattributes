@@ -1,3 +1,8 @@
+# Shell scripts run on Linux: tr.sh is downloaded raw from GitHub and executed, so a
+# CRLF checkout on Windows must never reach the index. Listed first so the more
+# specific frontend rules below keep the last word for any file they match.
+*.sh text eol=lf
+
 # Keep Vite inputs and generated bundles consistent across Git checkouts.
 /frontend/index.html text eol=lf
 /frontend/public/** text=auto eol=lf

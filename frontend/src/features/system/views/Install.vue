@@ -184,16 +184,27 @@
 
               <div class="install-row__actions mt-auto pt-4 border-t border-border">
                 <div class="action-group flex flex-col gap-2">
-                  <Button
-                    v-if="!game.info.installed"
-                    variant="default"
-                    class="w-full"
-                    :disabled="isInstallDisabled(game.key) || updating[game.key] || repairing[game.key] || installing[game.key]"
-                    @click="hasRuntimeRepairIssue(game.key) ? handleRepairRuntime(game.key, true) : handleInstall(game.key, game.title)"
-                  >
-                    <Loader2 v-if="installing[game.key] || repairing[game.key]" class="w-4 h-4 mr-2 animate-spin" />
-                    {{ getInstallButtonText(game.key, game.title) }}
-                  </Button>
+                  <template v-if="!game.info.installed">
+                    <Button
+                      variant="default"
+                      class="w-full"
+                      :disabled="isInstallDisabled(game.key) || updating[game.key] || repairing[game.key] || installing[game.key]"
+                      @click="hasRuntimeRepairIssue(game.key) ? handleRepairRuntime(game.key, true) : handleInstall(game.key, game.title)"
+                    >
+                      <Loader2 v-if="installing[game.key] || repairing[game.key]" class="w-4 h-4 mr-2 animate-spin" />
+                      {{ getInstallButtonText(game.key, game.title) }}
+                    </Button>
+                    <Button
+                      v-if="getTShockLeftoverUninstallType(game.key)"
+                      variant="destructive"
+                      class="w-full mt-1 bg-destructive/10 text-destructive border-destructive/20 hover:bg-destructive/20"
+                      :disabled="updating[game.key] || installing[game.key] || repairing[game.key] || isActionLocked(game.key) || uninstalling[game.key]"
+                      @click="handleUninstall(game.key, getUninstallName(game))"
+                    >
+                      <Loader2 v-if="uninstalling[game.key]" class="w-4 h-4 mr-2 animate-spin" />
+                      {{ t('install.uninstallGame', { name: getUninstallName(game) }) }}
+                    </Button>
+                  </template>
                   <template v-else>
                     <Button
                       v-if="hasRuntimeRepairIssue(game.key)"
@@ -541,7 +552,7 @@ interface RuntimeHealthState { healthy: boolean; needsRepair: boolean; issueType
 interface GameInstallInfo {
   installed: boolean; version: string; size: string; path: string; name?: string; downloadUrl?: string; requiresNet?: string; releaseVersion?: string;
   terrariaVersion?: string; publishedAt?: string; prerelease?: boolean; installedVersion?: string; latestVersion?: string; updateAvailable?: boolean;
-  updateSupported?: boolean; updateChannel?: string; runtimeHealth?: RuntimeHealthState; installationState?: string; detectionMessage?: string; availableVersions?: VersionOption[];
+  updateSupported?: boolean; updateChannel?: string; runtimeHealth?: RuntimeHealthState; installationState?: string; detectionMessage?: string; detectedVersion?: string; availableVersions?: VersionOption[];
   recommendedVersion?: string; recommendedVersionCode?: string; versionCatalogSource?: 'official' | 'cached' | 'fallback'
 }
 interface ActiveGameTask { gameType: GameType; action: 'install' | 'update' | 'repair'; progress: number; message: string; startedAt?: string; updatedAt?: string }
@@ -559,7 +570,7 @@ const installDialog = reactive({ visible: false, type: 'vanilla' as GameType, ga
 const repairDialog = reactive({ visible: false, type: 'vanilla' as GameType, continueInstall: false, runtimeVersion: '', message: '' })
 const updateDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', currentVersion: '', nextVersion: '', versionCode: '', createBackup: true })
 const uninstallSimpleDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '' })
-const uninstallTShockDialog = reactive({ visible: false, type: 'vanilla' as GameType, gameName: '', mode: 'full' })
+const uninstallTShockDialog = reactive({ visible: false, type: 'vanilla' as GameType, requestType: '', gameName: '', mode: 'full' })
 const pluginModeDialog = reactive({ visible: false })
 
 const { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
@@ -760,19 +771,23 @@ const confirmUpdate = async () => {
 
 const handleUninstall = (type: GameType, gameName: string) => {
   if (type === 'tshock5' || type === 'tshock6') {
-    uninstallTShockDialog.type = type; uninstallTShockDialog.gameName = gameName; uninstallTShockDialog.mode = 'full'; uninstallTShockDialog.visible = true
+    // Leftovers can sit beside the user's data, so their dialog starts on the
+    // keep-data mode; it still clears the program files that block an install.
+    const leftoverType = getTShockLeftoverUninstallType(type)
+    uninstallTShockDialog.type = type; uninstallTShockDialog.requestType = leftoverType || type
+    uninstallTShockDialog.gameName = gameName; uninstallTShockDialog.mode = leftoverType ? 'keep-data' : 'full'; uninstallTShockDialog.visible = true
   } else {
     uninstallSimpleDialog.type = type; uninstallSimpleDialog.gameName = gameName; uninstallSimpleDialog.visible = true
   }
 }
 
 const confirmUninstallSimple = async () => { uninstallSimpleDialog.visible = false; await performUninstall(uninstallSimpleDialog.type, 'full') }
-const confirmUninstallTShock = async () => { uninstallTShockDialog.visible = false; await performUninstall(uninstallTShockDialog.type, uninstallTShockDialog.mode) }
+const confirmUninstallTShock = async () => { uninstallTShockDialog.visible = false; await performUninstall(uninstallTShockDialog.type, uninstallTShockDialog.mode, uninstallTShockDialog.requestType) }
 
-const performUninstall = async (type: GameType, mode: string) => {
+const performUninstall = async (type: GameType, mode: string, requestType: string = type) => {
   uninstalling.value[type] = true
   try {
-    const res: any = await uninstallGame(type, mode)
+    const res: any = await uninstallGame(requestType, mode)
     if (res.success) { message.success(res.message || t('install.uninstallSuccess')); gameInfo.value[type].installed = false; loadGameInfo() }
     else message.error(res.message || t('install.uninstallFailed'))
   } catch (error: any) { message.error(error.message || t('install.uninstallFailed')) } finally { uninstalling.value[type] = false }
@@ -796,12 +811,36 @@ const getConflictText = (type: GameType) => {
 }
 const hasRuntimeRepairIssue = (type: GameType) => (type === 'tshock5' || type === 'tshock6') && !!gameInfo.value[type].runtimeHealth?.needsRepair
 const isActionLocked = (type: GameType) => activeInstallCount.value > 0 && !installing.value[type] && !updating.value[type] && !repairing.value[type]
+// TShock 5 and 6 share one directory, so a card that is not installed can still
+// own files there: a verified TShock whose .NET runtime is missing, or a partial
+// install. Removal is offered on the card the files belong to; files of unknown
+// version go through the generic TShock uninstall. A directory that holds only
+// data kept by a keep-data uninstall ('data-kept') or only the panel's own
+// folders ('not-installed') is not a leftover and is never offered for removal.
+const TSHOCK_LEFTOVER_STATES = ['runtime-missing', 'incomplete', 'unverified']
+const getUninstalledTShockState = (type: GameType) =>
+  (type === 'tshock5' || type === 'tshock6') && !gameInfo.value[type].installed ? gameInfo.value[type].installationState || '' : ''
+const isTShockLeftover = (type: GameType) => TSHOCK_LEFTOVER_STATES.includes(getUninstalledTShockState(type))
+const isTShockDataKept = (type: GameType) => getUninstalledTShockState(type) === 'data-kept'
+const getTShockLeftoverUninstallType = (type: GameType) => {
+  if (!isTShockLeftover(type)) return ''
+  const detected = gameInfo.value[type].detectedVersion || 'unknown'
+  if (`tshock${detected}` === type) return type
+  return detected === 'unknown' ? 'tshock' : ''
+}
+const getUninstallName = (game: (typeof gameCards.value)[number]) => getTShockLeftoverUninstallType(game.key) === 'tshock' ? t('install.tshockLeftoverName') : game.title
 const getCardNote = (game: (typeof gameCards.value)[number]) => {
   const conflict = getConflictText(game.key)
   if (conflict) return conflict
   if (installing.value[game.key] || updating.value[game.key] || repairing.value[game.key]) return progress.value[game.key]?.message || t('install.taskInProgress')
   if (hasRuntimeRepairIssue(game.key)) return game.info.runtimeHealth?.message || t('install.runtimeIssue')
   if (isActionLocked(game.key)) return t('install.waitForTask')
+  // Leftovers of the other TShock major: the uninstall entry is on that card, so
+  // this card says where it is instead of the generic "uninstall the leftovers".
+  if (isTShockLeftover(game.key) && !getTShockLeftoverUninstallType(game.key)) {
+    return t('install.tshockOtherMajorLeftover', { version: game.info.detectedVersion, name: game.title })
+  }
+  if ((isTShockLeftover(game.key) || isTShockDataKept(game.key)) && game.info.detectionMessage) return game.info.detectionMessage
   if (game.key === 'vanilla' && !game.info.installed) {
     return selectedVanillaVersionCode.value ? t('install.vanillaInstallSelection', { version: selectedVanillaVersionLabel.value }) : game.installHint
   }
@@ -814,7 +853,7 @@ const getCardNote = (game: (typeof gameCards.value)[number]) => {
 }
 const getCardNoteClass = (type: GameType) => {
   if (getConflictText(type)) return 'border border-destructive/30 bg-destructive/10 text-destructive text-sm font-semibold'
-  if (hasRuntimeRepairIssue(type)) return 'bg-amber-500/10 text-amber-600 dark:text-amber-500'
+  if (hasRuntimeRepairIssue(type) || isTShockLeftover(type)) return 'bg-amber-500/10 text-amber-600 dark:text-amber-500'
   if (installing.value[type] || updating.value[type] || repairing.value[type] || isActionLocked(type) || (gameInfo.value[type].installed && gameInfo.value[type].updateAvailable)) return 'bg-primary/10 text-primary-foreground dark:text-primary'
   if (gameInfo.value[type].installed) return 'bg-green-500/10 text-green-600 dark:text-green-500'
   return 'bg-muted/50 text-muted-foreground'

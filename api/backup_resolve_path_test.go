@@ -77,6 +77,7 @@ func setupBackupResolvePathTest(t *testing.T) (string, func()) {
 	if err := db.Init(filepath.Join(rootDir, "panel.db")); err != nil {
 		t.Fatalf("failed to init test db: %v", err)
 	}
+	isolateRoomProcessExitRecords(t)
 
 	return backupDir, func() {
 		_ = db.Close()

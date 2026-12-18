@@ -507,16 +507,10 @@ func TestWorkshopFaultMatrixSuccessCleansProgressAndPersistsState(t *testing.T) 
 	}
 	assertExistingModPayload(t, target, "valid Recipe Browser fixture payload")
 
-	var enabled []string
-	enabledData, err := os.ReadFile(filepath.Join(modDir, "enabled.json"))
-	if err != nil {
-		t.Fatalf("read enabled.json: %v", err)
-	}
-	if err := json.Unmarshal(enabledData, &enabled); err != nil {
-		t.Fatalf("decode enabled.json: %v", err)
-	}
-	if len(enabled) != 1 || enabled[0] != "RecipeBrowser" {
-		t.Fatalf("enabled.json=%v", enabled)
+	// The install only adds the mod to the library. Rooms load the mods ticked in
+	// their mod profile, so the global enabled.json must not claim it is enabled.
+	if _, err := os.Stat(filepath.Join(modDir, "enabled.json")); !os.IsNotExist(err) {
+		t.Fatalf("Workshop install wrote the global enabled.json: %v", err)
 	}
 	var mapping map[string]ModMappingData
 	mappingData, err := os.ReadFile(filepath.Join(dataDir, "tModLoader", "workshop_mapping.json"))

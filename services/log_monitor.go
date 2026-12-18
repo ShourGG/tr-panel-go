@@ -40,10 +40,30 @@ type LogMonitor struct {
 var statLogMonitorFile = os.Stat
 
 var (
-	ansiEscapeRegexp   = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-	logTimestampRegexp = regexp.MustCompile(`^\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\s*[:|\-]?\s*`)
-	playerJoinRegexp   = regexp.MustCompile(`(?i)^(?:Player\s+)?(.+?)(?:\s*\(([0-9A-Fa-f:.]+):\d+\))?\s+has joined\b`)
-	playerLeaveRegexp  = regexp.MustCompile(`(?i)^(?:Player\s+)?(.+?)\s+has left\b`)
+	ansiEscapeRegexp = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	// logConsolePrefixRegexp matches one prefix that is never part of a server
+	// event: the panel's own pipe capture marker, or the ": " / "> " prompt that
+	// the dedicated server leaves in front of asynchronous console output.
+	logConsolePrefixRegexp = regexp.MustCompile(`^(?:\[STD(?:OUT|ERR)\]|[:>](?:\s|$))\s*`)
+	// logLoggerPrefixRegexp matches one leading clock or known logger tag, for
+	// example "[12:34:56.789]", "12:34:56 | ", "[Server thread/INFO]",
+	// "[Terraria]:", "[tML]:" or "[Info]:". It must be followed by whitespace.
+	// Arbitrary bracketed text is player content ("[VIP]x", "x[2]") and is
+	// deliberately not listed.
+	logLoggerPrefixRegexp = regexp.MustCompile(`^(?:` +
+		`\[\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\]` +
+		`|\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s*[:|\-])?` +
+		`|\[[^\[\]/]{1,64}/(?i:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\]:?` +
+		`|\[(?i:Terraria|tML|tModLoader|TShock|Server API|Server|Trace|Debug|Info|Warn|Warning|Error|Fatal)\]:?` +
+		`)(?:\s+|$)`)
+	// logChatLineRegexp recognizes chat after normalization: vanilla and
+	// tModLoader print "<Name> text", TShock prints "[prefix]Name[suffix]: text".
+	// A join/leave sentence inside chat text must never be treated as an event.
+	logChatLineRegexp = regexp.MustCompile(`^<[^>]+>|:\s`)
+	// "127.0.0.1:4124正在连接……" precedes Chinese join lines without an address.
+	playerConnectingRegexp = regexp.MustCompile(`([0-9]{1,3}(?:\.[0-9]{1,3}){3}):(\d+)正在连接`)
+	playerJoinRegexp       = regexp.MustCompile(`(?i)^(?:Player\s+)?(.+?)(?:\s*\(([0-9A-Fa-f:.]+):\d+\))?\s+has joined\b`)
+	playerLeaveRegexp      = regexp.MustCompile(`(?i)^(?:Player\s+)?(.+?)\s+has left\b`)
 	// TShock's Chinese localization uses "加入了服务器" / "离开了游戏"
 	// and may include the unauthenticated account marker "(N/A)". Keep the
 	// older concise "已加入" / "已离开" forms for existing servers.
@@ -270,7 +290,7 @@ func (m *LogMonitor) processRoomLog(room *models.Room) {
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()
-		m.parseLine(line, roomID)
+		m.parseRoomLine(line, roomID, currentRoom.ServerType)
 	}
 	if err := scanner.Err(); err != nil {
 		log.Printf("Error reading log file %s: %v", logFile, err)
@@ -293,58 +313,121 @@ func (m *LogMonitor) clearRoomReadState(roomID int) {
 	delete(m.pendingPlayerIPs, roomID)
 	m.mu.Unlock()
 }
-func (m *LogMonitor) parseLine(line string, roomID int) {
-	normalizedLine := normalizeLogMonitorLine(line)
 
-	connectingPattern := regexp.MustCompile(`([0-9]{1,3}(?:\.[0-9]{1,3}){3}):(\d+)正在连接`)
-	if matches := connectingPattern.FindStringSubmatch(normalizedLine); matches != nil {
-		m.enqueuePendingPlayerIP(roomID, matches[1])
-		return
+type logMonitorEventKind int
+
+const (
+	logMonitorEventNone logMonitorEventKind = iota
+	logMonitorEventConnecting
+	logMonitorEventJoin
+	logMonitorEventLeave
+)
+
+// logMonitorEvent is the room-independent interpretation of one console line.
+// pendingIP marks join formats that carry no address; their IP comes from the
+// preceding "正在连接" line of the same room.
+type logMonitorEvent struct {
+	kind       logMonitorEventKind
+	playerName string
+	ipAddress  string
+	pendingIP  bool
+}
+
+func parseLogMonitorEvent(line, serverType string) logMonitorEvent {
+	normalizedLine := normalizeLogMonitorLineForServer(line, serverType)
+	if normalizedLine == "" || logChatLineRegexp.MatchString(normalizedLine) {
+		return logMonitorEvent{}
+	}
+
+	if matches := playerConnectingRegexp.FindStringSubmatch(normalizedLine); matches != nil {
+		return logMonitorEvent{kind: logMonitorEventConnecting, ipAddress: matches[1]}
 	}
 
 	if matches := playerJoinRegexp.FindStringSubmatch(normalizedLine); matches != nil {
-		playerName := strings.TrimSpace(matches[1])
 		ipAddress := ""
 		if len(matches) > 2 {
 			ipAddress = strings.TrimSpace(matches[2])
 		}
-		m.handlePlayerJoin(playerName, ipAddress, roomID)
-		return
+		return newLogMonitorPlayerEvent(logMonitorEventJoin, matches[1], ipAddress, false)
 	}
 
 	if matches := chinesePlayerJoinRegexp.FindStringSubmatch(normalizedLine); matches != nil {
-		playerName := strings.TrimSpace(matches[1])
-		ipAddress := m.dequeuePendingPlayerIP(roomID)
-		m.handlePlayerJoin(playerName, ipAddress, roomID)
-		return
+		return newLogMonitorPlayerEvent(logMonitorEventJoin, matches[1], "", true)
 	}
 
 	if matches := playerLeaveRegexp.FindStringSubmatch(normalizedLine); matches != nil {
-		playerName := strings.TrimSpace(matches[1])
-		m.handlePlayerLeave(playerName, roomID)
-		return
+		return newLogMonitorPlayerEvent(logMonitorEventLeave, matches[1], "", false)
 	}
 
 	if matches := chinesePlayerLeaveRegexp.FindStringSubmatch(normalizedLine); matches != nil {
-		playerName := strings.TrimSpace(matches[1])
-		m.handlePlayerLeave(playerName, roomID)
-		return
+		return newLogMonitorPlayerEvent(logMonitorEventLeave, matches[1], "", false)
+	}
+	return logMonitorEvent{}
+}
+
+func newLogMonitorPlayerEvent(kind logMonitorEventKind, rawName, ipAddress string, pendingIP bool) logMonitorEvent {
+	playerName := strings.TrimSpace(rawName)
+	if playerName == "" {
+		return logMonitorEvent{}
+	}
+	return logMonitorEvent{kind: kind, playerName: playerName, ipAddress: ipAddress, pendingIP: pendingIP}
+}
+
+func (m *LogMonitor) parseLine(line string, roomID int) {
+	m.parseRoomLine(line, roomID, "")
+}
+
+func (m *LogMonitor) parseRoomLine(line string, roomID int, serverType string) {
+	event := parseLogMonitorEvent(line, serverType)
+	switch event.kind {
+	case logMonitorEventConnecting:
+		m.enqueuePendingPlayerIP(roomID, event.ipAddress)
+	case logMonitorEventJoin:
+		ipAddress := event.ipAddress
+		if event.pendingIP {
+			ipAddress = m.dequeuePendingPlayerIP(roomID)
+		}
+		m.handlePlayerJoin(event.playerName, ipAddress, roomID)
+	case logMonitorEventLeave:
+		m.handlePlayerLeave(event.playerName, roomID)
 	}
 }
 
 func normalizeLogMonitorLine(line string) string {
-	trimmed := ansiEscapeRegexp.ReplaceAllString(strings.TrimSpace(line), "")
-	for strings.HasPrefix(trimmed, "[STDOUT]") {
-		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "[STDOUT]"))
+	return normalizeLogMonitorLineForServer(line, "")
+}
+
+// normalizeLogMonitorLineForServer removes only prefixes that are known to be
+// added in front of a server console line, anchored at the start of the line.
+// Text after them is the event itself and is kept verbatim, so player names
+// such as "x[2]" or "[VIP]x" and the brackets inside chat messages survive.
+func normalizeLogMonitorLineForServer(line, serverType string) string {
+	trimmed := strings.TrimSpace(ansiEscapeRegexp.ReplaceAllString(line, ""))
+	trimmed = stripLogMonitorPrefixes(trimmed, logConsolePrefixRegexp)
+	if logMonitorServerUsesLoggerPrefixes(serverType) {
+		trimmed = stripLogMonitorPrefixes(trimmed, logLoggerPrefixRegexp)
 	}
-	// Terraria, tModLoader and TShock prepend different logger prefixes. The
-	// event itself is always after the last bracketed prefix when one exists.
-	if lastBracket := strings.LastIndex(trimmed, "]"); lastBracket >= 0 {
-		trimmed = trimmed[lastBracket+1:]
+	return strings.TrimSpace(trimmed)
+}
+
+// logMonitorServerUsesLoggerPrefixes reports whether clocks and logger tags
+// may precede events. Vanilla and tModLoader chat always starts with "<Name>",
+// so such prefixes cannot come from a player there. TShock prints join/leave
+// broadcasts without them, while its chat starts with the player's own name
+// ("Name: text"); a player named "[Terraria]" must not be able to turn chat
+// into an event, so TShock lines keep everything after the console prefix.
+func logMonitorServerUsesLoggerPrefixes(serverType string) bool {
+	return !strings.EqualFold(strings.TrimSpace(serverType), "tshock")
+}
+
+func stripLogMonitorPrefixes(line string, prefix *regexp.Regexp) string {
+	for {
+		match := prefix.FindStringIndex(line)
+		if match == nil || match[1] == 0 {
+			return line
+		}
+		line = line[match[1]:]
 	}
-	trimmed = logTimestampRegexp.ReplaceAllString(trimmed, "")
-	trimmed = strings.TrimSpace(strings.TrimLeft(trimmed, ":|->"))
-	return trimmed
 }
 
 func (m *LogMonitor) enqueuePendingPlayerIP(roomID int, ipAddress string) {
@@ -441,7 +524,7 @@ func (m *LogMonitor) handlePlayerLeave(playerName string, roomID int) {
 		return
 	}
 	m.updatePlayerStatsOnLeave(playerID, duration)
-	m.updatePlayerStatus(playerID, roomID, "offline")
+	m.updatePlayerPresenceAfterLeave(playerID, roomID)
 	log.Printf("Player %s left room %d (duration: %d seconds)", playerName, roomID, duration)
 }
 func (m *LogMonitor) getOrCreatePlayerID(playerName, ipAddress string, roomID int) int {
@@ -513,6 +596,42 @@ func (m *LogMonitor) updatePlayerStatsOnLeave(playerID int, duration int) {
 func (m *LogMonitor) updatePlayerStatus(playerID, roomID int, status string) {
 	query := `UPDATE players SET status = ?, room_id = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?`
 	if _, err := m.db.Exec(query, status, roomID, playerID); err != nil {
+		log.Printf("Failed to update player status: %v", err)
+	}
+}
+
+// updatePlayerPresenceAfterLeave derives the presence row from the live
+// sessions the player still has in other rooms. Player rows are keyed by
+// name, so a room switch whose leave line is read after the next room's join
+// line, or two same-named players in different rooms, leave another live
+// session behind; the player then stays online and points at the room of the
+// newest one. Otherwise the player goes offline in the room just left.
+//
+// A session is live while it is open and its room exists and is running or
+// preparing. Open sessions of stopped or deleted rooms are leftovers (v1.0.0
+// never closed sessions on stop) and must not pin a player online. Terraria
+// rejects a second player with the same name on one server, so another open
+// session in the room just left is a leftover as well.
+func (m *LogMonitor) updatePlayerPresenceAfterLeave(playerID, roomID int) {
+	query := `
+		UPDATE players
+		SET status = CASE WHEN EXISTS (
+				SELECT 1 FROM player_sessions live_session
+				JOIN rooms live_room ON live_room.id = live_session.room_id
+				WHERE live_session.player_id = players.id AND live_session.leave_time IS NULL
+					AND live_session.room_id != ? AND live_room.status IN ('running', 'preparing')
+			) THEN 'online' ELSE 'offline' END,
+			room_id = COALESCE((
+				SELECT live_session.room_id FROM player_sessions live_session
+				JOIN rooms live_room ON live_room.id = live_session.room_id
+				WHERE live_session.player_id = players.id AND live_session.leave_time IS NULL
+					AND live_session.room_id != ? AND live_room.status IN ('running', 'preparing')
+				ORDER BY live_session.id DESC LIMIT 1
+			), ?),
+			last_seen = CURRENT_TIMESTAMP
+		WHERE id = ?
+	`
+	if _, err := m.db.Exec(query, roomID, roomID, roomID, playerID); err != nil {
 		log.Printf("Failed to update player status: %v", err)
 	}
 }

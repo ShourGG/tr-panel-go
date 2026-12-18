@@ -129,7 +129,9 @@ instance.interceptors.response.use(
       handleUnauthorized()
       return Promise.reject(toApiError(getErrorMessage(error), error.response, error))
     }
-    if (error.config?.suppressErrorToast) {
+    // No toast when the caller shows its own error, or when the caller aborted the
+    // request itself (AbortController signal): there is no failure to report.
+    if (error.config?.suppressErrorToast || error.code === 'ERR_CANCELED') {
       return Promise.reject(toApiError(getErrorMessage(error), error.response, error))
     }
     if (error.response) {

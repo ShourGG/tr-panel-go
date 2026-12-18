@@ -22,8 +22,9 @@ CREATE TABLE IF NOT EXISTS rooms (
     mod_profile TEXT,
     world_size TEXT DEFAULT 'medium',
     difficulty TEXT DEFAULT 'normal',
-    evil_type TEXT DEFAULT 'corruption',
+    evil_type TEXT DEFAULT 'random',
     seed TEXT DEFAULT '',
+    world_source TEXT DEFAULT '',
     status TEXT DEFAULT 'stopped',
     pid INTEGER DEFAULT 0,
     process_generation INTEGER NOT NULL DEFAULT 0,
@@ -264,6 +265,17 @@ CREATE TABLE IF NOT EXISTS room_runtime_finalization (
 
 CREATE INDEX IF NOT EXISTS idx_room_runtime_finalization_retry
     ON room_runtime_finalization(retry_required, updated_at DESC);
+
+-- 运行中房间的存活心跳。面板定期记录最后一次确认某个房间进程（pid +
+-- generation）仍在运行的时间。面板重启后进程退出时间已无从得知，收尾遗留的
+-- 玩家会话时以此作为离开时间，而不是重启后被发现的时刻，避免把停机时间计入
+-- 游玩时长。
+CREATE TABLE IF NOT EXISTS room_runtime_heartbeats (
+    room_id INTEGER PRIMARY KEY,
+    pid INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 0,
+    seen_at DATETIME NOT NULL
+);
 
 -- 插件服表（全局唯一的TShock插件服）
 CREATE TABLE IF NOT EXISTS plugin_server (

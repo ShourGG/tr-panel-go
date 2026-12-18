@@ -115,6 +115,7 @@ func newCommandPlayerContractFixture(t *testing.T, roomType, playerStatus, playe
 	if err := db.Init(filepath.Join(root, "panel.db")); err != nil {
 		t.Fatalf("init command/player contract database: %v", err)
 	}
+	isolateRoomProcessExitRecords(t)
 	testDB := db.DB
 	store := storage.NewSQLiteRoomStorage(testDB)
 	roomStorage = store

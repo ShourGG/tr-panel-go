@@ -1,6 +1,14 @@
 <template>
   <Teleport to="body">
-    <div v-if="modelValue" class="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm">
+    <!-- Every dialog is teleported to body, and Vue places a Teleport's content where
+         that Teleport was mounted. The app-level confirm dialog is mounted before any
+         page, so with equal z-indexes a page dialog opened later would cover it. The
+         confirm layer therefore sits above page dialogs; toasts (Toaster) stay above both. -->
+    <div
+      v-if="modelValue"
+      class="fixed inset-0 flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm"
+      :class="layer === 'confirm' ? 'z-[10000]' : 'z-[9999]'"
+    >
       <!-- Backdrop overlay -->
       <div class="absolute inset-0" @click="closeOnOutside && close()"></div>
       
@@ -46,10 +54,16 @@ const props = withDefaults(defineProps<{
   modelValue: boolean
   title?: string
   closeOnOutside?: boolean
+  // Runs before the X button, Escape or a backdrop click closes the dialog; returning
+  // false keeps it open (e.g. to confirm cancelling a running upload first).
+  beforeClose?: () => boolean
+  // 'confirm' is only for the global ConfirmDialog: it must stay above any page dialog.
+  layer?: 'dialog' | 'confirm'
 }>(), {
   modelValue: false,
   title: '',
-  closeOnOutside: true
+  closeOnOutside: true,
+  layer: 'dialog'
 })
 
 const emit = defineEmits<{
@@ -58,6 +72,9 @@ const emit = defineEmits<{
 }>()
 
 const close = () => {
+  if (props.beforeClose && props.beforeClose() === false) {
+    return
+  }
   emit('update:modelValue', false)
   emit('close')
 }

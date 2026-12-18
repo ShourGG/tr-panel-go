@@ -163,7 +163,7 @@ func TestSearchWorkshopModsReturnsMarkedStaleCacheAfterNetworkFailure(t *testing
 		workshopCacheMu.Unlock()
 	})
 
-	cacheKey := "3||1|20"
+	cacheKey := workshopSearchCacheKey("3", "", "1", "20")
 	cachedPayload, err := json.Marshal(map[string]any{
 		"success": true,
 		"data": map[string]any{
@@ -268,11 +268,11 @@ func TestSearchWorkshopSharesRequestDeadlineAcrossPages(t *testing.T) {
 			const cachedResponse = `{"success":true,"data":{"total":1,"items":[{"publishedfileid":"42","title":"Cached result"}]}}`
 			workshopCacheMu.Lock()
 			// A stale response for another keyword must never be reused.
-			workshopCache["12|other-query|2|20"] = &workshopCacheEntry{
+			workshopCache[workshopSearchCacheKey("12", "other-query", "2", "20")] = &workshopCacheEntry{
 				data: []byte(cachedResponse), cachedAt: time.Now().Add(-workshopCacheTTL - time.Minute),
 			}
 			if withStaleCache {
-				workshopCache["12|deadline-fixture|2|20"] = &workshopCacheEntry{
+				workshopCache[workshopSearchCacheKey("12", "deadline-fixture", "2", "20")] = &workshopCacheEntry{
 					data: []byte(cachedResponse), cachedAt: time.Now().Add(-workshopCacheTTL - time.Minute),
 				}
 			}

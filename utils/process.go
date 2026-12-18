@@ -144,8 +144,54 @@ func processLogStartOffset(logWriter io.Writer) (int64, bool) {
 var (
 	processes          = make(map[int]*Process)
 	processGenerations = make(map[int]uint64)
+	processExits       = make(map[int]ProcessExit)
 	processMu          sync.RWMutex
 )
+
+// ProcessExit is the reaper's record of when a room process exited. Unlike
+// the registry entry, which Stop removes, it is kept until the next
+// generation of the same room starts, so player-session cleanup that runs
+// later (a lifecycle call or a runtime sync long after a crash) can close the
+// sessions at the real exit time instead of the time the exit was noticed.
+type ProcessExit struct {
+	Identity ProcessIdentity
+	ExitedAt time.Time
+}
+
+// LastProcessExit returns the exit record of the room's most recent process
+// generation started by this panel instance, if that process has exited.
+func LastProcessExit(roomID int) (ProcessExit, bool) {
+	processMu.RLock()
+	defer processMu.RUnlock()
+	exit, exists := processExits[roomID]
+	return exit, exists
+}
+
+// ResetProcessExitsForTest drops every exit record. The panel never calls it.
+// Records are keyed only by room ID and every test database hands out room
+// IDs from 1, while a stopped room row (PID 0) accepts any record as its
+// exit evidence. Test fixtures that create a fresh database call this, so a
+// room cannot silently take the exit time of another test's child process.
+func ResetProcessExitsForTest() {
+	processMu.Lock()
+	defer processMu.Unlock()
+	processExits = make(map[int]ProcessExit)
+}
+
+func (p *Process) recordExit(exitedAt time.Time) {
+	if p == nil || p.roomID <= 0 {
+		return
+	}
+	processMu.Lock()
+	defer processMu.Unlock()
+	// A newer generation can only start after this reaper closes waitDone, and
+	// its start clears the room's record. Never let an older generation
+	// overwrite evidence that belongs to a newer one.
+	if previous, exists := processExits[p.roomID]; exists && previous.Identity.Generation > p.generation {
+		return
+	}
+	processExits[p.roomID] = ProcessExit{Identity: p.Identity(), ExitedAt: exitedAt}
+}
 
 // tModLoader saves the .wld/.twld pair as part of the `exit` command.  A
 // normal small-world shutdown already takes longer than the generic five
@@ -538,6 +584,7 @@ func StartProcess(roomID int, command string, args []string, workDir string, env
 	go p.reap()
 	processGenerations[roomID] = generation
 	processes[roomID] = p
+	delete(processExits, roomID)
 	return p, nil
 }
 func StartProcessWithPTY(roomID int, command string, args []string, workDir string, envVars map[string]string, logWriter io.Writer, serverType string) (*Process, error) {
@@ -581,6 +628,7 @@ func StartProcessWithPTY(roomID int, command string, args []string, workDir stri
 	go p.reap()
 	processGenerations[roomID] = generation
 	processes[roomID] = p
+	delete(processExits, roomID)
 	log.Printf("[INFO] 进程启动成功 (PTY模式) - PID: %d, Room: %d, Type: %s", p.pid, roomID, serverType)
 	return p, nil
 }
@@ -680,7 +728,9 @@ func (p *Process) reap() {
 		// Wait is also what releases a blocked read without truncating a live
 		// child's output.
 		_ = p.cmd.Wait()
+		exitedAt := time.Now()
 		p.transport.poison()
+		p.recordExit(exitedAt)
 		drained = p.drainPTYOutput()
 	} else {
 		// StdoutPipe/StderrPipe must be drained concurrently with Wait. Waiting
@@ -689,7 +739,9 @@ func (p *Process) reap() {
 		// pipe ends after reaping the child; drainOutputPipes then joins the
 		// readers before the process-owned log writer is closed.
 		_ = p.cmd.Wait()
+		exitedAt := time.Now()
 		p.transport.poison()
+		p.recordExit(exitedAt)
 		// Stdin is process-owned too. Closing it after Wait releases a custom
 		// late writer, while the one-shot transport state prevents a second
 		// Close from Stop or a cancellation path.
