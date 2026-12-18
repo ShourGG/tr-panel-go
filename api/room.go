@@ -58,57 +58,8 @@ type updateRoomRequest struct {
 
 func GetWorldsForRoom(c *gin.Context) {
 	serverType := c.Query("serverType")
-	var worldExt string
-	switch serverType {
-	case "tmodloader":
-		worldExt = ".twld"
-	case "vanilla", "tshock":
-		worldExt = ".wld"
-	default:
-		worldExt = ".wld"
-	}
-	worldMap := make(map[string]WorldInfo)
-	roomsDir := filepath.Join(config.DataDir, "rooms")
-	if roomDirs, err := os.ReadDir(roomsDir); err == nil {
-		for _, roomDir := range roomDirs {
-			if roomDir.IsDir() {
-				roomPath := filepath.Join(roomsDir, roomDir.Name())
-				for _, worldDir := range roomWorldDirectories(roomPath, serverType) {
-					if files, err := os.ReadDir(worldDir); err == nil {
-						for _, file := range files {
-							if !file.IsDir() && strings.EqualFold(filepath.Ext(file.Name()), worldExt) {
-								if _, exists := worldMap[file.Name()]; !exists {
-									worldMap[file.Name()] = WorldInfo{
-										Name:   file.Name(),
-										Source: "房间: " + roomDir.Name(),
-										Path:   filepath.Join(worldDir, file.Name()),
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
 	os.MkdirAll(config.SharedWorldsDir, 0755)
-	if files, err := os.ReadDir(config.SharedWorldsDir); err == nil {
-		for _, file := range files {
-			if !file.IsDir() && strings.EqualFold(filepath.Ext(file.Name()), worldExt) {
-				if _, exists := worldMap[file.Name()]; !exists {
-					worldMap[file.Name()] = WorldInfo{
-						Name:   file.Name(),
-						Source: "共享世界",
-						Path:   filepath.Join(config.SharedWorldsDir, file.Name()),
-					}
-				}
-			}
-		}
-	}
-	var worlds []WorldInfo
-	for _, world := range worldMap {
-		worlds = append(worlds, world)
-	}
+	worlds := listRoomWorldFiles(serverType)
 	sort.Slice(worlds, func(i, j int) bool {
 		return strings.ToLower(worlds[i].Name) < strings.ToLower(worlds[j].Name)
 	})
@@ -137,6 +88,10 @@ func ImportWorld(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("仅支持导入 .wld 或 .twld 世界文件"))
 		return
 	}
+	// Store the extension in lower case. A room's world name always ends in
+	// ".wld"/".twld" (normalizeRoomWorldFile), and on a case-sensitive file
+	// system an imported "Foo.WLD" would not be found under that name.
+	filename = strings.TrimSuffix(filename, filepath.Ext(filename)) + ext
 
 	if err := os.MkdirAll(config.SharedWorldsDir, 0755); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建共享世界目录失败"))
@@ -144,7 +99,7 @@ func ImportWorld(c *gin.Context) {
 	}
 
 	targetPath := filepath.Join(config.SharedWorldsDir, filename)
-	if _, err := os.Stat(targetPath); err == nil {
+	if _, exists := findWorldFileInDir(config.SharedWorldsDir, filename); exists {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("同名世界文件已存在"))
 		return
 	}
@@ -192,6 +147,17 @@ func GetRooms(c *gin.Context) {
 	c.JSON(http.StatusOK, models.SuccessResponse(rooms))
 }
 
+// getRoomOnlinePlayerCounts counts distinct players with a live session in
+// each room. players.status/room_id is a single row per player name and only
+// remembers the latest room, so it cannot represent a room switch in progress
+// or same-named players in two rooms.
+//
+// A session is live while it is open and its room exists and is running or
+// preparing. Open sessions of stopped or deleted rooms are leftovers (v1.0.0
+// never closed sessions on stop, a finalizer can fail after the stopped state
+// was saved) and are ignored as if they did not exist. A player marked online
+// without any live session (rows written before session tracking) still
+// counts in that row's room.
 func getRoomOnlinePlayerCounts() (map[int]int, error) {
 	counts := make(map[int]int)
 	if db.DB == nil {
@@ -199,9 +165,24 @@ func getRoomOnlinePlayerCounts() (map[int]int, error) {
 	}
 
 	rows, err := db.DB.Query(`
-		SELECT room_id, COUNT(*)
-		FROM players
-		WHERE status = 'online' AND room_id > 0
+		SELECT room_id, COUNT(DISTINCT player_id)
+		FROM (
+			SELECT live_session.room_id AS room_id, live_session.player_id AS player_id
+			FROM player_sessions live_session
+			JOIN rooms live_room ON live_room.id = live_session.room_id
+			WHERE live_session.leave_time IS NULL
+				AND live_room.status IN ('running', 'preparing')
+			UNION
+			SELECT p.room_id AS room_id, p.id AS player_id
+			FROM players p
+			WHERE p.status = 'online' AND p.room_id > 0
+				AND NOT EXISTS (
+					SELECT 1 FROM player_sessions live_session
+					JOIN rooms live_room ON live_room.id = live_session.room_id
+					WHERE live_session.player_id = p.id AND live_session.leave_time IS NULL
+						AND live_room.status IN ('running', 'preparing')
+				)
+		)
 		GROUP BY room_id
 	`)
 	if err != nil {
@@ -271,6 +252,30 @@ func CreateRoom(c *gin.Context) {
 	fmt.Printf("[DEBUG] 创建房间请求: Name=%s, Type=%s, World=%s, Port=%d\n",
 		room.Name, room.ServerType, room.WorldFile, room.Port)
 	room.WorldFile = normalizeRoomWorldFile(room.ServerType, room.WorldFile)
+	worldSource, validWorldSource := normalizeRoomWorldSource(room.WorldSource)
+	if !validWorldSource {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("世界来源无效，只能是 new（新建世界）或 existing（使用已有世界）"))
+		return
+	}
+	room.WorldSource = worldSource
+	if room.WorldSource == roomWorldSourceNew {
+		existingRooms, err := roomStore.GetAll()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取房间列表失败: "+err.Error()))
+			return
+		}
+		if source, conflict := findRoomWorldNameConflict(room.ServerType, room.WorldFile, existingRooms); conflict {
+			worldName := strings.TrimSuffix(room.WorldFile, roomWorldExtension(room.ServerType))
+			c.JSON(http.StatusConflict, gin.H{
+				"success":   false,
+				"code":      "WORLD_NAME_CONFLICT",
+				"worldFile": room.WorldFile,
+				"message": fmt.Sprintf("已存在同名世界「%s」（%s）。新建的世界不能与已有世界重名，请换一个世界名称；如需使用该世界，请选择「使用已有世界文件」",
+					worldName, source),
+			})
+			return
+		}
+	}
 	room.Status = "stopped"
 	room.PID = 0
 	if err := roomStore.Create(&room); err != nil {
@@ -709,7 +714,13 @@ func roomDeletionTrace(deletion *roomDeletionTransaction) gin.H {
 		"quarantine":    deletion.quarantine,
 	}
 }
-func copyWorldFileFromSource(worldFileName string, targetPath string, serverType string) bool {
+
+// copyWorldFileFromSource copies the first world with this file name found in
+// another room or the shared directory. checkSource runs before a source is
+// copied; its error (for example a world too new for the server) aborts the
+// copy and is returned so the start can be refused instead of launching a
+// server that cannot load the world.
+func copyWorldFileFromSource(worldFileName string, targetPath string, serverType string, checkSource func(string) error) (bool, error) {
 	var worldExt string
 	switch serverType {
 	case "tmodloader":
@@ -725,13 +736,17 @@ func copyWorldFileFromSource(worldFileName string, targetPath string, serverType
 			if roomDir.IsDir() {
 				roomPath := filepath.Join(roomsDir, roomDir.Name())
 				for _, worldDir := range roomWorldDirectories(roomPath, serverType) {
-					sourcePath := filepath.Join(worldDir, worldFileName)
-					if _, err := os.Stat(sourcePath); err == nil {
+					if sourcePath, found := findWorldFileInDir(worldDir, worldFileName); found {
 						log.Printf("[INFO] 找到源世界文件: %s", sourcePath)
+						if checkSource != nil {
+							if err := checkSource(sourcePath); err != nil {
+								return false, err
+							}
+						}
 						if err := copyFile(sourcePath, targetPath); err == nil {
 							log.Printf("[INFO] 世界文件复制成功: %s -> %s", sourcePath, targetPath)
-							copyBackupFiles(worldDir, filepath.Dir(targetPath), worldFileName, worldExt)
-							return true
+							copyBackupFiles(worldDir, filepath.Dir(targetPath), filepath.Base(sourcePath), worldExt)
+							return true, nil
 						} else {
 							log.Printf("[ERROR] 复制世界文件失败: %v", err)
 						}
@@ -740,21 +755,28 @@ func copyWorldFileFromSource(worldFileName string, targetPath string, serverType
 			}
 		}
 	}
-	sourcePath := filepath.Join(config.SharedWorldsDir, worldFileName)
-	if _, err := os.Stat(sourcePath); err == nil {
+	if sourcePath, found := findWorldFileInDir(config.SharedWorldsDir, worldFileName); found {
 		log.Printf("[INFO] 找到共享世界文件: %s", sourcePath)
+		if checkSource != nil {
+			if err := checkSource(sourcePath); err != nil {
+				return false, err
+			}
+		}
 		if err := copyFile(sourcePath, targetPath); err == nil {
 			log.Printf("[INFO] 世界文件复制成功: %s -> %s", sourcePath, targetPath)
-			copyBackupFiles(config.SharedWorldsDir, filepath.Dir(targetPath), worldFileName, worldExt)
-			return true
+			copyBackupFiles(config.SharedWorldsDir, filepath.Dir(targetPath), filepath.Base(sourcePath), worldExt)
+			return true, nil
 		} else {
 			log.Printf("[ERROR] 复制世界文件失败: %v", err)
 		}
 	}
-	return false
+	return false, nil
 }
+
+// copyBackupFiles copies the files next to the world file worldFileName (its
+// name in srcDir, whose extension may differ in case from worldExt).
 func copyBackupFiles(srcDir string, dstDir string, worldFileName string, worldExt string) {
-	worldBaseName := strings.TrimSuffix(worldFileName, worldExt)
+	worldBaseName := trimWorldExtension(worldFileName, worldExt)
 	pattern := filepath.Join(srcDir, worldBaseName+"*")
 	backupFiles, _ := filepath.Glob(pattern)
 	for _, srcBackupPath := range backupFiles {
@@ -778,8 +800,8 @@ func migrateOldWorldFile(room *models.Room, roomDir string, newWorldPath string,
 	default:
 		oldWorldsDir = config.WorldsDir
 	}
-	oldWorldPath := filepath.Join(oldWorldsDir, room.WorldFile)
-	if _, err := os.Stat(oldWorldPath); err != nil {
+	oldWorldPath, found := findWorldFileInDir(oldWorldsDir, room.WorldFile)
+	if !found {
 		return
 	}
 	log.Printf("[INFO] 发现旧世界文件，开始迁移: %s -> %s", oldWorldPath, newWorldPath)
@@ -841,6 +863,12 @@ func roomDifficultyValue(raw string) string {
 	}
 }
 
+// roomEvilValue maps a stored evil type to TShock's -worldevil value. The
+// TShockAPI.dll of TShock 5.2.4 and 6.2.1 accepts exactly random, corrupt and
+// crimson ("Invalid value given for command line argument -worldevil"
+// otherwise), so unknown input becomes "random". Only TShock can choose the
+// evil: Terraria's dedicated-server config (LoadDedConfig) has no worldevil
+// key and tModLoader has neither a key nor a launch option.
 func roomEvilValue(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "corrupt", "corruption", "1":
@@ -852,6 +880,8 @@ func roomEvilValue(raw string) string {
 	}
 }
 
+// appendRoomWorldCreationArgs adds TShock's world-creation launch options; it
+// is only used when TShock is about to autocreate a new world.
 func appendRoomWorldCreationArgs(args []string, room *models.Room) []string {
 	args = append(args, "-difficulty", roomDifficultyValue(room.Difficulty))
 	args = append(args, "-worldevil", roomEvilValue(room.EvilType))
@@ -962,13 +992,35 @@ func startRoomUnlocked(c *gin.Context, id int) {
 	}
 	worldPath := filepath.Join(roomDir, room.WorldFile)
 	worldExists := false
+	checkWorldCopy := newWorldCopyVersionCheck(room.ServerType, roomDir)
 	if room.ServerType != "tmodloader" {
 		if _, err := os.Stat(worldPath); err == nil {
 			worldExists = true
 			log.Printf("[INFO] 使用已有世界文件: %s", worldPath)
+		} else if room.WorldSource == roomWorldSourceNew {
+			// The room was created to generate its own world. A same-named world
+			// in another room or the shared directory belongs to someone else.
+			log.Printf("[INFO] 房间配置为新建世界，不复用其他位置的同名世界，首次启动将自动创建: %s", worldPath)
+		} else if worldGenerations.generating(room.WorldFile) {
+			// The world is a shared world that is published when its generation
+			// ends. Neither copying a same-named world from elsewhere nor letting
+			// the server create one would give the room that world.
+			respondRoomWorldGenerating(c, room)
+			return
 		} else {
 			log.Printf("[INFO] 世界文件不存在，尝试查找源文件...")
-			if copyWorldFileFromSource(room.WorldFile, worldPath, room.ServerType) {
+			copied, copyErr := copyWorldFileFromSource(room.WorldFile, worldPath, room.ServerType, checkWorldCopy)
+			if copyErr != nil {
+				var versionErr *worldVersionTooNewError
+				if errors.As(copyErr, &versionErr) {
+					respondWorldVersionTooNew(c, versionErr)
+					return
+				}
+				log.Printf("[ERROR] 复制世界文件失败: %v", copyErr)
+				c.JSON(http.StatusInternalServerError, models.ErrorResponse("复制世界文件失败: "+copyErr.Error()))
+				return
+			}
+			if copied {
 				worldExists = true
 				log.Printf("[INFO] 已从源位置复制世界文件")
 			} else {
@@ -976,6 +1028,9 @@ func startRoomUnlocked(c *gin.Context, id int) {
 				if _, err := os.Stat(worldPath); err == nil {
 					worldExists = true
 					log.Printf("[INFO] 已从旧位置迁移世界文件")
+				} else if room.WorldSource == roomWorldSourceExisting {
+					respondRoomWorldNotFound(c, room)
+					return
 				} else {
 					log.Printf("[INFO] 未找到源文件，首次启动将自动创建: %s", worldPath)
 				}
@@ -1000,13 +1055,25 @@ func startRoomUnlocked(c *gin.Context, id int) {
 		}
 		tmlSaveDir := roomDir
 		log.Printf("[INFO] tModLoader 保存目录: %s", tmlSaveDir)
-		preparedWorld, err := prepareTModLoaderWorld(roomDir, room.WorldFile)
+		preparedWorld, err := prepareTModLoaderRoomWorld(roomDir, room.WorldFile, tModLoaderWorldOptions{
+			OwnWorldOnly:    room.WorldSource == roomWorldSourceNew,
+			CheckCopySource: checkWorldCopy,
+		})
 		if err != nil {
+			var versionErr *worldVersionTooNewError
+			if errors.As(err, &versionErr) {
+				respondWorldVersionTooNew(c, versionErr)
+				return
+			}
 			log.Printf("[ERROR] tModLoader 世界文件准备失败: %v", err)
 			c.JSON(http.StatusConflict, models.ErrorResponse("世界文件配对异常，已保留现有文件: "+err.Error()))
 			return
 		}
 		worldExists = preparedWorld.Exists
+		if !worldExists && room.WorldSource == roomWorldSourceExisting {
+			respondRoomWorldNotFound(c, room)
+			return
+		}
 		if preparedWorld.Copied {
 			log.Printf("[INFO] tModLoader 世界文件已从 %s 安全复制到房间目录，源文件保留", preparedWorld.Source)
 		}
@@ -1036,16 +1103,7 @@ func startRoomUnlocked(c *gin.Context, id int) {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置目录失败"))
 			return
 		}
-		// The file carries the room password, so keep it owner-readable only.
-		// os.WriteFile keeps the mode of an existing file, and a file-manager
-		// save or upload republishes this room-owned path as 0644, so tighten
-		// an existing file before the password is written into it.
-		if err := os.Chmod(configPath, 0600); err != nil && !os.IsNotExist(err) {
-			log.Printf("[ERROR] 设置配置文件权限失败: %v", err)
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))
-			return
-		}
-		if err := os.WriteFile(configPath, []byte(configContent), 0600); err != nil {
+		if err := writeRoomServerConfigFile(configPath, configContent); err != nil {
 			log.Printf("[ERROR] 创建配置文件失败: %v", err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))
 			return
@@ -1097,24 +1155,15 @@ func startRoomUnlocked(c *gin.Context, id int) {
 		configDir := filepath.Join(config.DataDir, "configs")
 		os.MkdirAll(configDir, 0755)
 		configPath := filepath.Join(configDir, fmt.Sprintf("room-%d-config.txt", room.ID))
-		worldName := strings.TrimSuffix(room.WorldFile, ".wld")
-		autocreateValue := roomAutocreateValue(worldExists, room.WorldSize)
-		log.Printf("[INFO] 世界存在: %v, autocreate: %s", worldExists, autocreateValue)
-		configContent := fmt.Sprintf(`maxplayers=%d
-world=%s
-worldpath=%s/
-port=%d
-password=%s
-worldname=%s
-autocreate=%s
-difficulty=%s
-worldevil=%s
-worldrollbackstokeep=10
-language=zh-Hans
-seed=%s
-`, room.MaxPlayers, worldPath, roomDir, room.Port, room.Password, worldName, autocreateValue,
-			roomDifficultyValue(room.Difficulty), roomEvilValue(room.EvilType), strings.TrimSpace(room.Seed))
-		if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
+		log.Printf("[INFO] 世界存在: %v, autocreate: %s", worldExists, roomAutocreateValue(worldExists, room.WorldSize))
+		configContent, configErr := buildVanillaServerConfig(room, worldPath, roomDir, worldExists)
+		if configErr != nil {
+			log.Printf("[ERROR] 房间 #%d Vanilla 配置无效: %v", room.ID, configErr)
+			c.JSON(http.StatusBadRequest, models.ErrorResponse("房间配置无效: "+configErr.Error()))
+			return
+		}
+		warnChangedPercentPassword(room, configPath)
+		if err := writeRoomServerConfigFile(configPath, configContent); err != nil {
 			log.Printf("[ERROR] 创建配置文件失败: %v", err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))
 			return
@@ -1129,6 +1178,14 @@ seed=%s
 		installation := inspectTShockInstallation(tshockDir)
 		if !installation.Installed {
 			c.JSON(http.StatusConflict, models.ErrorResponse("TShock 安装尚未完成："+installation.Message))
+			return
+		}
+		// Render the config before the room's TShock copy is touched, so an
+		// invalid stored value is rejected without any side effects.
+		configContent, configErr := buildTShockServerConfig(room, worldPath, roomDir, roomTshockDir, worldExists)
+		if configErr != nil {
+			log.Printf("[ERROR] 房间 #%d TShock 配置无效: %v", room.ID, configErr)
+			c.JSON(http.StatusBadRequest, models.ErrorResponse("房间配置无效: "+configErr.Error()))
 			return
 		}
 		var exePath string
@@ -1263,29 +1320,8 @@ seed=%s
 		configDir := filepath.Join(config.DataDir, "configs")
 		os.MkdirAll(configDir, 0755)
 		configPath := filepath.Join(configDir, fmt.Sprintf("room-%d-tshock.properties", room.ID))
-		worldPath := filepath.Join(roomDir, room.WorldFile)
-		worldName := strings.TrimSuffix(room.WorldFile, ".wld")
-		autocreateValue := roomAutocreateValue(worldExists, room.WorldSize)
-		configContent := fmt.Sprintf(`# TShock Server Configuration - Room %d
-config=%s/
-world=%s
-worldpath=%s/
-port=%d
-maxplayers=%d
-password=%s
-worldname=%s
-autocreate=%s
-difficulty=%s
-worldevil=%s
-language=zh-Hans
-upnp=0
-priority=1
-motd=%s/motd.txt
-seed=%s
-`, room.ID, roomTshockDir, worldPath, roomDir, room.Port, room.MaxPlayers,
-			room.Password, worldName, autocreateValue, roomDifficultyValue(room.Difficulty),
-			roomEvilValue(room.EvilType), roomTshockDir, strings.TrimSpace(room.Seed))
-		if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
+		warnChangedPercentPassword(room, configPath)
+		if err := writeRoomServerConfigFile(configPath, configContent); err != nil {
 			log.Printf("[ERROR] 创建配置文件失败: %v", err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建配置文件失败"))
 			return

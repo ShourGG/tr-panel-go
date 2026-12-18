@@ -29,7 +29,7 @@
             @change="handleSearch" 
             class="flex h-9 w-full sm:w-[160px] items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm ring-offset-background focus:outline-none focus:ring-1 focus:ring-ring"
           >
-            <option value="server_and_both">{{ t('workshop.filterAll') }}</option>
+            <option value="all">{{ t('workshop.filterAll') }}</option>
             <option value="server">{{ t('workshop.filterServerOnly') }}</option>
             <option value="both">{{ t('workshop.filterBothOnly') }}</option>
           </select>
@@ -69,7 +69,7 @@
 
         <!-- 模组类型说明 -->
         <div 
-          v-if="modTypeFilter !== 'server_and_both' && showFilterInfo"
+          v-if="modTypeFilter !== 'all' && showFilterInfo"
           class="mt-3 relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-primary/10 text-primary-foreground border-primary/20 dark:bg-primary/10 dark:text-primary dark:border-primary/20"
         >
           <Info class="h-4 w-4" />
@@ -191,8 +191,8 @@
     </div>
     
     <div v-else-if="mods.length === 0" class="py-20 text-center">
-      <p class="text-muted-foreground mb-4">{{ t('workshop.noModData') }}</p>
-      <Button @click="handleSearch">
+      <p class="text-muted-foreground mb-4">{{ paginationVisible ? t('workshop.noModsOnPage') : t('workshop.noModData') }}</p>
+      <Button v-if="!paginationVisible" @click="handleSearch">
         <RefreshCw class="mr-2 h-4 w-4" />
         {{ t('workshop.retrySearch') }}
       </Button>
@@ -229,6 +229,7 @@
                   <Badge v-if="mod.mod_type === 'server'" class="bg-cyan-500/10 text-cyan-500 border-cyan-500/20">{{ t('workshop.serverOnly') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'both'" class="bg-[#99CCCC]/15 text-[#6699AA] border-[#99CCCC]/25">{{ t('workshop.bothSides') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'client'" class="bg-orange-500/10 text-orange-500 border-orange-500/20">{{ t('workshop.clientOnly') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'nosync'" variant="outline">{{ t('workshop.noSync') }}</Badge>
                   <Badge v-else variant="secondary">{{ t('workshop.unknown') }}</Badge>
                   
                   <Badge variant="outline" class="text-primary border-primary/20">{{ mod.tmodloader_version }}</Badge>
@@ -321,6 +322,12 @@
                   {{ mod.title }}
                 </h4>
                 <div class="flex flex-wrap gap-2 mb-3">
+                  <!-- 模组类型标签（与桌面端相同：默认的“全部”筛选也会列出仅客户端模组） -->
+                  <Badge v-if="mod.mod_type === 'server'" class="bg-cyan-500/10 text-cyan-500 border-cyan-500/20 text-xs">{{ t('workshop.serverOnly') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'both'" class="bg-[#99CCCC]/15 text-[#6699AA] border-[#99CCCC]/25 text-xs">{{ t('workshop.bothSides') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'client'" class="bg-orange-500/10 text-orange-500 border-orange-500/20 text-xs">{{ t('workshop.clientOnly') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'nosync'" variant="outline" class="text-xs">{{ t('workshop.noSync') }}</Badge>
+                  <Badge v-else variant="secondary" class="text-xs">{{ t('workshop.unknown') }}</Badge>
                   <Badge variant="outline" class="text-primary border-primary/20 text-xs">{{ mod.tmodloader_version }}</Badge>
                   <Badge variant="outline" class="text-xs">{{ mod.version }}</Badge>
                   <span class="text-xs text-muted-foreground">
@@ -384,7 +391,7 @@
     </div>
     
     <!-- 分页 -->
-    <div v-if="!loading && mods.length > 0" class="surface-panel p-6 mb-6">
+    <div v-if="paginationVisible" class="surface-panel p-6 mb-6">
       <div class="flex flex-col sm:flex-row items-center justify-between gap-4">
         <div class="text-sm text-muted-foreground">
           {{ t('workshop.totalMods', { n: totalMods }) }}
@@ -426,8 +433,10 @@ import { downloadMod, getModsLibrary } from '@/api/modConfig'
 import { useSteamCMDSetup } from '@/shared/composables/useSteamCMDSetup'
 import {
   classifyWorkshopSearchError,
+  filterWorkshopModsByType,
   parseWorkshopIdInput,
   resolveDirectInstallStatus,
+  showWorkshopPagination,
   STEAM_API_KEY_DOC_URL,
   workshopFailureToast,
   type SteamApiKeyNotice
@@ -452,13 +461,14 @@ const handleLangChange = (checked: boolean) => {
 }
 const searchKeyword = ref('')
 const sortBy = ref('trend_days')
-const selectedType = ref('server_and_both')
-const modTypeFilter = ref('server_and_both') 
+const selectedType = ref('all')
+const modTypeFilter = ref('all')
 const currentPage = ref(1)
 const pageSize = ref(10)
 const totalMods = ref(0)
 const loading = ref(false)
 const mods = ref<any[]>([])
+const paginationVisible = computed(() => showWorkshopPagination(loading.value, totalMods.value))
 const downloadingMods = ref(new Set<string>())
 const installedMods = ref(new Set<string>())
 const downloadStates = ref<Record<string, ModDownloadState>>({})
@@ -509,16 +519,7 @@ const loadMods = async () => {
       sortBy: sortBy.value
     })
     if (res.data) {
-      let allMods = res.data.items || res.data
-      if (selectedType.value === 'server_and_both') {
-        allMods = allMods.filter((mod: any) =>
-          mod.mod_type === 'server' || mod.mod_type === 'both' || mod.mod_type === 'unknown'
-        )
-      } else if (selectedType.value === 'server') {
-        allMods = allMods.filter((mod: any) => mod.mod_type === 'server')
-      } else if (selectedType.value === 'both') {
-        allMods = allMods.filter((mod: any) => mod.mod_type === 'both')
-      }
+      const allMods = filterWorkshopModsByType<any>(res.data.items || res.data, selectedType.value)
       mods.value = allMods
       totalMods.value = res.data.total || allMods.length
       modTypeFilter.value = selectedType.value
@@ -642,6 +643,17 @@ const handleDownloadMod = async (mod: any) => {
   }
   if (mod.mod_type === 'unknown') {
     if (await confirmDialog({ description: t('workshop.confirmUnknownMod', { title: mod.title }) })) {
+      await performDownload(mod, modId)
+    }
+    return
+  }
+  // tModLoader does not load client-side mods on a dedicated server, so say so
+  // before such a mod is put into the server's mod library. The backend sets
+  // mod_side_guessed when the side was inferred from topic tags ("UI", "Cosmetic")
+  // instead of declared by the mod; that is only stated as a possibility.
+  if (mod.mod_type === 'client') {
+    const confirmKey = mod.mod_side_guessed === true ? 'workshop.confirmGuessedClientOnlyMod' : 'workshop.confirmClientOnlyMod'
+    if (await confirmDialog({ description: t(confirmKey, { title: mod.title }) })) {
       await performDownload(mod, modId)
     }
     return

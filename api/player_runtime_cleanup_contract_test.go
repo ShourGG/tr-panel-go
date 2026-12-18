@@ -16,6 +16,7 @@ func TestFinalizeRoomPlayerActivityDoesNotDoubleCountAlreadyClosedSession(t *tes
 	if err := db.Init(filepath.Join(t.TempDir(), "panel.db")); err != nil {
 		t.Fatalf("initialize temporary database: %v", err)
 	}
+	isolateRoomProcessExitRecords(t)
 	testDB := db.DB
 	t.Cleanup(func() {
 		_ = db.Close()
@@ -70,6 +71,7 @@ func TestConcurrentRoomFinalizersEventuallyCountEachSessionOnce(t *testing.T) {
 	if err := db.Init(filepath.Join(t.TempDir(), "panel.db")); err != nil {
 		t.Fatalf("initialize temporary database: %v", err)
 	}
+	isolateRoomProcessExitRecords(t)
 	testDB := db.DB
 	t.Cleanup(func() {
 		_ = db.Close()

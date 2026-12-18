@@ -3,9 +3,11 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"terraria-panel/config"
 
@@ -66,6 +68,23 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 	}
 
 	if !hasInstalledTShockBinary(tshockPath) {
+		// The panel creates this directory at startup, and a keep-data
+		// uninstall leaves the user's data in it. Neither is a leftover of a
+		// failed install that should be offered for removal.
+		if dataOnly, hasData := inspectTShockDataOnlyDirectory(tshockPath); dataOnly {
+			if !hasData {
+				return tshockInstallationDetection{
+					State:   "not-installed",
+					Version: "unknown",
+					Message: "未检测到 TShock 安装：目录中没有 TShock 程序文件",
+				}
+			}
+			return tshockInstallationDetection{
+				State:   "data-kept",
+				Version: "unknown",
+				Message: "检测到保留的 TShock 数据（配置、数据库、地图或插件），没有 TShock 程序文件；安装 TShock 5 或 6 时会继续使用这些数据。",
+			}
+		}
 		return tshockInstallationDetection{
 			State:   "incomplete",
 			Version: "unknown",
@@ -105,7 +124,7 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 			RawVersion:      version.RawVersion,
 			RuntimeReady:    false,
 			VersionDetected: true,
-			Message:         version.Message + "，但缺少 .NET " + requiredRuntime + " Runtime；安装尚未完成。",
+			Message:         version.Message + "，但缺少 .NET " + requiredRuntime + " Runtime，安装尚未完成。可以在「游戏安装」页重新安装 TShock " + version.Version + " 补装运行时，或卸载 TShock " + version.Version + " 后改装其他版本。",
 		}
 	}
 
@@ -151,7 +170,7 @@ func tshockInstallationForTarget(detection tshockInstallationDetection, expected
 		RawVersion:      detection.RawVersion,
 		RuntimeReady:    detection.RuntimeReady,
 		VersionDetected: detection.VersionDetected,
-		Message:         "当前检测到 TShock " + detection.Version + "，此卡片对应 TShock " + expectedMajor + "；两个版本共享同一目录，只能安装一个，请先卸载当前版本。",
+		Message:         "当前检测到 TShock " + detection.Version + "，此卡片对应 TShock " + expectedMajor + "；两个版本共享同一目录，只能安装一个，请先在 TShock " + detection.Version + " 卡片上卸载。",
 	}
 }
 
@@ -316,6 +335,130 @@ func hasInstalledTShockBinary(tshockPath string) bool {
 	}
 
 	return false
+}
+
+// tshockUserDataDirectories hold user data inside the shared TShock directory.
+// copyTShockUserData carries them, custom plugins and the root data files
+// (isTShockRootDataFile) over to a new install or a keep-data uninstall.
+// backups is where TShock's backup manager writes world backups.
+var tshockUserDataDirectories = []string{"tshock", "Worlds", "backups"}
+
+// tshockRootDataFileNames are the files TShockAPI keeps in its save path
+// (TShock.SavePath, set by -configpath). The plugin server starts TShock with
+// "-configpath servers/tshock", so they sit in the root of that directory.
+var tshockRootDataFileNames = []string{
+	"config.json", "sscconfig.json", "motd.txt", "rules.txt", "whitelist.txt", "setup.lock", "setup-code.txt",
+}
+
+// isTShockRootDataFile reports whether a file in the root of a TShock
+// directory is user data: a world file, one of TShockAPI's own save-path files,
+// a SQLite database (tshock.sqlite or a custom SqliteDBPath) with its journal
+// files, or a plugin's JSON config, which plugins conventionally write next to
+// config.json. The official packages put only program files in that root
+// (TShock.Server, TShock.Installer, GeoIP.dat, TShock.version.txt and, on
+// Windows, assemblies with their .deps.json and .runtimeconfig.json files),
+// and none of them match.
+func isTShockRootDataFile(name string) bool {
+	lower := strings.ToLower(name)
+	if isTShockWorldFile(lower) || slices.Contains(tshockRootDataFileNames, lower) {
+		return true
+	}
+	for _, suffix := range []string{".sqlite", ".sqlite-journal", ".sqlite-wal", ".sqlite-shm"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	if strings.HasSuffix(lower, ".deps.json") || strings.Contains(lower, ".runtimeconfig.") {
+		return false
+	}
+	return strings.HasSuffix(lower, ".json") && !strings.HasPrefix(lower, ".")
+}
+
+// isTShockDataOnlyDirectory reports whether a top-level folder may exist in a
+// TShock directory without program files: the user data folders, ServerPlugins
+// (custom plugins), and logs and backups, which the panel creates at startup
+// together with ServerPlugins.
+func isTShockDataOnlyDirectory(name string) bool {
+	switch name {
+	case "ServerPlugins", "logs", "backups":
+		return true
+	}
+	return slices.Contains(tshockUserDataDirectories, name)
+}
+
+// inspectTShockDataOnlyDirectory reports whether a TShock directory holds
+// nothing but those folders and root data files (isTShockRootDataFile), which
+// is what the panel creates at startup and what a keep-data uninstall leaves,
+// and whether any of them contains a file other than a panel log. Anything
+// else, such as a version marker or the official TShockAPI plugin, is a
+// program file of a partial install.
+func inspectTShockDataOnlyDirectory(tshockPath string) (dataOnly, hasData bool) {
+	entries, err := os.ReadDir(tshockPath)
+	if err != nil {
+		return false, false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && isTShockRootDataFile(name) {
+			hasData = true
+			continue
+		}
+		path := filepath.Join(tshockPath, name)
+		// Stat follows a symlinked data folder, e.g. Worlds on another disk.
+		if info, err := os.Stat(path); err != nil || !info.IsDir() || !isTShockDataOnlyDirectory(name) {
+			return false, false
+		}
+		if name == "ServerPlugins" && hasOfficialTShockPluginFiles(path) {
+			return false, false
+		}
+		if name != "logs" && directoryHasFiles(path) {
+			hasData = true
+		}
+	}
+	return true, hasData
+}
+
+func isTShockWorldFile(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".wld") || strings.HasSuffix(lower, ".twld")
+}
+
+// isOfficialTShockPluginFile reports whether a file in the root of
+// ServerPlugins belongs to the official TShock package rather than a custom
+// plugin.
+func isOfficialTShockPluginFile(name string) bool {
+	switch strings.ToLower(name) {
+	case "tshockapi.dll", "tshockapi.deps.json", "tshockapi.pdb", "tshockapi.xml":
+		return true
+	}
+	return false
+}
+
+func hasOfficialTShockPluginFiles(pluginsDir string) bool {
+	entries, err := os.ReadDir(pluginsDir)
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		if isOfficialTShockPluginFile(entry.Name()) {
+			return true
+		}
+	}
+	return false
+}
+
+// directoryHasFiles reports whether dir contains anything but empty folders.
+// Content that cannot be read counts as a file.
+func directoryHasFiles(dir string) bool {
+	found := false
+	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 func missingTShockCoreFiles(tshockPath string) []string {

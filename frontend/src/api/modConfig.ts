@@ -67,12 +67,20 @@ export function deleteMod(modName: string) {
   })
 }
 
-export function uploadMod(file: File, onUploadProgress?: (event: AxiosProgressEvent) => void) {
+export function uploadMod(
+  file: File,
+  onUploadProgress?: (event: AxiosProgressEvent) => void,
+  signal?: AbortSignal
+) {
   const formData = new FormData()
   formData.append('file', file)
   return api.post('/mods/upload', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
     onUploadProgress,
+    // No client timeout: big mods on a slow uplink can take longer than the default
+    // 5 minutes. Stalls surface as network errors; the modal can abort via `signal`.
+    timeout: 0,
+    signal,
     // ModUploadModal shows failures inline; a global toast would only duplicate them.
     suppressErrorToast: true
   })

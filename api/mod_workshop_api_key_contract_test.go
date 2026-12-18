@@ -26,6 +26,32 @@ func seedStaleWorkshopCache(t *testing.T, key string) {
 	}
 }
 
+func seedFreshWorkshopMemoryCache(t *testing.T, key string) {
+	t.Helper()
+	workshopCacheMu.Lock()
+	defer workshopCacheMu.Unlock()
+	workshopCache[key] = &workshopCacheEntry{data: []byte(workshopStaleCachedResult), cachedAt: time.Now()}
+}
+
+// The disk cache survives restarts and upgrades, so a fresh entry can exist
+// before this process has ever searched.
+func seedFreshWorkshopDiskCache(t *testing.T, key string) {
+	t.Helper()
+	setWorkshopDiskCache(key, []byte(workshopStaleCachedResult))
+	if _, ok := getWorkshopDiskCache(key); !ok {
+		t.Fatalf("fresh disk cache fixture for %q was not stored", key)
+	}
+}
+
+var workshopCacheSeeds = []struct {
+	name string
+	seed func(*testing.T, string)
+}{
+	{name: "stale cache", seed: seedStaleWorkshopCache},
+	{name: "fresh memory cache", seed: seedFreshWorkshopMemoryCache},
+	{name: "fresh disk cache", seed: seedFreshWorkshopDiskCache},
+}
+
 type workshopKeyErrorPayload struct {
 	Success bool   `json:"success"`
 	Code    string `json:"code"`
@@ -37,8 +63,8 @@ var workshopAPIKeySearchCases = []struct {
 	path     string
 	cacheKey string
 }{
-	{name: "browse", path: "/mods/workshop?page=1&pageSize=20", cacheKey: "3||1|20"},
-	{name: "search", path: "/mods/workshop?query=missing-key-fixture&page=1&pageSize=20", cacheKey: "12|missing-key-fixture|1|20"},
+	{name: "browse", path: "/mods/workshop?page=1&pageSize=20", cacheKey: workshopSearchCacheKey("3", "", "1", "20")},
+	{name: "search", path: "/mods/workshop?query=missing-key-fixture&page=1&pageSize=20", cacheKey: workshopSearchCacheKey("12", "missing-key-fixture", "1", "20")},
 }
 
 func decodeWorkshopKeyErrorPayload(t *testing.T, response *httptest.ResponseRecorder) workshopKeyErrorPayload {
@@ -52,47 +78,89 @@ func decodeWorkshopKeyErrorPayload(t *testing.T, response *httptest.ResponseReco
 
 func TestSearchWorkshopReportsMissingSteamAPIKeyWithStableCode(t *testing.T) {
 	for _, tc := range workshopAPIKeySearchCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// An existing (empty) variable also stops godotenv from loading a stray .env.
-			t.Setenv("STEAM_API_KEY", "")
-			router := newWorkshopSearchTestRouter(t)
-			// Cache left over from releases with a built-in key must not hide the problem.
-			seedStaleWorkshopCache(t, tc.cacheKey)
-			useWorkshopHTTPTestClient(t, workshopRoundTripper(func(*http.Request) (*http.Response, error) {
-				t.Errorf("Steam must not be contacted without an API key")
-				return workshopHTTPResponse(http.StatusOK, `{"response":{"total":0}}`), nil
-			}))
+		// Without a key the notice must not depend on whether this query happens
+		// to be cached: neither cache left over from releases with a built-in key
+		// nor results fetched before the key was removed may hide it.
+		for _, cache := range workshopCacheSeeds {
+			t.Run(tc.name+"/"+cache.name, func(t *testing.T) {
+				// An existing (empty) variable also stops godotenv from loading a stray .env.
+				t.Setenv("STEAM_API_KEY", "")
+				router := newWorkshopSearchTestRouter(t)
+				cache.seed(t, tc.cacheKey)
+				useWorkshopHTTPTestClient(t, workshopRoundTripper(func(*http.Request) (*http.Response, error) {
+					t.Errorf("Steam must not be contacted without an API key")
+					return workshopHTTPResponse(http.StatusOK, `{"response":{"total":0}}`), nil
+				}))
 
-			response := httptest.NewRecorder()
-			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.path, nil))
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.path, nil))
 
-			if response.Code != http.StatusServiceUnavailable {
-				t.Fatalf("status = %d, want 503 (body=%s)", response.Code, response.Body)
-			}
-			if got := response.Header().Get("X-Workshop-Cache"); got != "" {
-				t.Fatalf("missing key served cache %q: %s", got, response.Body)
-			}
-			if strings.Contains(response.Body.String(), "Cached result") {
-				t.Fatalf("missing key response contains stale cache: %s", response.Body)
-			}
-			payload := decodeWorkshopKeyErrorPayload(t, response)
-			if payload.Success || payload.Code != "STEAM_API_KEY_MISSING" {
-				t.Fatalf("payload = %+v, want success=false code=STEAM_API_KEY_MISSING", payload)
-			}
-			if !strings.Contains(payload.Error, "STEAM_API_KEY") {
-				t.Fatalf("error %q does not name STEAM_API_KEY", payload.Error)
-			}
-			// The key is optional: the message must say so and point to the
-			// keyless install-by-Workshop-ID path instead of reading as an outage.
-			for _, want := range []string{"你自己的", "可选", "按工坊 ID 安装"} {
-				if !strings.Contains(payload.Error, want) {
-					t.Fatalf("error %q does not contain %q", payload.Error, want)
+				if response.Code != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d, want 503 (body=%s)", response.Code, response.Body)
 				}
-			}
-			if strings.Contains(payload.Error, "不可用") {
-				t.Fatalf("error %q still describes the optional search as unavailable", payload.Error)
-			}
-		})
+				if got := response.Header().Get("X-Workshop-Cache"); got != "" {
+					t.Fatalf("missing key served cache %q: %s", got, response.Body)
+				}
+				if strings.Contains(response.Body.String(), "Cached result") {
+					t.Fatalf("missing key response contains cached results: %s", response.Body)
+				}
+				payload := decodeWorkshopKeyErrorPayload(t, response)
+				if payload.Success || payload.Code != "STEAM_API_KEY_MISSING" {
+					t.Fatalf("payload = %+v, want success=false code=STEAM_API_KEY_MISSING", payload)
+				}
+				if !strings.Contains(payload.Error, "STEAM_API_KEY") {
+					t.Fatalf("error %q does not name STEAM_API_KEY", payload.Error)
+				}
+				// The key is optional: the message must say so and point to the
+				// keyless install-by-Workshop-ID path instead of reading as an outage.
+				for _, want := range []string{"你自己的", "可选", "按工坊 ID 安装"} {
+					if !strings.Contains(payload.Error, want) {
+						t.Fatalf("error %q does not contain %q", payload.Error, want)
+					}
+				}
+				if strings.Contains(payload.Error, "不可用") {
+					t.Fatalf("error %q still describes the optional search as unavailable", payload.Error)
+				}
+				// A first key is picked up by the next search (config.Load re-reads
+				// .env); a restart is only the fallback, not a required step.
+				for _, want := range []string{"下一次搜索时自动生效", "无需重启", "仍提示未配置，请重启面板"} {
+					if !strings.Contains(payload.Error, want) {
+						t.Fatalf("error %q does not contain %q", payload.Error, want)
+					}
+				}
+				if strings.Contains(payload.Error, "设置后重启面板") {
+					t.Fatalf("error %q still requires a restart after setting a first key", payload.Error)
+				}
+			})
+		}
+	}
+}
+
+// With a key configured the cache keeps working: a fresh entry is served
+// without contacting Steam.
+func TestSearchWorkshopServesFreshCacheWhenSteamAPIKeyConfigured(t *testing.T) {
+	for _, tc := range workshopAPIKeySearchCases {
+		for _, cache := range workshopCacheSeeds[1:] {
+			t.Run(tc.name+"/"+cache.name, func(t *testing.T) {
+				t.Setenv("STEAM_API_KEY", workshopFakeSteamAPIKey)
+				router := newWorkshopSearchTestRouter(t)
+				cache.seed(t, tc.cacheKey)
+				useWorkshopHTTPTestClient(t, workshopRoundTripper(func(*http.Request) (*http.Response, error) {
+					t.Errorf("a fresh cache hit must not contact Steam")
+					return workshopHTTPResponse(http.StatusServiceUnavailable, "offline"), nil
+				}))
+
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.path, nil))
+
+				if response.Code != http.StatusOK || response.Header().Get("X-Workshop-Cache") != "hit" {
+					t.Fatalf("status = %d cache = %q, want 200 hit (body=%s)", response.Code, response.Header().Get("X-Workshop-Cache"), response.Body)
+				}
+				if !strings.Contains(response.Body.String(), "Cached result") {
+					t.Fatalf("cache hit did not return the cached results: %s", response.Body)
+				}
+			})
+		}
 	}
 }
 

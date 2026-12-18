@@ -61,6 +61,11 @@ func main() {
 		log.Printf("[WARN] 房间 %d 私有数据清理仍待重试: journal=%s quarantine=%s error=%s",
 			pending.RoomID, pending.Journal, pending.Quarantine, pending.Error)
 	}
+	if tightened, err := api.RestrictRoomServerConfigPermissions(); err != nil {
+		log.Printf("[WARN] %v", err)
+	} else if tightened > 0 {
+		log.Printf("已将 %d 个旧版本写入的房间配置文件（含房间密码）权限收紧为 0600", tightened)
+	}
 	playerCommandRecoveryReport, err := api.ReconcilePlayerCommandOutbox()
 	if err != nil {
 		log.Fatal("玩家命令 outbox 启动恢复失败，拒绝启动会写入玩家状态的服务: ", err)
@@ -132,6 +137,9 @@ func main() {
 	logMonitor.Start()
 	defer logMonitor.Stop()
 	log.Println("玩家统计服务启动成功")
+	log.Println("启动房间运行状态同步...")
+	stopRoomRuntimeMonitor := api.StartRoomRuntimeMonitor()
+	defer stopRoomRuntimeMonitor()
 	log.Println("初始化插件服...")
 	if err := api.InitializePluginServerOnStartup(db.DB); err != nil {
 		log.Printf("插件服初始化失败: %v", err)

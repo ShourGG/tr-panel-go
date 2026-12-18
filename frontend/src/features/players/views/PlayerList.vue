@@ -131,7 +131,7 @@
                 {{ formatTime(player.lastSeen) }}
               </td>
               <td class="px-6 py-4 text-muted-foreground">
-                {{ Math.round((player.playTime || 0) / 60) }} {{ t('players.minutes') }}
+                {{ formatDuration(player.playTime, t) }}
               </td>
               <td class="px-6 py-4 text-right">
                 <div class="flex justify-end gap-2">
@@ -246,8 +246,10 @@ import {
   getBannedPlayers,
   kickPlayer, 
   banPlayer, 
-  unbanPlayer
+  unbanPlayer,
+  type PlayerListItem
 } from '@/api/player'
+import { formatDuration } from '@/utils/duration'
 
 import Card from '@/components/ui/card/Card.vue'
 import Button from '@/components/ui/button/Button.vue'
@@ -268,8 +270,8 @@ const selectedRoomId = ref<number | null>(null)
 const rooms = ref<any[]>([])
 
 const loading = ref(false)
-const onlinePlayers = ref<any[]>([])
-const allPlayersData = ref<any[]>([])
+const onlinePlayers = ref<PlayerListItem[]>([])
+const allPlayersData = ref<PlayerListItem[]>([])
 
 const banModalVisible = ref(false)
 const banning = ref(false)
@@ -315,7 +317,7 @@ const filteredBannedPlayers = computed(() => {
   )
 })
 
-const formatTime = (timeStr: string) => {
+const formatTime = (timeStr?: string) => {
   if (!timeStr) return '-'
   return new Date(timeStr).toLocaleString()
 }
@@ -383,15 +385,15 @@ const loadAllPlayers = async (options: { silent?: boolean } = {}) => {
       getBannedPlayers(rid)
     ])
     
-    let combined: any[] = []
+    let combined: PlayerListItem[] = []
     if (resAll.success) combined = [...combined, ...(resAll.data || [])]
     if (resBanned.success) {
       const bannedIds = new Set(combined.map(p => p.id))
-      const extraBanned = (resBanned.data || []).filter((p: any) => !bannedIds.has(p.id))
+      const extraBanned = (resBanned.data || []).filter(p => !bannedIds.has(p.id))
       combined = [...combined, ...extraBanned]
       
       // Update banned status
-      const bannedNames = new Set((resBanned.data || []).map((p: any) => p.name))
+      const bannedNames = new Set((resBanned.data || []).map(p => p.name))
       combined.forEach(p => {
         if (bannedNames.has(p.name)) p.banned = true
       })

@@ -414,6 +414,7 @@ import {
   type StatsOverview,
   type TrendQuery
 } from '@/api/stats'
+import { formatDuration as formatPlayDuration } from '@/utils/duration'
 
 const { t, locale } = useI18n()
 
@@ -473,25 +474,8 @@ const formatDate = (value?: string) => {
   return date.toLocaleString(locale.value === 'zh-CN' ? 'zh-CN' : 'en-US')
 }
 
-const formatDuration = (seconds: number) => {
-  if (seconds < 60) return t('stats.durationSeconds', { seconds: Math.max(0, Math.floor(seconds)) })
-  const minutes = Math.floor(seconds / 60)
-  const hours = Math.floor(minutes / 60)
-  const days = Math.floor(hours / 24)
-  if (days > 0) {
-    const remainingHours = hours % 24
-    return remainingHours > 0
-      ? t('stats.durationDays', { days, hours: remainingHours })
-      : t('stats.durationDaysOnly', { days })
-  }
-  if (hours > 0) {
-    const remainingMinutes = minutes % 60
-    return remainingMinutes > 0
-      ? t('stats.durationHours', { hours, minutes: remainingMinutes })
-      : t('stats.durationHoursOnly', { hours })
-  }
-  return t('stats.durationMinutes', { minutes })
-}
+// Keep a one-argument wrapper: ECharts calls axis formatters as (value, index).
+const formatDuration = (seconds: number) => formatPlayDuration(seconds, t)
 
 const formatSessionDuration = (session: PlayerSession) => {
   if (session.leaveTime || session.duration > 0) return formatDuration(session.duration)

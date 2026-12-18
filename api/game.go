@@ -1282,7 +1282,7 @@ func copyTShockUserData(existingDir, stageDir string) error {
 		return err
 	}
 
-	for _, name := range []string{"tshock", "Worlds"} {
+	for _, name := range tshockUserDataDirectories {
 		src := filepath.Join(existingDir, name)
 		if _, err := os.Stat(src); err != nil {
 			continue
@@ -1301,7 +1301,10 @@ func copyTShockUserData(existingDir, stageDir string) error {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasSuffix(strings.ToLower(name), ".wld") || strings.HasSuffix(strings.ToLower(name), ".twld") {
+		// The plugin server's config.json, sscconfig.json and tshock.sqlite live
+		// here (it runs TShock with -configpath servers/tshock), next to root
+		// world files and plugin configs.
+		if isTShockRootDataFile(name) {
 			if err := copyRecursive(filepath.Join(existingDir, name), filepath.Join(stageDir, name)); err != nil {
 				return err
 			}
@@ -1325,11 +1328,8 @@ func mergeTShockPlugins(srcDir, dstDir string, pluginRoot bool) error {
 		return err
 	}
 	for _, entry := range entries {
-		if pluginRoot {
-			switch strings.ToLower(entry.Name()) {
-			case "tshockapi.dll", "tshockapi.deps.json", "tshockapi.pdb", "tshockapi.xml":
-				continue
-			}
+		if pluginRoot && isOfficialTShockPluginFile(entry.Name()) {
+			continue
 		}
 
 		srcPath := filepath.Join(srcDir, entry.Name())
@@ -1496,7 +1496,11 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 	health := assessDotNetRuntimeHealth(targetRuntime)
 	info, repoName, repoErr := detectSupportedDotNetRepo()
 	if repoName == debianDotNetRepo && !health.Healthy {
-		if err := installDebianDotNetRuntime(gameType, "repair", targetRuntime); err != nil {
+		runner, err := newDotNetPackageCommandRunner(gameType, "repair", buildManualDotNetInstallCommand(targetRuntime, repoName))
+		if err == nil {
+			err = installDebianDotNetRuntime(runner, "repair", targetRuntime)
+		}
+		if err != nil {
 			sendError(err.Error())
 			return
 		}
@@ -1520,64 +1524,16 @@ func repairGameRuntime(gameType string, continueInstall bool) {
 		return
 	}
 
+	runner, err := newDotNetPackageCommandRunner(gameType, "repair", buildManualDotNetInstallCommand(targetRuntime, repoName))
+	if err != nil {
+		sendError(err.Error())
+		return
+	}
 	systemLabel := fmt.Sprintf("%s %s", strings.ToLower(info.ID), info.VersionID)
 	sendProgress(fmt.Sprintf("检测到 %s，开始修复 .NET 环境", systemLabel), 5)
 
-	repoPackageName := "packages-microsoft-prod"
-	sendProgress("移除冲突的 Microsoft .NET 源配置", 10)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 10, "移除 packages-microsoft-prod", "dpkg", "-r", repoPackageName); stepErr != nil {
-		trimmed := strings.TrimSpace(output)
-		if trimmed != "" && !strings.Contains(trimmed, "is not installed") && !strings.Contains(trimmed, "没有安装") {
-			sendProgress("packages-microsoft-prod 未完全移除，继续清理源文件", 12)
-		}
-	}
-
-	microsoftSourceFiles := []string{
-		"/etc/apt/sources.list.d/microsoft-prod.list",
-		"/etc/apt/sources.list.d/microsoft-prod.sources",
-	}
-	for _, sourceFile := range microsoftSourceFiles {
-		_ = os.Remove(sourceFile)
-	}
-
-	sendProgress("清理旧的 .NET 包", 18)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 18, "卸载旧 .NET 运行时", "apt-get", "remove", "-y", "dotnet*", "aspnet*", "netstandard*"); stepErr != nil {
-		sendError(fmt.Sprintf("卸载旧 .NET 包失败 | output=%s", strings.TrimSpace(output)))
-		return
-	}
-
-	sendProgress("执行自动清理", 24)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 24, "清理无用依赖", "apt-get", "autoremove", "-y"); stepErr != nil {
-		fmt.Printf("[修复:%s] autoremove 警告: %v\n%s\n", gameType, stepErr, output)
-	}
-
-	sendProgress("安装 software-properties-common", 32)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 32, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common"); stepErr != nil {
-		sendError(fmt.Sprintf("安装 software-properties-common 失败 | output=%s", strings.TrimSpace(output)))
-		return
-	}
-
-	sendProgress("添加 Ubuntu .NET backports 源", 40)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 40, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", "--no-update", repoName); stepErr != nil {
-		sendError(fmt.Sprintf("添加 %s 失败 | output=%s", repoName, strings.TrimSpace(output)))
-		return
-	}
-
-	sendProgress("写入 .NET 源保护规则", 46)
-	if err := writeDotNetBackportsPreference(); err != nil {
-		sendError(fmt.Sprintf("写入 .NET 源保护规则失败: %v", err))
-		return
-	}
-
-	sendProgress("更新软件包列表", 55)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 55, "更新软件包列表", "apt-get", "update", "-qq"); stepErr != nil {
-		sendError(fmt.Sprintf("apt-get update 失败 | output=%s", strings.TrimSpace(output)))
-		return
-	}
-
-	sendProgress("重新安装 .NET 6/8/9 运行时", 72)
-	if output, stepErr := runPackageManagerCommandWithRetryForAction(gameType, "repair", 72, "安装 .NET 6/8/9 运行时", "apt-get", "install", "-y", "dotnet-runtime-6.0", "dotnet-runtime-8.0", "dotnet-runtime-9.0"); stepErr != nil {
-		sendError(fmt.Sprintf("安装 .NET 运行时失败 | output=%s", strings.TrimSpace(output)))
+	if err := runUbuntuDotNetRepairSteps(runner, repoName); err != nil {
+		sendError(err.Error())
 		return
 	}
 
@@ -2649,6 +2605,20 @@ func UninstallGame(c *gin.Context) {
 		})
 		return
 	}
+	if strings.HasPrefix(req.GameType, "tshock") {
+		// TShock 5 and 6 share servers/tshock: an install, update or repair of
+		// either copies the user data out of it and then replaces it.
+		activeTasks := getActiveGameTasksSnapshot()
+		for _, taskType := range []string{"tshock5", "tshock6"} {
+			if task, ok := activeTasks[taskType]; ok {
+				c.JSON(http.StatusConflict, gin.H{
+					"success": false,
+					"message": fmt.Sprintf("%s 当前正在%s，请等待任务完成后再卸载", taskType, mapGameTaskActionText(task.Action)),
+				})
+				return
+			}
+		}
+	}
 	installed := false
 	switch req.GameType {
 	case "vanilla":
@@ -2664,10 +2634,25 @@ func UninstallGame(c *gin.Context) {
 		tshockDir := filepath.Join(config.ServersDir, "tshock")
 		detection := inspectTShockInstallation(tshockDir)
 		expectedMajor := strings.TrimPrefix(req.GameType, "tshock")
-		if !detection.Installed || detection.Version != expectedMajor {
-			message := "无法确认当前 TShock 版本，拒绝按 " + req.GameType + " 删除共享目录；请使用通用 TShock 卸载。"
+		if detection.State == "not-installed" {
+			break
+		}
+		if detection.State == "data-kept" {
+			// Only data kept by an earlier keep-data uninstall is left; the
+			// version cards never delete it.
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "TShock 尚未安装：目录中只有保留的数据（配置、数据库、地图或插件），不会删除。重新安装 TShock 5 或 6 时会继续使用这些数据。",
+			})
+			return
+		}
+		// The shared directory only has to belong to this major. A verified core
+		// whose .NET runtime is missing is not "installed", but it still blocks
+		// the other TShock card until it is removed.
+		if detection.Version != expectedMajor {
+			message := "无法确认 TShock 目录中的版本，为避免误删，不会按 TShock " + expectedMajor + " 卸载；请使用游戏安装页的「卸载 TShock 残留目录」，或直接重新安装 TShock " + expectedMajor + " 覆盖残留文件。"
 			if detection.Version != "unknown" {
-				message = "当前安装的是 TShock " + detection.Version + "，不能按 TShock " + expectedMajor + " 卸载；请先选择当前版本。"
+				message = "当前检测到的是 TShock " + detection.Version + "，不能按 TShock " + expectedMajor + " 卸载；请在 TShock " + detection.Version + " 卡片上卸载。"
 			}
 			c.JSON(http.StatusConflict, gin.H{
 				"success": false,
@@ -2907,9 +2892,6 @@ func installDotNetRuntimeForAction(gameType, action, runtimeVersion string) erro
 	sendProgress := func(message string, progress int) {
 		sendGameRuntimeProgress(gameType, action, message, progress)
 	}
-	runStep := func(progress int, label, command string, args ...string) (string, error) {
-		return runPackageManagerCommandWithRetryForAction(gameType, action, progress, label, command, args...)
-	}
 	fmt.Printf("[.NET %s] 开始检测...\n", runtimeVersion)
 	health := assessDotNetRuntimeHealth(runtimeVersion)
 	if health.NeedsRepair {
@@ -2930,37 +2912,18 @@ func installDotNetRuntimeForAction(gameType, action, runtimeVersion string) erro
 		return fmt.Errorf("%s | 手动安装：%s", errMsg, buildManualDotNetInstallCommand(runtimeVersion, ""))
 	}
 
+	runner, err := newDotNetPackageCommandRunner(gameType, action, buildManualDotNetInstallCommand(runtimeVersion, repoName))
+	if err != nil {
+		return err
+	}
 	if repoName == debianDotNetRepo {
-		return installDebianDotNetRuntime(gameType, action, runtimeVersion)
+		return installDebianDotNetRuntime(runner, action, runtimeVersion)
 	}
 
 	systemLabel := fmt.Sprintf("%s %s", strings.ToLower(info.ID), info.VersionID)
-	sendProgress(fmt.Sprintf("检测到系统 %s，准备安装 .NET %s", systemLabel, runtimeVersion), 91)
 	fmt.Printf("[.NET %s] 检测到系统: %s, 使用源: %s\n", runtimeVersion, systemLabel, repoName)
-
-	sendProgress("准备 Ubuntu .NET 软件源，正在安装 software-properties-common", 91)
-	if output, stepErr := runStep(91, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common"); stepErr != nil {
-		return fmt.Errorf("安装 software-properties-common 失败 | system=%s | repo=%s | output=%s | manual=%s",
-			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
-	}
-
-	sendProgress("正在添加 Ubuntu .NET backports 源", 91)
-	if output, stepErr := runStep(91, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", "--no-update", repoName); stepErr != nil {
-		return fmt.Errorf("添加 Ubuntu .NET backports 源失败 | system=%s | repo=%s | output=%s | manual=%s",
-			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
-	}
-
-	sendProgress(fmt.Sprintf("已添加 %s 源，更新软件包列表...", repoName), 92)
-	if output, stepErr := runStep(92, "更新软件包列表", "apt-get", "update", "-qq"); stepErr != nil {
-		return fmt.Errorf("apt-get update 失败 | system=%s | repo=%s | output=%s | manual=%s",
-			systemLabel, repoName, strings.TrimSpace(output), buildManualDotNetInstallCommand(runtimeVersion, repoName))
-	}
-
-	sendProgress(fmt.Sprintf("正在安装 .NET %s Runtime...", runtimeVersion), 93)
-	output, stepErr := runStep(93, fmt.Sprintf("安装 .NET %s Runtime", runtimeVersion), "apt-get", "install", "-y", "dotnet-runtime-"+runtimeVersion)
-	if stepErr != nil {
-		return fmt.Errorf("安装 .NET %s 失败 | system=%s | repo=%s | output=%s | manual=%s",
-			runtimeVersion, systemLabel, repoName, strings.TrimSpace(string(output)), buildManualDotNetInstallCommand(runtimeVersion, repoName))
+	if err := runUbuntuDotNetInstallSteps(runner, systemLabel, repoName, runtimeVersion); err != nil {
+		return err
 	}
 
 	hasRuntime, runtimesOutput, err := checkSpecificDotNetRuntime(runtimeVersion)
@@ -2977,6 +2940,143 @@ func installDotNetRuntimeForAction(gameType, action, runtimeVersion string) erro
 	sendProgress(fmt.Sprintf(".NET %s 安装成功", runtimeVersion), 93)
 	return nil
 }
+
+func runUbuntuDotNetInstallSteps(runner *packageCommandRunner, systemLabel, repoName, runtimeVersion string) error {
+	stepFailure := func(stepErr error, failure, output string) error {
+		if actionErr, ok := asPackageCommandActionError(stepErr); ok {
+			return actionErr
+		}
+		return fmt.Errorf("%s | system=%s | repo=%s | output=%s | manual=%s",
+			failure, systemLabel, repoName, strings.TrimSpace(output), runner.manual)
+	}
+
+	runner.report(fmt.Sprintf("检测到系统 %s，准备安装 .NET %s", systemLabel, runtimeVersion), 91)
+	if output, err := ensureAddAptRepository(runner, 91); err != nil {
+		return stepFailure(err, "安装 software-properties-common 失败", output)
+	}
+
+	runner.report("正在添加 Ubuntu .NET backports 源", 91)
+	if output, err := runner.run(91, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", "--no-update", repoName); err != nil {
+		return stepFailure(err, "添加 Ubuntu .NET backports 源失败", output)
+	}
+
+	runner.report(fmt.Sprintf("已添加 %s 源，更新软件包列表...", repoName), 92)
+	updateWarning, output, err := runner.refreshDotNetPackageLists(92, "更新软件包列表", dotNetAptSourcesForRepo(repoName))
+	if err != nil {
+		return stepFailure(err, dotNetAptUpdateFailure, output)
+	}
+
+	runner.report(fmt.Sprintf("正在安装 .NET %s Runtime...", runtimeVersion), 93)
+	if output, err := runner.run(93, fmt.Sprintf("安装 .NET %s Runtime", runtimeVersion), "apt-get", "install", "-y", "dotnet-runtime-"+runtimeVersion); err != nil {
+		return stepFailure(err, fmt.Sprintf("安装 .NET %s 失败", runtimeVersion)+dotNetAptUpdateWarningHint(updateWarning), output)
+	}
+	return nil
+}
+
+// ensureAddAptRepository installs software-properties-common, which provides
+// add-apt-repository, only when that command is missing. Ubuntu server images
+// ship it. Skipping the install matters on a system whose packages have unmet
+// dependencies, for example after a failed install of mixed Microsoft and
+// Ubuntu .NET packages: apt refuses every install until that is fixed, and
+// the repair would stop here, while the steps that follow (adding the PPA,
+// refreshing the lists, removing the old .NET packages) still work and the
+// removal clears the broken .NET packages. If apt still refuses a step, the
+// runner says to run "apt --fix-broken install" (isAptUnmetDependenciesError).
+func ensureAddAptRepository(runner *packageCommandRunner, progress int) (string, error) {
+	if runner.hasCommand("add-apt-repository") {
+		runner.report("已有 add-apt-repository，跳过安装 software-properties-common", progress)
+		return "", nil
+	}
+	runner.report("准备 Ubuntu .NET 软件源，正在安装 software-properties-common", progress)
+	return runner.run(progress, "安装 software-properties-common", "apt-get", "install", "-y", "--no-install-recommends", "software-properties-common")
+}
+
+// The apt configuration files of the repair are replaceable in tests, which
+// must not touch the host's /etc/apt.
+var (
+	writeDotNetBackportsPreferenceFile = writeDotNetBackportsPreference
+	removeMicrosoftDotNetSourceFiles   = func() {
+		for _, sourceFile := range []string{
+			"/etc/apt/sources.list.d/microsoft-prod.list",
+			"/etc/apt/sources.list.d/microsoft-prod.sources",
+		} {
+			_ = os.Remove(sourceFile)
+		}
+	}
+)
+
+// runUbuntuDotNetRepairSteps reinstalls .NET 6/8/9 from the Ubuntu backports
+// PPA in place of packages from the Microsoft repository. Every step that can
+// fail because a source is unreachable runs before the installed runtimes are
+// removed: the PPA is added and the package lists are refreshed first, so such
+// a failure stops the repair while the current runtimes, which rooms of other
+// server types may still be using, keep working.
+func runUbuntuDotNetRepairSteps(runner *packageCommandRunner, repoName string) error {
+	// Errors that already say what to do (time limit, interrupted dpkg, unmet
+	// dependencies) are returned as is; other failures keep the command output
+	// for diagnosis.
+	stepError := func(stepErr error, failure, output string) error {
+		if actionErr, ok := asPackageCommandActionError(stepErr); ok {
+			return actionErr
+		}
+		return fmt.Errorf("%s | output=%s", failure, strings.TrimSpace(output))
+	}
+
+	runner.report("移除冲突的 Microsoft .NET 源配置", 10)
+	if output, stepErr := runner.run(10, "移除 packages-microsoft-prod", "dpkg", "-r", "packages-microsoft-prod"); stepErr != nil {
+		if actionErr, ok := asPackageCommandActionError(stepErr); ok {
+			return actionErr
+		}
+		trimmed := strings.TrimSpace(output)
+		if trimmed != "" && !strings.Contains(trimmed, "is not installed") && !strings.Contains(trimmed, "没有安装") {
+			runner.report("packages-microsoft-prod 未完全移除，继续清理源文件", 12)
+		}
+	}
+	removeMicrosoftDotNetSourceFiles()
+
+	if output, stepErr := ensureAddAptRepository(runner, 18); stepErr != nil {
+		return stepError(stepErr, "安装 software-properties-common 失败", output)
+	}
+
+	runner.report("添加 Ubuntu .NET backports 源", 24)
+	if output, stepErr := runner.run(24, "添加 Ubuntu .NET backports 源", "add-apt-repository", "-y", "--no-update", repoName); stepErr != nil {
+		return stepError(stepErr, fmt.Sprintf("添加 %s 失败", repoName), output)
+	}
+
+	runner.report("写入 .NET 源保护规则", 30)
+	if err := writeDotNetBackportsPreferenceFile(); err != nil {
+		return fmt.Errorf("写入 .NET 源保护规则失败: %v", err)
+	}
+
+	runner.report("更新软件包列表", 40)
+	updateWarning, output, err := runner.refreshDotNetPackageLists(40, "更新软件包列表", dotNetAptSourcesForRepo(repoName))
+	if err != nil {
+		return stepError(err, dotNetAptUpdateFailure+"。已安装的 .NET 运行时尚未改动", output)
+	}
+
+	runner.report("清理旧的 .NET 包", 55)
+	if output, stepErr := runner.run(55, "卸载旧 .NET 运行时", "apt-get", "remove", "-y", "dotnet*", "aspnet*", "netstandard*"); stepErr != nil {
+		return stepError(stepErr, "卸载旧 .NET 包失败", output)
+	}
+
+	runner.report("执行自动清理", 62)
+	if output, stepErr := runner.run(62, "清理无用依赖", "apt-get", "autoremove", "-y"); stepErr != nil {
+		if actionErr, ok := asPackageCommandActionError(stepErr); ok {
+			return actionErr
+		}
+		log.Printf("[修复] autoremove 警告: %v\n%s", stepErr, output)
+	}
+
+	runner.report("重新安装 .NET 6/8/9 运行时", 72)
+	if output, stepErr := runner.run(72, "安装 .NET 6/8/9 运行时", "apt-get", "install", "-y", "dotnet-runtime-6.0", "dotnet-runtime-8.0", "dotnet-runtime-9.0"); stepErr != nil {
+		return stepError(stepErr, "安装 .NET 运行时失败"+dotNetAptUpdateWarningHint(updateWarning), output)
+	}
+	return nil
+}
+
+// dotNetAptUpdateFailure explains a failed refresh: a .NET source (or an
+// error that names no source) failed, see refreshDotNetPackageLists.
+const dotNetAptUpdateFailure = "apt-get update 失败（.NET 软件源无法更新，或软件源出现了其他错误），请按 output 中的 E: 行修复后重试；.NET 源访问不畅时可设置 " + dotNetProxyEnv
 
 func checkSpecificDotNetRuntime(runtimeVersion string) (bool, string, error) {
 	cmd := exec.Command("dotnet", "--list-runtimes")
@@ -3074,70 +3174,6 @@ func sendGameRuntimeProgress(gameType, action, message string, progress int) {
 	default:
 		sendInstallProgress(gameType, message, progress)
 	}
-}
-
-func runPackageManagerCommandWithRetryForAction(gameType, action string, progress int, stepLabel string, name string, args ...string) (string, error) {
-	const maxRetries = 24
-	const retryDelay = 5 * time.Second
-	const commandTimeout = 20 * time.Minute
-
-	var lastOutput string
-	var lastErr error
-
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		startedAt := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-		cmd := exec.CommandContext(ctx, name, args...)
-		if name == "apt-get" {
-			cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		}
-
-		type commandResult struct {
-			output []byte
-			err    error
-		}
-		resultCh := make(chan commandResult, 1)
-		go func() {
-			output, err := cmd.CombinedOutput()
-			resultCh <- commandResult{output: output, err: err}
-		}()
-
-		ticker := time.NewTicker(10 * time.Second)
-		var result commandResult
-		for waiting := true; waiting; {
-			select {
-			case result = <-resultCh:
-				waiting = false
-			case <-ticker.C:
-				message := fmt.Sprintf("%s 正在执行，已等待 %s", stepLabel, time.Since(startedAt).Round(time.Second))
-				sendGameRuntimeProgress(gameType, action, message, progress)
-			}
-		}
-		ticker.Stop()
-		timedOut := ctx.Err() == context.DeadlineExceeded
-		cancel()
-
-		lastOutput = string(result.output)
-		lastErr = result.err
-		if timedOut {
-			lastErr = fmt.Errorf("%s 执行超过 %s，已终止", stepLabel, commandTimeout)
-			lastOutput = strings.TrimSpace(lastOutput + "\n" + lastErr.Error())
-		}
-
-		if lastErr == nil {
-			return lastOutput, nil
-		}
-
-		if !isPackageManagerLockError(lastOutput) || attempt == maxRetries {
-			return lastOutput, lastErr
-		}
-
-		sendGameRuntimeProgress(gameType, action, fmt.Sprintf("%s：检测到 apt 正在被占用，等待后重试（%d/%d）", stepLabel, attempt, maxRetries), progress)
-		fmt.Printf("[包管理器锁] %s 被占用，%s %v，%d 秒后重试（%d/%d）\n", stepLabel, name, args, int(retryDelay.Seconds()), attempt, maxRetries)
-		time.Sleep(retryDelay)
-	}
-
-	return lastOutput, lastErr
 }
 
 func isPackageManagerLockError(output string) bool {

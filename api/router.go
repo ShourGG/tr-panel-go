@@ -86,6 +86,7 @@ func SetupRouter(webFS fs.FS) *gin.Engine {
 			protected.PUT("/auth/password", ChangeCurrentUserPassword)
 			protected.GET("/worlds", ListWorlds)
 			protected.POST("/worlds", CreateWorld)
+			protected.GET("/worlds/tasks/:id", GetWorldGenerationTask)
 			// Keep the legacy import path alive until all frontend bundles migrate.
 			protected.POST("/worlds/import", ImportWorld)
 			protected.DELETE("/worlds/:filename", DeleteWorld)

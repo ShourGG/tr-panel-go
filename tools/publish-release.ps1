@@ -8,6 +8,11 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $repository = "ShourGG/tr-panel-go"
+$checksumsScript = Join-Path $PSScriptRoot "release-checksums.ps1"
+if (-not (Test-Path -LiteralPath $checksumsScript -PathType Leaf)) {
+    throw "Release checksum helpers are missing: $checksumsScript"
+}
+. $checksumsScript
 
 function Invoke-Native {
     param(
@@ -59,10 +64,11 @@ if ($tagCommit -ne $headCommit) {
 }
 
 $binaryHash = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$expectedChecksum = "$binaryHash  terraria-panel"
-$publishedChecksum = (Get-Content -LiteralPath $checksumsPath -Raw).Trim()
-if ($publishedChecksum -ne $expectedChecksum) {
-    throw "SHA256SUMS does not match the release binary. Rebuild the release candidate."
+# Byte-exact check (LF, no CR, no BOM) before upload, so a plain `sha256sum -c SHA256SUMS` works on Linux.
+try {
+    Assert-ReleaseChecksums -Path $checksumsPath -Sha256 $binaryHash
+} catch {
+    throw "SHA256SUMS is not valid for the release binary: $($_.Exception.Message) Rebuild the release candidate."
 }
 
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json

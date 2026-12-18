@@ -624,6 +624,7 @@ func migrateDatabase() error {
 		"ALTER TABLE rooms ADD COLUMN seed TEXT DEFAULT ''",
 		"ALTER TABLE rooms ADD COLUMN start_time DATETIME",
 		"ALTER TABLE rooms ADD COLUMN admin_token TEXT",
+		"ALTER TABLE rooms ADD COLUMN world_source TEXT DEFAULT ''",
 		"ALTER TABLE players ADD COLUMN room_id INTEGER DEFAULT 0",
 		"ALTER TABLE players ADD COLUMN status TEXT DEFAULT 'offline'",
 	}

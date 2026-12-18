@@ -57,6 +57,23 @@ export function classifyWorkshopSearchError(error: unknown, messages: WorkshopSe
   return { keyNotice: null, toastMessage: workshopFailureToast(error, messages) }
 }
 
+// Type filter of the Workshop page. mod_type comes from the backend's
+// classifyWorkshopModSide (api/mod.go): server, both, client, nosync or unknown.
+// 'all' (and any unexpected value) applies no filter.
+export function filterWorkshopModsByType<T extends { mod_type?: unknown }>(mods: T[], filter: string): T[] {
+  if (filter === 'server' || filter === 'both') {
+    return mods.filter(mod => mod.mod_type === filter)
+  }
+  return mods
+}
+
+// The type filter runs on one page of results and can empty it, so pagination
+// depends on the search total rather than on the mods left on this page;
+// otherwise the user could not move past an emptied page.
+export function showWorkshopPagination(loading: boolean, totalMods: number): boolean {
+  return !loading && totalMods > 0
+}
+
 // Mirrors the backend's isValidWorkshopID (api/mod.go).
 const WORKSHOP_ID_RE = /^\d{6,20}$/
 const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i

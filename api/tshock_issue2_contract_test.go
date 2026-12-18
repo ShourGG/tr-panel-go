@@ -18,13 +18,30 @@ func TestIssue2TShockStateMatrix(t *testing.T) {
 	tshockRuntimeInstalled = func(string) bool { return true }
 	t.Cleanup(func() { tshockRuntimeInstalled = previousRuntime })
 
+	// The folders the panel itself creates in servers/tshock at startup.
+	panelScaffold := map[string]string{"ServerPlugins/": "", "logs/": "", "backups/": ""}
+	// What a keep-data uninstall leaves behind (see uninstallTShockKeepData).
+	keptData := map[string]string{
+		"ServerPlugins/CustomPlugin.dll": "custom", "tshock/tshock.sqlite": "users", "tshock/config.json": "{}",
+		"Worlds/": "", "Kept.wld": "world", "logs/plugin-server.log": "log", "backups/": "",
+	}
 	tests := []struct {
 		name, marker, completion, manifestVersion, official, state, version, otherState string
 		directory, binary, plugins, runtimeMissing                                      bool
+		extra                                                                           map[string]string
 	}{
 		{name: "missing", state: "not-installed", version: "unknown", otherState: "not-installed"},
-		{name: "empty", directory: true, state: "incomplete", version: "unknown", otherState: "incomplete"},
+		// The panel creates servers/tshock at startup; an empty directory is not a
+		// leftover of a failed install.
+		{name: "empty", directory: true, state: "not-installed", version: "unknown", otherState: "not-installed"},
+		{name: "panel-scaffold", directory: true, extra: panelScaffold, state: "not-installed", version: "unknown", otherState: "not-installed"},
+		{name: "panel-scaffold-with-logs", directory: true, extra: map[string]string{"ServerPlugins/": "", "logs/plugin-server.log": "log"}, state: "not-installed", version: "unknown", otherState: "not-installed"},
+		{name: "data-kept-after-keep-data-uninstall", directory: true, extra: keptData, state: "data-kept", version: "unknown", otherState: "data-kept"},
+		{name: "data-kept-world-only", directory: true, extra: map[string]string{"Kept.WLD": "world"}, state: "data-kept", version: "unknown", otherState: "data-kept"},
+		{name: "kept-data-beside-official-plugin", directory: true, extra: map[string]string{"tshock/tshock.sqlite": "users", "ServerPlugins/TShockAPI.dll": "api"}, state: "incomplete", version: "unknown", otherState: "incomplete"},
+		{name: "kept-data-beside-unknown-file", directory: true, extra: map[string]string{"tshock/tshock.sqlite": "users", "OTAPI.dll": "otapi"}, state: "incomplete", version: "unknown", otherState: "incomplete"},
 		{name: "marker-only", directory: true, marker: "5.2.4", state: "incomplete", version: "unknown", otherState: "incomplete"},
+		{name: "kept-data-with-marker", directory: true, extra: keptData, marker: "5.2.4", state: "incomplete", version: "unknown", otherState: "incomplete"},
 		{name: "incomplete-v5", directory: true, binary: true, marker: "5.2.4", state: "incomplete", version: "5", otherState: "incomplete"},
 		{name: "full-v5", directory: true, binary: true, plugins: true, marker: "5.2.4", completion: "5.2.4", manifestVersion: "5.2.4", state: "installed", version: "5", otherState: "conflict"},
 		{name: "full-v5-missing-runtime", directory: true, binary: true, plugins: true, runtimeMissing: true, marker: "5.2.4", completion: "5.2.4", manifestVersion: "5.2.4", state: "runtime-missing", version: "5", otherState: "conflict"},
@@ -48,6 +65,21 @@ func TestIssue2TShockStateMatrix(t *testing.T) {
 				writeTShockCoreFiles(t, tshockDir)
 			} else if test.binary {
 				if err := os.WriteFile(filepath.Join(tshockDir, "TShock.Server"), []byte("binary"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, contents := range test.extra {
+				path := filepath.Join(tshockDir, filepath.FromSlash(strings.TrimSuffix(name, "/")))
+				if strings.HasSuffix(name, "/") {
+					if err := os.MkdirAll(path, 0755); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
 					t.Fatal(err)
 				}
 			}

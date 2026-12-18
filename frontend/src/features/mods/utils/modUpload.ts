@@ -13,10 +13,13 @@ const AXIOS_STATUS_TEXT = /^Request failed with status code \d+$/
 // text shown in the modal's inline alert. A failure without a response has
 // status 0 and axios' code. Check order matters: axios reports both timeouts
 // and aborted requests as ECONNABORTED, and only the timeout mentions "timeout".
+// The upload request itself has no client timeout (uploadMod), so timeouts come
+// from a reverse proxy (408/504) or from the network stack.
 export function modUploadErrorMessage(error: unknown, t: Translate): string {
   const e = (error ?? {}) as { code?: unknown; status?: unknown; message?: unknown }
   const code = typeof e.code === 'string' ? e.code : ''
-  const status = typeof e.status === 'number' ? e.status : 0
+  // 0: sent but no response arrived; undefined: never sent.
+  const status = typeof e.status === 'number' ? e.status : undefined
   const message = typeof e.message === 'string' ? e.message.trim() : ''
   // True when the response carried no server text (e.g. a proxy's HTML error page).
   const genericStatusText = !message || AXIOS_STATUS_TEXT.test(message)
@@ -24,11 +27,19 @@ export function modUploadErrorMessage(error: unknown, t: Translate): string {
   if (code === 'ETIMEDOUT' || (code === 'ECONNABORTED' && /timeout/i.test(message))) {
     return t('mods.uploadErrorTimeout')
   }
-  // A bare 413 comes from a reverse proxy; a JSON 413 from the panel keeps its own text.
+  // The panel checks the file header; explain what a valid .tmod file is in the UI language.
+  if (code === 'MOD_UPLOAD_INVALID_FORMAT') {
+    return t('mods.uploadErrorInvalidFormat')
+  }
+  // A bare 413 comes from a reverse proxy; the panel's JSON 413 (MOD_UPLOAD_TOO_LARGE)
+  // keeps its own text, which names the configured limit and MOD_UPLOAD_MAX_MB.
   if (status === 413 && genericStatusText) {
     return t('mods.uploadErrorTooLarge')
   }
-  if (code === 'ERR_NETWORK' || code === 'ECONNABORTED') {
+  if ((status === 408 || status === 504) && genericStatusText) {
+    return t('mods.uploadErrorTimeout')
+  }
+  if (code === 'ERR_NETWORK' || code === 'ECONNABORTED' || status === 0) {
     return t('mods.uploadErrorNetwork')
   }
   if (status && genericStatusText) {

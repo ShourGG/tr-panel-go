@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"terraria-panel/models"
 	"time"
 )
@@ -27,29 +28,47 @@ func validateSQLiteProcessGeneration(roomID int, generation uint64) error {
 }
 
 func (s *SQLiteRoomStorage) supportsProcessGeneration() bool {
+	return s.hasRoomColumn("process_generation")
+}
+
+// supportsWorldSource reports whether rooms.world_source exists. db.Init
+// always adds it; lightweight fixtures with an older rooms table may not.
+func (s *SQLiteRoomStorage) supportsWorldSource() bool {
+	return s.hasRoomColumn("world_source")
+}
+
+func (s *SQLiteRoomStorage) hasRoomColumn(column string) bool {
 	if s == nil || s.db == nil {
 		return false
 	}
 	var count int
 	if err := s.db.QueryRow(`
 		SELECT COUNT(*) FROM pragma_table_info('rooms')
-		WHERE lower(name) = 'process_generation'
-	`).Scan(&count); err != nil {
+		WHERE lower(name) = ?
+	`, column).Scan(&count); err != nil {
 		return false
 	}
 	return count == 1
 }
 
-func roomSelectQuery(includeGeneration bool) string {
+func roomSelectQuery(includeGeneration bool, includeWorldSource bool) string {
 	generation := "0"
 	if includeGeneration {
 		generation = "COALESCE(process_generation, 0)"
 	}
+	worldSource := "''"
+	if includeWorldSource {
+		worldSource = "COALESCE(world_source, '')"
+	}
 	return `
 		SELECT id, name, server_type, world_file, port, max_players,
 		       password, mod_profile, COALESCE(world_size, 'medium'), COALESCE(difficulty, 'normal'),
-		       COALESCE(evil_type, 'corruption'), COALESCE(seed, ''), status, pid, ` + generation + `, start_time, COALESCE(admin_token, ''), created_at, updated_at
+		       COALESCE(evil_type, 'corruption'), COALESCE(seed, ''), ` + worldSource + `, status, pid, ` + generation + `, start_time, COALESCE(admin_token, ''), created_at, updated_at
 		FROM rooms`
+}
+
+func (s *SQLiteRoomStorage) roomSelectQuery() string {
+	return roomSelectQuery(s.supportsProcessGeneration(), s.supportsWorldSource())
 }
 
 func scanRoom(scanner roomRowScanner) (*models.Room, error) {
@@ -59,7 +78,7 @@ func scanRoom(scanner roomRowScanner) (*models.Room, error) {
 	if err := scanner.Scan(
 		&room.ID, &room.Name, &room.ServerType, &room.WorldFile,
 		&room.Port, &room.MaxPlayers, &room.Password, &room.ModProfile,
-		&room.WorldSize, &room.Difficulty, &room.EvilType, &room.Seed,
+		&room.WorldSize, &room.Difficulty, &room.EvilType, &room.Seed, &room.WorldSource,
 		&room.Status, &room.PID, &generation, &startTime, &room.AdminToken, &room.CreatedAt, &room.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -75,7 +94,7 @@ func scanRoom(scanner roomRowScanner) (*models.Room, error) {
 }
 
 func (s *SQLiteRoomStorage) GetAll() ([]models.Room, error) {
-	query := roomSelectQuery(s.supportsProcessGeneration()) + ` ORDER BY id`
+	query := s.roomSelectQuery() + ` ORDER BY id`
 	rows, err := s.db.Query(query)
 	if err != nil {
 		return nil, err
@@ -92,7 +111,7 @@ func (s *SQLiteRoomStorage) GetAll() ([]models.Room, error) {
 	return rooms, nil
 }
 func (s *SQLiteRoomStorage) GetByID(id int) (*models.Room, error) {
-	query := roomSelectQuery(s.supportsProcessGeneration()) + ` WHERE id = ?`
+	query := s.roomSelectQuery() + ` WHERE id = ?`
 	room, err := scanRoom(s.db.QueryRow(query, id))
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -109,18 +128,6 @@ func (s *SQLiteRoomStorage) Create(room *models.Room) error {
 	if err := validateSQLiteProcessGeneration(room.ID, room.ProcessGeneration); err != nil {
 		return err
 	}
-	query := `
-		INSERT INTO rooms (name, server_type, world_file, port, max_players, password, mod_profile,
-		                  world_size, difficulty, evil_type, seed, status, pid, process_generation)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-	if !s.supportsProcessGeneration() {
-		query = `
-			INSERT INTO rooms (name, server_type, world_file, port, max_players, password, mod_profile,
-			                  world_size, difficulty, evil_type, seed, status, pid)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`
-	}
 	if room.WorldSize == "" {
 		room.WorldSize = "medium"
 	}
@@ -128,8 +135,9 @@ func (s *SQLiteRoomStorage) Create(room *models.Room) error {
 		room.Difficulty = "normal"
 	}
 	if room.EvilType == "" {
-		room.EvilType = "corruption"
+		room.EvilType = "random"
 	}
+	columns := "name, server_type, world_file, port, max_players, password, mod_profile, world_size, difficulty, evil_type, seed, status, pid"
 	args := []interface{}{
 		room.Name, room.ServerType, room.WorldFile, room.Port,
 		room.MaxPlayers, room.Password, room.ModProfile,
@@ -137,8 +145,19 @@ func (s *SQLiteRoomStorage) Create(room *models.Room) error {
 		room.Status, room.PID,
 	}
 	if s.supportsProcessGeneration() {
+		columns += ", process_generation"
 		args = append(args, room.ProcessGeneration)
 	}
+	if room.WorldSource != "" {
+		// Dropping the source would silently restore the legacy lookup that
+		// lets a new world adopt a same-named world of another room.
+		if !s.supportsWorldSource() {
+			return fmt.Errorf("room world_source column unavailable")
+		}
+		columns += ", world_source"
+		args = append(args, room.WorldSource)
+	}
+	query := `INSERT INTO rooms (` + columns + `) VALUES (?` + strings.Repeat(", ?", len(args)-1) + `)`
 	result, err := s.db.Exec(query, args...)
 	if err != nil {
 		return err

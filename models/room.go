@@ -20,6 +20,12 @@ type Room struct {
 	Seed          string `json:"seed,omitempty" db:"seed"`
 	Status        string `json:"status" db:"status"`
 	PID           int    `json:"pid,omitempty" db:"pid"`
+	// WorldSource records how the room was created: "new" rooms generate
+	// their own world and never adopt a same-named world from another room or
+	// the shared directory; "existing" rooms copy the selected world on first
+	// start. Rooms created before this field existed keep "" and the legacy
+	// lookup. It is set on creation only.
+	WorldSource string `json:"worldSource,omitempty" db:"world_source"`
 	// ProcessGeneration disambiguates a recycled numeric PID. It is an
 	// internal runtime identity and is intentionally not exposed in API JSON.
 	ProcessGeneration uint64     `json:"-" db:"process_generation"`

@@ -31,6 +31,9 @@ func setupLivePlayerStatsContractDB(t *testing.T) {
 	testDB := db.DB
 	InitStatsStorage(testDB)
 	roomStorage = storage.NewSQLiteRoomStorage(testDB)
+	// Only a process that exits during this test is evidence for this test's
+	// rooms (see isolateRoomProcessExitRecords).
+	isolateRoomProcessExitRecords(t)
 
 	t.Cleanup(func() {
 		_ = db.Close()

@@ -269,6 +269,7 @@ import {
   Settings
 } from 'lucide-vue-next'
 import { getRooms, restartRoom, startRoom, stopRoom } from '@/api/room'
+import { toastRoomActionError } from '@/features/rooms/utils/roomWorld'
 import { getSystemInfo } from '@/api/system'
 import { getRecentActivities } from '@/api/log'
 import { getPlayers } from '@/api/player'
@@ -616,23 +617,28 @@ const loadRecentActivities = async () => {
   }
 }
 
+// The room requests skip the API client's toast and the catch below reports each
+// error once, as RoomList does: a world error (for example WORLD_NOT_FOUND on start)
+// is a long instruction and stays readable for ROOM_WORLD_ERROR_TOAST_MS.
+const roomRequestOptions = { suppressErrorToast: true }
+
 const executeRoomAction = async (action: RoomAction, room: RoomItem) => {
   actionLoading.value = true
   try {
     if (action === 'start') {
-      const res = await startRoom(room.id)
+      const res = await startRoom(room.id, roomRequestOptions)
       if (!res.success) {
         throw new Error(res.message || t('common.error'))
       }
       message.success(res.message || `${room.name} ${t('dashboard.startServer')}`)
     } else if (action === 'stop') {
-      const res = await stopRoom(room.id)
+      const res = await stopRoom(room.id, roomRequestOptions)
       if (!res.success) {
         throw new Error(res.message || t('common.error'))
       }
       message.success(res.message || `${room.name} ${t('rooms.stop')}`)
     } else {
-      const res = await restartRoom(room.id)
+      const res = await restartRoom(room.id, roomRequestOptions)
       if (!res.success) {
         throw new Error(res.message || t('common.error'))
       }
@@ -643,8 +649,8 @@ const executeRoomAction = async (action: RoomAction, room: RoomItem) => {
     window.setTimeout(() => {
       loadData()
     }, 2000)
-  } catch (error: any) {
-    message.error(error.message || t('common.error'))
+  } catch (error: unknown) {
+    toastRoomActionError(error, message.error, t)
   } finally {
     actionLoading.value = false
   }

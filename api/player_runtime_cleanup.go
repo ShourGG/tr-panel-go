@@ -1,11 +1,14 @@
 package api
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"time"
 
 	"terraria-panel/db"
+	"terraria-panel/roomcoord"
 )
 
 // finalizeRoomPlayerActivityOnce joins the runtime watcher and explicit room
@@ -78,6 +81,15 @@ func finalizeRoomPlayerActivityOnce(roomID int, identityPID int, expectedGenerat
 }
 
 func finalizeRoomPlayerActivity(roomID int) error {
+	return closeRoomPlayerSessions(roomID, func(tx *sql.Tx) time.Time {
+		return roomPlayerActivityEndTime(tx, roomID, roomPlayerActivityClock())
+	})
+}
+
+// closeRoomPlayerSessions closes every open session of the room at the time
+// endTime reports (never before a session's own join), adds the durations to
+// the player stats and re-derives the presence of players shown in this room.
+func closeRoomPlayerSessions(roomID int, endTime func(tx *sql.Tx) time.Time) error {
 	if roomID <= 0 {
 		return nil
 	}
@@ -91,7 +103,7 @@ func finalizeRoomPlayerActivity(roomID int) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := time.Now()
+	endedAt := endTime(tx)
 	rows, err := tx.Query(`
 		SELECT id, player_id, join_time
 		FROM player_sessions
@@ -126,16 +138,19 @@ func finalizeRoomPlayerActivity(roomID int) error {
 	}
 
 	for _, session := range sessions {
-		duration := int(now.Sub(session.joinTime).Seconds())
-		if duration < 0 {
-			duration = 0
+		// A join parsed just after the exit evidence (the monitor reads the log
+		// a few seconds late) must not produce a negative session.
+		leaveTime := endedAt
+		if leaveTime.Before(session.joinTime) {
+			leaveTime = session.joinTime
 		}
+		duration := int(leaveTime.Sub(session.joinTime).Seconds())
 
 		result, err := tx.Exec(`
 			UPDATE player_sessions
 			SET leave_time = ?, duration = ?
 			WHERE id = ? AND leave_time IS NULL
-		`, now, duration, session.id)
+		`, leaveTime, duration, session.id)
 		if err != nil {
 			return fmt.Errorf("更新房间 %d 会话 %d 离线时间失败: %w", roomID, session.id, err)
 		}
@@ -156,25 +171,148 @@ func finalizeRoomPlayerActivity(roomID int) error {
 			return fmt.Errorf("初始化房间 %d 玩家 %d 统计失败: %w", roomID, session.playerID, err)
 		}
 
+		// The leave time comes from exit evidence and can be older than a
+		// logout the player has since made elsewhere (a leftover session closed
+		// at startup, a crash finalized late); never move the last logout back.
 		if _, err := tx.Exec(`
 			UPDATE player_stats
-			SET total_play_time = total_play_time + ?, last_logout_time = ?, updated_at = CURRENT_TIMESTAMP
+			SET total_play_time = total_play_time + ?,
+				last_logout_time = CASE
+					WHEN last_logout_time IS NULL OR julianday(last_logout_time) IS NULL
+						OR julianday(last_logout_time) < julianday(?) THEN ?
+					ELSE last_logout_time
+				END,
+				updated_at = CURRENT_TIMESTAMP
 			WHERE player_id = ?
-		`, duration, now, session.playerID); err != nil {
+		`, duration, leaveTime, leaveTime, session.playerID); err != nil {
 			return fmt.Errorf("更新房间 %d 玩家 %d 统计失败: %w", roomID, session.playerID, err)
 		}
 	}
 
+	// Every session of this room is closed above. A player row that still has
+	// a live session in another room (room switch, or a same-named player
+	// there) stays online and follows the newest such session instead. Open
+	// sessions of stopped or deleted rooms are leftovers and do not count; see
+	// getRoomOnlinePlayerCounts.
 	if _, err := tx.Exec(`
 		UPDATE players
-		SET status = 'offline', last_seen = CURRENT_TIMESTAMP
+		SET status = CASE WHEN EXISTS (
+				SELECT 1 FROM player_sessions live_session
+				JOIN rooms live_room ON live_room.id = live_session.room_id
+				WHERE live_session.player_id = players.id AND live_session.leave_time IS NULL
+					AND live_session.room_id != ? AND live_room.status IN ('running', 'preparing')
+			) THEN 'online' ELSE 'offline' END,
+			room_id = COALESCE((
+				SELECT live_session.room_id FROM player_sessions live_session
+				JOIN rooms live_room ON live_room.id = live_session.room_id
+				WHERE live_session.player_id = players.id AND live_session.leave_time IS NULL
+					AND live_session.room_id != ? AND live_room.status IN ('running', 'preparing')
+				ORDER BY live_session.id DESC LIMIT 1
+			), players.room_id),
+			last_seen = CURRENT_TIMESTAMP
 		WHERE room_id = ? AND status != 'offline'
-	`, roomID); err != nil {
+	`, roomID, roomID, roomID); err != nil {
 		return fmt.Errorf("清理房间 %d 玩家在线状态失败: %w", roomID, err)
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交房间 %d 玩家会话清理事务失败: %w", roomID, err)
+	}
+	return nil
+}
+
+// closeStalePlayerSessions runs once at panel startup and closes the open
+// sessions that no lifecycle path will finalize any more: those of rooms that
+// are neither running nor preparing (v1.0.0 never closed sessions on stop, a
+// finalizer can fail after the stopped state was saved, a join can be read
+// just after a stop) and those of deleted rooms. Presence and room counts
+// already ignore them, but left open they would keep adding in-progress play
+// time, and a stopped room that is started again would show them as players
+// of its new run.
+//
+// Active rooms are not touched: the runtime sync finalizes a dead one with
+// its own exit evidence, and a live one still owns its sessions.
+func closeStalePlayerSessions(now time.Time) error {
+	if db.DB == nil {
+		return nil
+	}
+	rows, err := db.DB.Query(`
+		SELECT DISTINCT stale_session.room_id
+		FROM player_sessions stale_session
+		LEFT JOIN rooms stale_room ON stale_room.id = stale_session.room_id
+		WHERE stale_session.leave_time IS NULL
+			AND (stale_room.id IS NULL OR stale_room.status NOT IN ('running', 'preparing'))
+	`)
+	if err != nil {
+		return fmt.Errorf("查询遗留玩家会话失败: %w", err)
+	}
+	var roomIDs []sql.NullInt64
+	for rows.Next() {
+		var roomID sql.NullInt64
+		if err := rows.Scan(&roomID); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("读取遗留玩家会话失败: %w", err)
+		}
+		roomIDs = append(roomIDs, roomID)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("遍历遗留玩家会话失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("关闭遗留玩家会话结果集失败: %w", err)
+	}
+
+	var errs []error
+	for _, roomID := range roomIDs {
+		if roomID.Valid && roomID.Int64 > 0 {
+			if err := closeStaleRoomPlayerSessions(int(roomID.Int64), now); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	// Last: recovering a pending room deletion while taking a room's lock
+	// above can detach that room's sessions.
+	if err := closeDetachedPlayerSessions(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func closeStaleRoomPlayerSessions(roomID int, now time.Time) error {
+	unlock, err := roomcoord.Default.AcquireLifecycle(roomID)
+	if err != nil {
+		return fmt.Errorf("房间 %d 遗留玩家会话收尾无法获取 lifecycle lock: %w", roomID, err)
+	}
+	defer unlock()
+
+	// A start that won the lock after the scan owns the room's sessions now.
+	var status string
+	err = db.DB.QueryRow(`SELECT status FROM rooms WHERE id = ?`, roomID).Scan(&status)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("读取房间 %d 状态失败: %w", roomID, err)
+	}
+	if err == nil && isRoomActiveStatus(status) {
+		return nil
+	}
+	if err := closeRoomPlayerSessions(roomID, func(tx *sql.Tx) time.Time {
+		return staleRoomActivityEndTime(tx, roomID, now)
+	}); err != nil {
+		return fmt.Errorf("收尾房间 %d 的遗留玩家会话失败: %w", roomID, err)
+	}
+	return nil
+}
+
+// closeDetachedPlayerSessions closes open sessions whose room was deleted
+// and detached (room_id NULL). Nothing records when such a room stopped, so
+// they close empty; the deletion already reset the players shown in it.
+func closeDetachedPlayerSessions() error {
+	if _, err := db.DB.Exec(`
+		UPDATE player_sessions
+		SET leave_time = join_time, duration = 0
+		WHERE leave_time IS NULL AND (room_id IS NULL OR room_id <= 0)
+	`); err != nil {
+		return fmt.Errorf("收尾已删除房间的遗留玩家会话失败: %w", err)
 	}
 	return nil
 }
