@@ -235,5 +235,73 @@ test('kick, ban and unban name the room of the row they are clicked in', async (
   assert.match(view, /kickPlayer\(player\.id, player\.roomId\)/)
   assert.match(view, /banPlayer\(currentPlayer\.value\.id, banReason\.value, currentPlayer\.value\.roomId\)/)
   assert.match(view, /unbanPlayer\(player\.id, player\.roomId\)/)
-  assert.match(view, /catch\(e => message\.error\(e\.message \|\| t\('common\.error'\)\)\)/)
+  assert.match(view, /failed: text => message\.error\(text \|\| t\('common\.error'\)\)/)
+})
+
+// Runs runPlayerAction from src/features/players/utils/playerAction.ts with
+// handlers that record what the view would do.
+const runAction = async request => {
+  const { runPlayerAction } = loadModule('src/features/players/utils/playerAction.ts')
+  const calls = []
+  const outcome = await runPlayerAction(request, {
+    succeeded: () => calls.push('succeeded'),
+    failed: text => calls.push(`failed:${text}`),
+    reload: () => calls.push('reload'),
+  })
+  return { outcome, calls }
+}
+
+// The backend refuses an action with 409 "玩家所在房间已变化，请重试" when
+// the player left the row's room. The list only toasted it: the row and the
+// open ban dialog kept the old room, so every retry got the same 409 until
+// the next background refresh, and the ban dialog never recovered.
+test('a refused player action reloads the list and reports a stale row', async () => {
+  const apiError = (text, status) => Object.assign(new Error(text), { status })
+
+  let result = await runAction(() => Promise.reject(apiError('玩家所在房间已变化，请重试', 409)))
+  assert.equal(result.outcome, 'stale')
+  assert.deepEqual(result.calls, ['failed:玩家所在房间已变化，请重试', 'reload'])
+
+  result = await runAction(() => Promise.reject(apiError('目标房间当前未运行', 400)))
+  assert.equal(result.outcome, 'failed')
+  assert.deepEqual(result.calls, ['failed:目标房间当前未运行', 'reload'])
+
+  // A request that got no response (status 0) is not a stale row.
+  result = await runAction(() => Promise.reject(apiError('', 0)))
+  assert.equal(result.outcome, 'failed')
+  assert.deepEqual(result.calls, ['failed:', 'reload'])
+
+  result = await runAction(() => Promise.reject(undefined))
+  assert.equal(result.outcome, 'failed')
+  assert.deepEqual(result.calls, ['failed:', 'reload'])
+
+  result = await runAction(() => Promise.resolve({ success: false, message: 'no' }))
+  assert.equal(result.outcome, 'failed')
+  assert.deepEqual(result.calls, ['failed:no', 'reload'])
+
+  result = await runAction(() => Promise.resolve({ success: true }))
+  assert.equal(result.outcome, 'done')
+  assert.deepEqual(result.calls, ['succeeded', 'reload'])
+})
+
+test('kick, ban and unban go through runPlayerAction and the ban dialog closes on a stale row', () => {
+  const view = read('src/features/players/views/PlayerList.vue')
+  assert.match(view, /import \{ runPlayerAction, type PlayerActionHandlers \} from '@\/features\/players\/utils\/playerAction'/)
+  assert.match(view, /reload: \(\) => loadPlayers\(\)/)
+
+  const handler = name => between(view, `const ${name} = async`, '\n}')
+  for (const [name, call] of [
+    ['handleKick', 'kickPlayer('],
+    ['handleBanSubmit', 'banPlayer('],
+    ['handleUnban', 'unbanPlayer('],
+  ]) {
+    const body = handler(name)
+    assert.match(body, /runPlayerAction\(/, name)
+    assert.ok(body.includes(call), `${name} calls ${call}`)
+    assert.match(body, /,\s*playerActionHandlers\s*\)/, name)
+    assert.doesNotMatch(body, /message\.(error|success)\(/, `${name} leaves the toasts to playerActionHandlers`)
+  }
+  // Only an ordinary failure keeps the dialog open for a retry; a stale row
+  // must be acted on again from the reloaded list.
+  assert.match(handler('handleBanSubmit'), /if \(outcome !== 'failed'\) banModalVisible\.value = false/)
 })

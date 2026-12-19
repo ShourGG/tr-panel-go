@@ -617,14 +617,7 @@ func (m *LogMonitor) parseRoomLineAt(line string, roomID int, serverType string,
 		if event.pendingIP {
 			ipAddress = m.dequeuePendingPlayerIP(roomID, arrivedAt)
 		}
-		opened := m.handlePlayerJoinAt(playerName, ipAddress, roomID, arrivedAt)
-		if opened && !event.pendingIP {
-			// A legacy join that names its own address accounts for that
-			// connection; do not hand its address to the next player.
-			m.dropPendingConnection(roomID, arrivedAt, func(pending pendingPlayerConnection) bool {
-				return pending.ip == ipAddress
-			})
-		}
+		m.handlePlayerJoinAt(playerName, ipAddress, roomID, arrivedAt)
 		if event.pendingIP {
 			m.rememberLastJoinLine(roomID, roomJoinLine{playerName: playerName, ipAddress: ipAddress})
 		}
@@ -884,22 +877,21 @@ func (m *LogMonitor) handlePlayerJoin(playerName, ipAddress string, roomID int) 
 	m.handlePlayerJoinAt(playerName, ipAddress, roomID, time.Now())
 }
 
-// handlePlayerJoinAt records a join that happened at joinedAt and reports
-// whether it opened a new session (false for a repeated join line of a
-// player who is already in the room).
-func (m *LogMonitor) handlePlayerJoinAt(playerName, ipAddress string, roomID int, joinedAt time.Time) bool {
+// handlePlayerJoinAt records a join that happened at joinedAt. A repeated
+// join line of a player who is already in the room keeps that session.
+func (m *LogMonitor) handlePlayerJoinAt(playerName, ipAddress string, roomID int, joinedAt time.Time) {
 	playerID := m.getOrCreatePlayerIDAt(playerName, ipAddress, roomID, joinedAt)
 	if playerID == 0 {
-		return false
+		return
 	}
 	activeSession, err := m.sessionStorage.GetActiveSession(playerID, roomID)
 	if err != nil {
 		log.Printf("Failed to check active session: %v", err)
-		return false
+		return
 	}
 	if activeSession != nil {
 		m.updatePlayerConnection(playerID, roomID, ipAddress, "online")
-		return false
+		return
 	}
 	session := &models.PlayerSession{
 		PlayerID:  playerID,
@@ -909,12 +901,11 @@ func (m *LogMonitor) handlePlayerJoinAt(playerName, ipAddress string, roomID int
 	}
 	if err := m.sessionStorage.Create(session); err != nil {
 		log.Printf("Failed to create session: %v", err)
-		return false
+		return
 	}
 	m.updatePlayerStatsOnJoin(playerID, joinedAt)
 	m.updatePlayerConnection(playerID, roomID, ipAddress, "online")
 	log.Printf("Player %s joined room %d", playerName, roomID)
-	return true
 }
 
 func (m *LogMonitor) handlePlayerLeaveAt(playerName string, roomID int, leftAt time.Time) {

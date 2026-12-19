@@ -253,6 +253,7 @@ import {
   type PlayerListItem
 } from '@/api/player'
 import { formatDuration } from '@/utils/duration'
+import { runPlayerAction, type PlayerActionHandlers } from '@/features/players/utils/playerAction'
 
 import Card from '@/components/ui/card/Card.vue'
 import Button from '@/components/ui/button/Button.vue'
@@ -411,16 +412,17 @@ const loadAllPlayers = async (options: { silent?: boolean } = {}) => {
   }
 }
 
+// Every kick, ban and unban reloads the list afterwards, also when it failed:
+// a 409 means the row's room is out of date (see utils/playerAction.ts).
+const playerActionHandlers: PlayerActionHandlers = {
+  succeeded: () => message.success(t('common.success')),
+  failed: text => message.error(text || t('common.error')),
+  reload: () => loadPlayers()
+}
+
 const handleKick = async (player: any) => {
   if (await confirmDialog({ title: t('common.kick'), description: `${t('common.kick')} ${player.name}?`, variant: 'destructive' })) {
-    kickPlayer(player.id, player.roomId).then(res => {
-      if (res.success) {
-        message.success(t('common.success'))
-        loadPlayers()
-      } else {
-        message.error(res.message || t('common.error'))
-      }
-    }).catch(e => message.error(e.message || t('common.error')))
+    await runPlayerAction(() => kickPlayer(player.id, player.roomId), playerActionHandlers)
   }
 }
 
@@ -433,16 +435,13 @@ const handleToggleBan = (player: any) => {
 const handleBanSubmit = async () => {
   banning.value = true
   try {
-    const res = await banPlayer(currentPlayer.value.id, banReason.value, currentPlayer.value.roomId)
-    if (res.success) {
-      message.success(t('common.success'))
-      banModalVisible.value = false
-      loadPlayers()
-    } else {
-      message.error(res.message || t('common.error'))
-    }
-  } catch (error: any) {
-    message.error(error.message || t('common.error'))
+    const outcome = await runPlayerAction(
+      () => banPlayer(currentPlayer.value.id, banReason.value, currentPlayer.value.roomId),
+      playerActionHandlers
+    )
+    // A stale row would send the same room again and get the same 409: close
+    // the dialog so the ban is retried from the reloaded row.
+    if (outcome !== 'failed') banModalVisible.value = false
   } finally {
     banning.value = false
   }
@@ -450,17 +449,7 @@ const handleBanSubmit = async () => {
 
 const handleUnban = async (player: any) => {
   if (await confirmDialog({ title: t('common.unban'), description: `${t('common.unban')} ${player.name}?` })) {
-    try {
-      const res = await unbanPlayer(player.id, player.roomId)
-      if (res.success) {
-        message.success(t('common.success'))
-        loadPlayers()
-      } else {
-        message.error(res.message || t('common.error'))
-      }
-    } catch (e: any) {
-      message.error(e.message || t('common.error'))
-    }
+    await runPlayerAction(() => unbanPlayer(player.id, player.roomId), playerActionHandlers)
   }
 }
 
