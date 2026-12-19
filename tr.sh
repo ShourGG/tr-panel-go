@@ -37,7 +37,7 @@
 set -e
 
 # 脚本版本
-SCRIPT_VERSION="1.5.5"
+SCRIPT_VERSION="1.5.6"
 
 # 定义变量
 INSTALL_DIR="/opt/tr-panel"
