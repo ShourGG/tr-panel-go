@@ -4,6 +4,8 @@ export function queryMods(params: {
   pageSize?: number
   searchText?: string
   sortBy?: string
+  // Lets the Workshop page abort a search that a newer one replaced.
+  signal?: AbortSignal
 }) {
   return api({
     url: '/mods/search',
@@ -15,6 +17,7 @@ export function queryMods(params: {
       pageSize: params.pageSize,
       sortBy: params.sortBy
     },
+    signal: params.signal,
     timeout: 30000,
     // Workshop.vue owns the search error UI: a persistent notice for Steam API
     // key problems, otherwise a single toast.
@@ -44,6 +47,9 @@ export interface SteamCMDStatus {
   launcher_exists?: boolean
   ready?: boolean
   needs_repair?: boolean
+  // What POST /steamcmd/install does next; 'dependencies': SteamCMD is ready
+  // and only the 32-bit runtime libraries are installed.
+  setup_action?: 'none' | 'dependencies' | 'install' | 'repair'
   deps_installed: boolean
   deps_commands?: string[]
   downloaded_mods: number

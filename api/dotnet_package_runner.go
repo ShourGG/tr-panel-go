@@ -72,8 +72,10 @@ func dotNetAptSourcesForRepo(repoName string) []string {
 // sources (a third-party repository that is unreachable from the server, a
 // cloud mirror that cannot be reached through TR_PANEL_DOTNET_PROXY) does not
 // concern .NET, and v1.5.4 and earlier ignored it on Ubuntu: the lists are then
-// refreshed again with apt's default behaviour and the install continues. The
-// returned warning names those sources so a later failure can mention them.
+// refreshed again with apt's default behaviour and the install continues, also
+// when that refresh fails again only for sources other than .NET (a 404 Not
+// Found fails apt's default mode too). The returned warning names those
+// sources so a later failure can mention them.
 // Only apt's error lines decide whether the .NET source failed; a warning that
 // names it (for example "Key is stored in legacy trusted.gpg keyring") does not
 // mean it could not be fetched. A failure whose output names no source at all
@@ -103,9 +105,22 @@ func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel
 	log.Printf("[WARN] %s：以下与 .NET 无关的软件源更新失败，已忽略并继续：%s", stepLabel, warning)
 	r.report(fmt.Sprintf("%s：部分与 .NET 无关的软件源更新失败，已忽略并继续（%s）", stepLabel, warning), progress)
 	lenientOutput, lenientErr := r.run(progress, stepLabel, "apt-get", aptUpdateLenientArgs...)
-	if lenientErr != nil {
+	if lenientErr == nil {
+		return warning, lenientOutput, nil
+	}
+	if _, ok := asPackageCommandActionError(lenientErr); ok {
 		return warning, lenientOutput, lenientErr
 	}
+	// apt's default mode still exits non-zero when a source keeps failing,
+	// for example with 404 Not Found for an index file or a repository
+	// without a Release file. The lists of every other source are refreshed
+	// all the same, so the same rule as above applies: only a failure that
+	// names the .NET source, or names no source at all, stops the install.
+	lenientFailures := aptUpdateSourceFailureLines(lenientOutput)
+	if len(lenientFailures) == 0 || mentionsAptSource(lenientFailures, dotNetSources) {
+		return warning, lenientOutput, lenientErr
+	}
+	log.Printf("[WARN] %s：与 .NET 无关的软件源在 apt 默认模式下仍然更新失败，已忽略并继续：%s", stepLabel, strings.Join(lenientFailures, "；"))
 	return warning, lenientOutput, nil
 }
 

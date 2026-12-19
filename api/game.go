@@ -1207,7 +1207,7 @@ func installTShockServerAtomicallyWithHooks(gameType, downloadURL, resolvedVersi
 		return fmt.Errorf("创建 TShock 服务端目录失败: %w", err)
 	}
 
-	stageDir, err := os.MkdirTemp(filepath.Dir(targetDir), ".tshock-stage-")
+	stageDir, err := createTShockStageDirectory(filepath.Dir(targetDir), ".tshock-stage-")
 	if err != nil {
 		return fmt.Errorf("创建 TShock 隔离安装目录失败: %w", err)
 	}
@@ -1247,6 +1247,17 @@ func installTShockServerAtomicallyWithHooks(gameType, downloadURL, resolvedVersi
 		return fmt.Errorf("替换 TShock 安装目录失败: %w", err)
 	}
 	return nil
+}
+
+// tshockDirectoryMode is the mode of servers/tshock: the panel creates it with
+// 0755 at startup (config.EnsureDirs), like every other server directory.
+const tshockDirectoryMode = publishedDirectoryMode
+
+// createTShockStageDirectory creates the directory in which an install,
+// update or keep-data uninstall prepares the new servers/tshock, which is then
+// renamed onto it (see createStageDirectory).
+func createTShockStageDirectory(parentDir, pattern string) (string, error) {
+	return createStageDirectory(parentDir, pattern, tshockDirectoryMode)
 }
 
 func validateStagedTShockInstallation(stageDir, expectedMajor string) error {
@@ -2711,7 +2722,7 @@ func uninstallTShockKeepData(targetDir string) error {
 	// untouched until every copy succeeds, so a failed copy cannot destroy the
 	// only copy of the user's database/worlds/plugins.
 	parentDir := filepath.Dir(targetDir)
-	stageDir, err := os.MkdirTemp(parentDir, ".tshock-keep-data-")
+	stageDir, err := createTShockStageDirectory(parentDir, ".tshock-keep-data-")
 	if err != nil {
 		return fmt.Errorf("创建保留数据临时目录失败: %w", err)
 	}

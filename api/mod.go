@@ -138,6 +138,32 @@ const (
 	workshopErrorCodeAPIKeyInvalid = "STEAM_API_KEY_INVALID"
 )
 
+// Other stable codes of the Workshop search endpoint.
+const (
+	// Steam refused the request itself (an HTTP 4xx other than 401, 403 and 429).
+	workshopErrorCodeRequestRejected = "STEAM_WORKSHOP_REQUEST_REJECTED"
+	// page or pageSize is not a whole number within the limits below (HTTP 400).
+	workshopErrorCodeInvalidPagination = "WORKSHOP_SEARCH_INVALID_PAGINATION"
+)
+
+// Search paging limits. Totals are capped at workshopSearchMaxResults, so no
+// page past them has results; the limits also keep (page-1)*pageSize small.
+const (
+	workshopSearchDefaultPageSize = 20
+	workshopSearchMaxPageSize     = 100
+	workshopSearchMaxResults      = 10000
+	workshopSearchMaxPage         = workshopSearchMaxResults
+)
+
+// A keyword search pages through one candidate window: Steam's first
+// workshopKeywordWindowSize text matches, fetched with a single Steam request
+// and re-ranked locally by scoreWorkshopSearchCandidate. Every page of a
+// keyword is cut from the same cached window, so paging never reorders,
+// repeats or skips results, and a keyword's first page costs one Steam request
+// within the search deadline, like a browse page. Matches past the window
+// cannot be reached; a more specific keyword finds them.
+const workshopKeywordWindowSize = 100
+
 // Key errors never include the request URL or the key itself; the setup link
 // lives only in the frontend notice. The panel never ships a shared key:
 // Workshop search is optional and uses the player's own key, while installing
@@ -149,6 +175,9 @@ var (
 	// even an empty one, only changes after a restart.
 	errSteamAPIKeyMissing = errors.New("创意工坊在线搜索需要你自己的 Steam Web API Key（STEAM_API_KEY，可选）；不配置密钥也可以按工坊 ID 安装模组（SteamCMD 匿名下载）。如需搜索，请通过 tr.sh 菜单 [14] 或面板安装目录下的 .env 设置：首次设置的密钥一般在下一次搜索时自动生效，无需重启；如果设置后仍提示未配置，请重启面板")
 	errSteamAPIKeyInvalid = errors.New("Steam 拒绝了当前的 Steam Web API Key，请确认 STEAM_API_KEY 正确且未被吊销，更新后重启面板")
+	// Steam refused the request itself. Like a key error this is not an
+	// outage: retrying cannot help, and cached results would only hide it.
+	errSteamWorkshopRequestRejected = errors.New("Steam 拒绝了这次创意工坊查询，重试不会成功，请确认面板已更新到最新版本")
 )
 
 func steamWorkshopAPIKeyErrorCode(err error) string {
@@ -160,6 +189,20 @@ func steamWorkshopAPIKeyErrorCode(err error) string {
 	default:
 		return ""
 	}
+}
+
+// workshopSearchFailureCode returns the stable code of a configuration error
+// (missing or rejected key, request rejected by Steam), which is always
+// reported and never answered with cached results, or "" for a transient
+// failure that may fall back to them.
+func workshopSearchFailureCode(err error) string {
+	if code := steamWorkshopAPIKeyErrorCode(err); code != "" {
+		return code
+	}
+	if errors.Is(err, errSteamWorkshopRequestRejected) {
+		return workshopErrorCodeRequestRejected
+	}
+	return ""
 }
 
 func workshopCacheDir() string {
@@ -176,9 +219,16 @@ func workshopCacheDir() string {
 // as a declared one.
 const workshopSearchCacheFormat = "v3"
 
-// workshopSearchCacheKey is the memory and disk cache key of one search page.
-func workshopSearchCacheKey(queryType, query, page, pageSize string) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s", workshopSearchCacheFormat, queryType, query, page, pageSize)
+// workshopSearchCacheKey is the memory and disk cache key of one browse page
+// (no keyword). It takes the parsed paging, so "01" and "1" share an entry.
+func workshopSearchCacheKey(queryType, query string, page, pageSize int) string {
+	return fmt.Sprintf("%s|%s|%s|%d|%d", workshopSearchCacheFormat, queryType, query, page, pageSize)
+}
+
+// workshopKeywordWindowCacheKey is the cache key of a keyword's candidate
+// window, shared by all its pages and page sizes.
+func workshopKeywordWindowCacheKey(queryType, query string) string {
+	return fmt.Sprintf("%s|%s|%s|window%d", workshopSearchCacheFormat, queryType, query, workshopKeywordWindowSize)
 }
 
 func workshopCacheFilePath(key string) string {
@@ -194,22 +244,26 @@ func getWorkshopCache(key string) ([]byte, bool) {
 		return append([]byte(nil), entry.data...), true
 	}
 
-	cached, ok := getWorkshopDiskCache(key)
+	diskEntry, ok := getWorkshopDiskCache(key)
 	if !ok {
 		return nil, false
 	}
 
+	// Keep the time Steam answered, not the time the entry was read back after
+	// a restart: freshness and the stale fallback's age both depend on it.
+	cached := []byte(diskEntry.Data)
 	workshopCacheMu.Lock()
-	workshopCache[key] = &workshopCacheEntry{data: append([]byte(nil), cached...), cachedAt: time.Now()}
+	workshopCache[key] = &workshopCacheEntry{data: append([]byte(nil), cached...), cachedAt: diskEntry.CachedAt}
 	workshopCacheMu.Unlock()
 	return cached, true
 }
 
 func setWorkshopCache(key string, data []byte) {
 	cachedCopy := append([]byte(nil), data...)
+	cachedAt := time.Now()
 
 	workshopCacheMu.Lock()
-	workshopCache[key] = &workshopCacheEntry{data: cachedCopy, cachedAt: time.Now()}
+	workshopCache[key] = &workshopCacheEntry{data: cachedCopy, cachedAt: cachedAt}
 	if len(workshopCache) > 50 {
 		for k, v := range workshopCache {
 			if time.Since(v.cachedAt) > workshopCacheTTL {
@@ -219,15 +273,15 @@ func setWorkshopCache(key string, data []byte) {
 	}
 	workshopCacheMu.Unlock()
 
-	setWorkshopDiskCache(key, cachedCopy)
+	setWorkshopDiskCache(key, cachedCopy, cachedAt)
 }
 
-func getWorkshopDiskCache(key string) ([]byte, bool) {
+func getWorkshopDiskCache(key string) (workshopDiskCacheEntry, bool) {
 	entry, ok := readWorkshopDiskCacheEntry(key)
 	if !ok || time.Since(entry.CachedAt) > workshopCacheTTL {
-		return nil, false
+		return workshopDiskCacheEntry{}, false
 	}
-	return append([]byte(nil), entry.Data...), true
+	return entry, true
 }
 
 func getWorkshopStaleCache(key string) ([]byte, time.Time, bool) {
@@ -263,7 +317,7 @@ func readWorkshopDiskCacheEntry(key string) (workshopDiskCacheEntry, bool) {
 	return entry, true
 }
 
-func setWorkshopDiskCache(key string, data []byte) {
+func setWorkshopDiskCache(key string, data []byte, cachedAt time.Time) {
 	cacheDir := workshopCacheDir()
 	if err := os.MkdirAll(cacheDir, 0755); err != nil {
 		log.Printf("创建创意工坊缓存目录失败: %v", err)
@@ -271,7 +325,7 @@ func setWorkshopDiskCache(key string, data []byte) {
 	}
 
 	payload, err := json.Marshal(workshopDiskCacheEntry{
-		CachedAt: time.Now(),
+		CachedAt: cachedAt,
 		Data:     json.RawMessage(data),
 	})
 	if err != nil {
@@ -762,12 +816,32 @@ type steamWorkshopQueryResponse struct {
 	} `json:"response"`
 }
 
-func parsePositiveIntOrDefault(raw string, fallback int) int {
-	value, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || value <= 0 {
-		return fallback
+// parseWorkshopSearchPaging reads the page and pageSize query parameters. An
+// absent or empty value takes the default; anything else must be a whole
+// number within the limits, so a huge page can neither overflow the result
+// offsets nor be passed on to Steam.
+func parseWorkshopSearchPaging(rawPage, rawPageSize string) (page, pageSize int, err error) {
+	page, ok := parseWorkshopSearchPagingValue(rawPage, 1, workshopSearchMaxPage)
+	if !ok {
+		return 0, 0, fmt.Errorf("无效的分页参数：page 必须是 1 到 %d 之间的整数", workshopSearchMaxPage)
 	}
-	return value
+	pageSize, ok = parseWorkshopSearchPagingValue(rawPageSize, workshopSearchDefaultPageSize, workshopSearchMaxPageSize)
+	if !ok {
+		return 0, 0, fmt.Errorf("无效的分页参数：pageSize 必须是 1 到 %d 之间的整数", workshopSearchMaxPageSize)
+	}
+	return page, pageSize, nil
+}
+
+func parseWorkshopSearchPagingValue(raw string, fallback, max int) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, true
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 || value > max {
+		return 0, false
+	}
+	return value, true
 }
 
 func normalizeWorkshopSearchText(text string) string {
@@ -992,7 +1066,7 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 		if requestErr != nil {
 			cancel()
 			lastErr = classifySteamWorkshopRequestError(requestErr)
-			dropSteamWorkshopIdleConnections()
+			dropSteamWorkshopIdleConnections(ctx)
 		} else {
 			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 				status := resp.StatusCode
@@ -1002,6 +1076,9 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 					// Steam answers 403 for a missing, malformed or revoked key;
 					// retrying cannot help, and the request URL holds the key.
 					return steamWorkshopQueryResponse{}, fmt.Errorf("%w（Steam 返回 HTTP %d）", errSteamAPIKeyInvalid, status)
+				}
+				if status >= http.StatusBadRequest && status < http.StatusInternalServerError && status != http.StatusTooManyRequests {
+					return steamWorkshopQueryResponse{}, fmt.Errorf("%w（Steam 返回 HTTP %d）", errSteamWorkshopRequestRejected, status)
 				}
 				lastErr = fmt.Errorf("Steam Workshop API 返回 HTTP %d", status)
 				if status != http.StatusTooManyRequests && status < http.StatusInternalServerError {
@@ -1015,7 +1092,7 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 				cancel()
 				if attemptErr != nil {
 					lastErr = classifySteamWorkshopRequestError(attemptErr)
-					dropSteamWorkshopIdleConnections()
+					dropSteamWorkshopIdleConnections(ctx)
 				} else if decodeErr != nil {
 					return steamWorkshopQueryResponse{}, fmt.Errorf("Steam Workshop API 返回数据格式无效")
 				} else {
@@ -1050,8 +1127,14 @@ func fetchSteamWorkshopQueryPage(ctx context.Context, queryType string, apiPage,
 // HTTP/2 connection survives a cancelled request and would carry the retry
 // too, so close the pooled connections to make the next attempt dial afresh.
 // Connections still busy with other searches are left alone; the HTTP/2 health
-// check closes them if they are dead.
-func dropSteamWorkshopIdleConnections() {
+// check closes them if they are dead. A search its caller cancelled (the
+// browser aborted it for a newer search, or the page closed) says nothing
+// about the connections, so the pool is kept and the next search does not pay
+// for a new TCP and TLS handshake.
+func dropSteamWorkshopIdleConnections(ctx context.Context) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
 	steamWorkshopHTTPClient.CloseIdleConnections()
 }
 
@@ -1145,16 +1228,192 @@ func GetMods(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, models.SuccessResponse(installedMods))
 }
+
+// workshopSearchItem is the search result shown for one Workshop file. The
+// tags are returned as well for keyword ranking.
+func workshopSearchItem(file steamWorkshopQueryFile) (gin.H, []string) {
+	tags := []string{}
+	for _, tag := range file.Tags {
+		tags = append(tags, tag.Tag)
+	}
+	modType, modTypeDisplay, modSideGuessed := classifyWorkshopModSide(file.KVTags, tags)
+	item := gin.H{
+		"publishedfileid":  file.PublishedFileID,
+		"title":            file.Title,
+		"description":      file.Description,
+		"file_size":        file.FileSize,
+		"preview_url":      file.PreviewURL,
+		"subscriptions":    file.Subscriptions,
+		"favorited":        file.Favorited,
+		"views":            file.Views,
+		"time_created":     file.TimeCreated,
+		"time_updated":     file.TimeUpdated,
+		"tags":             tags,
+		"mod_type":         modType,
+		"mod_type_display": modTypeDisplay,
+		// mod_type was inferred from topic tags, not declared by the mod.
+		"mod_side_guessed": modSideGuessed,
+	}
+	if file.VoteData.Score > 0 {
+		item["score"] = file.VoteData.Score
+		item["votes_up"] = file.VoteData.VotesUp
+		item["votes_down"] = file.VoteData.VotesDown
+	} else {
+		item["score"] = 0.95
+		item["votes_up"] = 0
+		item["votes_down"] = 0
+	}
+	return item, tags
+}
+
+// workshopBrowsePage is the response for one page of a search without a
+// keyword; Steam pages these results itself.
+func workshopBrowsePage(result steamWorkshopQueryResponse, page, pageSize int) models.Response {
+	items := make([]gin.H, 0, len(result.Response.PublishedFiles))
+	for _, file := range result.Response.PublishedFiles {
+		item, _ := workshopSearchItem(file)
+		items = append(items, item)
+	}
+	total := result.Response.Total
+	if len(items) == 0 && total > 0 {
+		total = (page - 1) * pageSize
+		log.Printf("第%d页无数据，限制总数为: %d", page, total)
+	}
+	if total > workshopSearchMaxResults {
+		total = workshopSearchMaxResults
+		log.Printf("总数超过%d，限制为: %d", workshopSearchMaxResults, workshopSearchMaxResults)
+	}
+	return models.SuccessResponse(gin.H{
+		"total": total,
+		"items": items,
+	})
+}
+
+// fetchWorkshopKeywordWindow fetches a keyword's candidate window: Steam's
+// first workshopKeywordWindowSize text matches, in Steam's order. It is one
+// Steam request, so the window is complete or an error, never partial. An item
+// Steam lists twice is kept once, at its first position: the window must not
+// show it on two pages or count it twice.
+func fetchWorkshopKeywordWindow(ctx context.Context, queryType, query string) ([]steamWorkshopQueryFile, error) {
+	result, err := fetchSteamWorkshopQueryPage(ctx, queryType, 1, workshopKeywordWindowSize, query)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]steamWorkshopQueryFile, 0, len(result.Response.PublishedFiles))
+	seen := make(map[string]bool, len(result.Response.PublishedFiles))
+	for _, file := range result.Response.PublishedFiles {
+		if file.PublishedFileID != "" {
+			if seen[file.PublishedFileID] {
+				continue
+			}
+			seen[file.PublishedFileID] = true
+		}
+		files = append(files, file)
+		if len(files) == workshopKeywordWindowSize {
+			break
+		}
+	}
+	return files, nil
+}
+
+// rankWorkshopKeywordWindow orders a keyword's candidate window by local
+// relevance (title matches first), then by popularity. The order depends only
+// on the window, never on the page being viewed.
+func rankWorkshopKeywordWindow(files []steamWorkshopQueryFile, query string) []gin.H {
+	candidates := make([]workshopSearchCandidate, 0, len(files))
+	for _, file := range files {
+		item, tags := workshopSearchItem(file)
+		candidates = append(candidates, workshopSearchCandidate{
+			item:          item,
+			score:         scoreWorkshopSearchCandidate(file.Title, file.Description, tags, query),
+			subscriptions: file.Subscriptions,
+			views:         file.Views,
+			votesUp:       file.VoteData.VotesUp,
+			timeUpdated:   file.TimeUpdated,
+		})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		if candidates[i].subscriptions != candidates[j].subscriptions {
+			return candidates[i].subscriptions > candidates[j].subscriptions
+		}
+		if candidates[i].votesUp != candidates[j].votesUp {
+			return candidates[i].votesUp > candidates[j].votesUp
+		}
+		if candidates[i].views != candidates[j].views {
+			return candidates[i].views > candidates[j].views
+		}
+		return candidates[i].timeUpdated > candidates[j].timeUpdated
+	})
+	items := make([]gin.H, 0, len(candidates))
+	for _, candidate := range candidates {
+		items = append(items, candidate.item)
+	}
+	return items
+}
+
+// workshopKeywordPage cuts one page out of a cached keyword window. The total
+// is the size of the window: the number of results the keyword can page through.
+func workshopKeywordPage(window []byte, page, pageSize int) ([]byte, error) {
+	var cached struct {
+		Data struct {
+			Items []json.RawMessage `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(window, &cached); err != nil {
+		return nil, err
+	}
+	items := cached.Data.Items
+	pageItems := []json.RawMessage{}
+	// parseWorkshopSearchPaging bounds page and pageSize, so start cannot overflow.
+	if start := (page - 1) * pageSize; start < len(items) {
+		pageItems = items[start:min(start+pageSize, len(items))]
+	}
+	return json.Marshal(models.SuccessResponse(gin.H{
+		"total": len(items),
+		"items": pageItems,
+	}))
+}
+
+// workshopCachedBrowsePage returns a cached browse page as it was stored.
+func workshopCachedBrowsePage(cached []byte) ([]byte, error) {
+	return cached, nil
+}
+
+// markWorkshopSearchStale flags a cached response served because Steam could
+// not be reached. stale and cachedAt let the UI say that the results may be
+// out of date and since when.
+func markWorkshopSearchStale(response []byte, cachedAt time.Time) ([]byte, error) {
+	var payload map[string]interface{}
+	if err := json.Unmarshal(response, &payload); err != nil {
+		return nil, err
+	}
+	data, ok := payload["data"].(map[string]interface{})
+	if !ok {
+		return nil, errors.New("缓存的搜索结果格式无效")
+	}
+	data["stale"] = true
+	data["warning"] = "Steam Workshop 当前不可用，已显示缓存结果。"
+	data["cachedAt"] = cachedAt.Format(time.RFC3339)
+	return json.Marshal(payload)
+}
+
 func SearchWorkshopMods(c *gin.Context) {
-	query := c.Query("query")
-	searchText := c.Query("searchText")
-	if searchText != "" {
+	query := strings.TrimSpace(c.Query("query"))
+	if searchText := strings.TrimSpace(c.Query("searchText")); searchText != "" {
 		query = searchText
 	}
-	page := c.DefaultQuery("page", "1")
-	pageSize := c.DefaultQuery("pageSize", "20")
-	pageInt := parsePositiveIntOrDefault(page, 1)
-	pageSizeInt := parsePositiveIntOrDefault(pageSize, 20)
+	page, pageSize, err := parseWorkshopSearchPaging(c.Query("page"), c.Query("pageSize"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"code":    workshopErrorCodeInvalidPagination,
+			"error":   err.Error(),
+		})
+		return
+	}
 	sortBy := c.DefaultQuery("sortBy", "trend_days")
 	var queryType string
 	if query != "" {
@@ -1172,192 +1431,102 @@ func SearchWorkshopMods(c *gin.Context) {
 			queryType = "3"
 		}
 	}
+	// A browse caches each page; a keyword caches its candidate window, and
+	// every page of the keyword is cut from it.
 	cacheKey := workshopSearchCacheKey(queryType, query, page, pageSize)
+	toPage := workshopCachedBrowsePage
+	if query != "" {
+		cacheKey = workshopKeywordWindowCacheKey(queryType, query)
+		toPage = func(window []byte) ([]byte, error) {
+			return workshopKeywordPage(window, page, pageSize)
+		}
+	}
 	// Check the key before the cache, or a cached query would hide the
 	// missing-key notice that every uncached query shows.
 	if strings.TrimSpace(config.Load().SteamAPIKey) == "" {
-		respondWorkshopSearchFailure(c, cacheKey, errSteamAPIKeyMissing)
+		respondWorkshopSearchFailure(c, cacheKey, toPage, errSteamAPIKeyMissing)
 		return
 	}
 	if cached, ok := getWorkshopCache(cacheKey); ok {
-		log.Printf("Steam API 缓存命中: sortBy=%s, query=%s, page=%s", sortBy, query, page)
-		c.Header("X-Workshop-Cache", "hit")
-		c.Data(http.StatusOK, "application/json", cached)
-		return
-	}
-
-	log.Printf("Steam API 请求: sortBy=%s, query=%s, page=%s, pageSize=%s", sortBy, query, page, pageSize)
-	searchContext, cancelSearch := context.WithTimeout(c.Request.Context(), steamWorkshopSearchTTL)
-	defer cancelSearch()
-	result := steamWorkshopQueryResponse{}
-	if query != "" {
-		searchWindowSize := pageSizeInt * (pageInt + 4)
-		if searchWindowSize < 50 {
-			searchWindowSize = 50
-		}
-		if searchWindowSize > 500 {
-			searchWindowSize = 500
-		}
-
-		apiPageSize := 100
-		pagesNeeded := (searchWindowSize + apiPageSize - 1) / apiPageSize
-		if pagesNeeded < 1 {
-			pagesNeeded = 1
-		}
-
-		result.Response.PublishedFiles = make([]steamWorkshopQueryFile, 0, pagesNeeded*apiPageSize)
-		for apiPage := 1; apiPage <= pagesNeeded; apiPage++ {
-			pageResult, err := fetchSteamWorkshopQueryPage(searchContext, queryType, apiPage, apiPageSize, query)
-			if err != nil {
-				respondWorkshopSearchFailure(c, cacheKey, err)
-				return
-			}
-			if apiPage == 1 {
-				result.Response.Total = pageResult.Response.Total
-			}
-			result.Response.PublishedFiles = append(result.Response.PublishedFiles, pageResult.Response.PublishedFiles...)
-			if len(result.Response.PublishedFiles) >= searchWindowSize || len(pageResult.Response.PublishedFiles) < apiPageSize {
-				break
-			}
-		}
-	} else {
-		pageResult, err := fetchSteamWorkshopQueryPage(searchContext, queryType, pageInt, pageSizeInt, query)
-		if err != nil {
-			respondWorkshopSearchFailure(c, cacheKey, err)
+		if response, err := toPage(cached); err == nil {
+			log.Printf("Steam API 缓存命中: sortBy=%s, query=%s, page=%d", sortBy, query, page)
+			c.Header("X-Workshop-Cache", "hit")
+			c.Data(http.StatusOK, "application/json", response)
 			return
 		}
-		result = pageResult
 	}
-	items := make([]gin.H, 0, len(result.Response.PublishedFiles))
-	candidates := make([]workshopSearchCandidate, 0, len(result.Response.PublishedFiles))
-	for _, file := range result.Response.PublishedFiles {
-		tags := []string{}
-		for _, tag := range file.Tags {
-			tags = append(tags, tag.Tag)
-		}
-		modType, modTypeDisplay, modSideGuessed := classifyWorkshopModSide(file.KVTags, tags)
-		item := gin.H{
-			"publishedfileid":  file.PublishedFileID,
-			"title":            file.Title,
-			"description":      file.Description,
-			"file_size":        file.FileSize,
-			"preview_url":      file.PreviewURL,
-			"subscriptions":    file.Subscriptions,
-			"favorited":        file.Favorited,
-			"views":            file.Views,
-			"time_created":     file.TimeCreated,
-			"time_updated":     file.TimeUpdated,
-			"tags":             tags,
-			"mod_type":         modType,
-			"mod_type_display": modTypeDisplay,
-			// mod_type was inferred from topic tags, not declared by the mod.
-			"mod_side_guessed": modSideGuessed,
-		}
-		if file.VoteData.Score > 0 {
-			item["score"] = file.VoteData.Score
-			item["votes_up"] = file.VoteData.VotesUp
-			item["votes_down"] = file.VoteData.VotesDown
-		} else {
-			item["score"] = 0.95
-			item["votes_up"] = 0
-			item["votes_down"] = 0
-		}
-		if query != "" {
-			candidates = append(candidates, workshopSearchCandidate{
-				item:          item,
-				score:         scoreWorkshopSearchCandidate(file.Title, file.Description, tags, query),
-				subscriptions: file.Subscriptions,
-				views:         file.Views,
-				votesUp:       file.VoteData.VotesUp,
-				timeUpdated:   file.TimeUpdated,
-			})
-		} else {
-			items = append(items, item)
-		}
-	}
-	if query != "" {
-		sort.SliceStable(candidates, func(i, j int) bool {
-			if candidates[i].score != candidates[j].score {
-				return candidates[i].score > candidates[j].score
-			}
-			if candidates[i].subscriptions != candidates[j].subscriptions {
-				return candidates[i].subscriptions > candidates[j].subscriptions
-			}
-			if candidates[i].votesUp != candidates[j].votesUp {
-				return candidates[i].votesUp > candidates[j].votesUp
-			}
-			if candidates[i].views != candidates[j].views {
-				return candidates[i].views > candidates[j].views
-			}
-			return candidates[i].timeUpdated > candidates[j].timeUpdated
-		})
 
-		start := (pageInt - 1) * pageSizeInt
-		if start < len(candidates) {
-			end := start + pageSizeInt
-			if end > len(candidates) {
-				end = len(candidates)
-			}
-			for _, candidate := range candidates[start:end] {
-				items = append(items, candidate.item)
-			}
+	log.Printf("Steam API 请求: sortBy=%s, query=%s, page=%d, pageSize=%d", sortBy, query, page, pageSize)
+	searchContext, cancelSearch := context.WithTimeout(c.Request.Context(), steamWorkshopSearchTTL)
+	defer cancelSearch()
+	var responseData models.Response
+	if query != "" {
+		files, err := fetchWorkshopKeywordWindow(searchContext, queryType, query)
+		if err != nil {
+			respondWorkshopSearchFailure(c, cacheKey, toPage, err)
+			return
 		}
+		items := rankWorkshopKeywordWindow(files, query)
+		responseData = models.SuccessResponse(gin.H{
+			"total": len(items),
+			"items": items,
+		})
+	} else {
+		pageResult, err := fetchSteamWorkshopQueryPage(searchContext, queryType, page, pageSize, query)
+		if err != nil {
+			respondWorkshopSearchFailure(c, cacheKey, toPage, err)
+			return
+		}
+		responseData = workshopBrowsePage(pageResult, page, pageSize)
 	}
-	actualTotal := result.Response.Total
-	if query != "" && len(candidates) > 0 && actualTotal > len(candidates) {
-		actualTotal = len(candidates)
-	}
-	if len(items) == 0 && actualTotal > 0 {
-		actualTotal = (pageInt - 1) * pageSizeInt
-		log.Printf("第%d页无数据，限制总数为: %d", pageInt, actualTotal)
-	}
-	if actualTotal > 10000 {
-		actualTotal = 10000
-		log.Printf("总数超过10000，限制为: 10000")
-	}
-	responseData := models.SuccessResponse(gin.H{
-		"total": actualTotal,
-		"items": items,
-	})
 	if err := searchContext.Err(); err != nil {
-		respondWorkshopSearchFailure(c, cacheKey, classifySteamWorkshopRequestError(err))
+		respondWorkshopSearchFailure(c, cacheKey, toPage, classifySteamWorkshopRequestError(err))
 		return
 	}
-	c.Header("X-Workshop-Cache", "miss")
-	// 缓存响应
-	if jsonBytes, err := json.Marshal(responseData); err == nil {
-		setWorkshopCache(cacheKey, jsonBytes)
+	cached, err := json.Marshal(responseData)
+	var response []byte
+	if err == nil {
+		response, err = toPage(cached)
 	}
-	c.JSON(http.StatusOK, responseData)
+	if err != nil {
+		respondWorkshopSearchFailure(c, cacheKey, toPage, fmt.Errorf("Steam Workshop 返回数据格式无效"))
+		return
+	}
+	setWorkshopCache(cacheKey, cached)
+	c.Header("X-Workshop-Cache", "miss")
+	c.Data(http.StatusOK, "application/json", response)
 }
 
-func respondWorkshopSearchFailure(c *gin.Context, cacheKey string, requestErr error) {
+// respondWorkshopSearchFailure answers a search that Steam did not serve. A
+// transient failure (timeout, network error, rate limit, 5xx) falls back to
+// the entry under cacheKey for up to workshopStaleTTL: toPage turns it into
+// the requested page, which is flagged stale with its cachedAt.
+func respondWorkshopSearchFailure(c *gin.Context, cacheKey string, toPage func([]byte) ([]byte, error), requestErr error) {
 	if errors.Is(c.Request.Context().Err(), context.Canceled) {
 		return
 	}
-	// A missing or rejected key is a configuration error, not an outage: stale
-	// cache (possibly left over from older releases with a built-in key) would
-	// hide it, so always report it with its stable code.
-	if code := steamWorkshopAPIKeyErrorCode(requestErr); code != "" {
+	// A missing or rejected key, or a request Steam refuses, is a
+	// configuration error, not an outage: stale cache (possibly left over from
+	// older releases with a built-in key) would hide it, so always report it
+	// with its stable code.
+	if code := workshopSearchFailureCode(requestErr); code != "" {
+		message := requestErr.Error()
+		if code == workshopErrorCodeRequestRejected {
+			message = "Steam Workshop 查询失败: " + message
+		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"success": false,
 			"code":    code,
-			"error":   requestErr.Error(),
+			"error":   message,
 		})
 		return
 	}
 	if cached, cachedAt, ok := getWorkshopStaleCache(cacheKey); ok {
-		var payload map[string]interface{}
-		if err := json.Unmarshal(cached, &payload); err == nil {
-			if data, ok := payload["data"].(map[string]interface{}); ok {
-				data["stale"] = true
-				data["warning"] = "Steam Workshop 当前不可用，已显示缓存结果。"
-				data["cachedAt"] = cachedAt.Format(time.RFC3339)
-				if response, err := json.Marshal(payload); err == nil {
-					c.Header("X-Workshop-Cache", "stale")
-					c.Data(http.StatusOK, "application/json", response)
-					return
-				}
+		if response, err := toPage(cached); err == nil {
+			if response, err = markWorkshopSearchStale(response, cachedAt); err == nil {
+				c.Header("X-Workshop-Cache", "stale")
+				c.Data(http.StatusOK, "application/json", response)
+				return
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package services
 import (
 	"bufio"
 	"database/sql"
+	"io"
 	"log"
 	"os"
 	"regexp"
@@ -23,7 +24,7 @@ type LogMonitor struct {
 	statsStorage          storage.PlayerStatsStorage
 	dailyStatsStorage     storage.PlayerDailyStatsStorage
 	playerNameToID        map[string]int
-	pendingPlayerIPs      map[int][]string
+	pendingPlayerIPs      map[int][]pendingPlayerConnection
 	activeRooms           map[int]bool
 	mu                    sync.RWMutex
 	lastReadPos           map[string]int64
@@ -35,7 +36,42 @@ type LogMonitor struct {
 	roomRuntimeActive     func(*models.Room) bool
 	roomRuntimeGeneration func(*models.Room) uint64
 	roomRuntimeLogStart   func(*models.Room) (int64, bool)
+	// roomRuntimeLineArrivals returns when each line of the room log (keyed
+	// by the offset just past it) reached the panel, or nil when unknown.
+	roomRuntimeLineArrivals func(*models.Room) func(endOffset int64) (time.Time, bool)
+	// roomTShockJoinAnnouncements reports what a TShock room adds to its join
+	// lines. It reads the room's TShock config and is only asked when a line
+	// depends on it.
+	roomTShockJoinAnnouncements func(roomID int) tshockJoinAnnouncements
+	// lastJoinLine is the join line each room printed last, kept while only
+	// connection lines follow it; see applyTShockAddressLine.
+	lastJoinLine map[int]roomJoinLine
 }
+
+// roomJoinLine is a join line without an address and the address of the
+// pending connection it was given.
+type roomJoinLine struct {
+	playerName string
+	ipAddress  string
+}
+
+// pendingPlayerConnection is a socket the server announced with
+// "正在连接" / "is connecting" that has not produced a join line yet. Join
+// lines without an address take the oldest one.
+type pendingPlayerConnection struct {
+	endpoint string
+	ip       string
+	seenAt   time.Time
+}
+
+// A connection normally joins within seconds; entering a server or account
+// password can take a minute or two. Servers before Terraria 1.4.6 print no
+// line when a socket closes before joining, so stale entries (port scanners,
+// failed or abandoned attempts) are bounded by age and count instead.
+const (
+	pendingPlayerConnectionMaxAge = 3 * time.Minute
+	pendingPlayerConnectionLimit  = 32
+)
 
 var statLogMonitorFile = os.Stat
 
@@ -60,16 +96,45 @@ var (
 	// tModLoader print "<Name> text", TShock prints "[prefix]Name[suffix]: text".
 	// A join/leave sentence inside chat text must never be treated as an event.
 	logChatLineRegexp = regexp.MustCompile(`^<[^>]+>|:\s`)
-	// "127.0.0.1:4124正在连接……" precedes Chinese join lines without an address.
-	playerConnectingRegexp = regexp.MustCompile(`([0-9]{1,3}(?:\.[0-9]{1,3}){3}):(\d+)正在连接`)
-	playerJoinRegexp       = regexp.MustCompile(`(?i)^(?:Player\s+)?(.+?)(?:\s*\(([0-9A-Fa-f:.]+):\d+\))?\s+has joined\b`)
-	playerLeaveRegexp      = regexp.MustCompile(`(?i)^(?:Player\s+)?(.+?)\s+has left\b`)
-	// TShock's Chinese localization uses "加入了服务器" / "离开了游戏"
-	// and may include the unauthenticated account marker "(N/A)". Keep the
-	// older concise "已加入" / "已离开" forms for existing servers.
-	chinesePlayerJoinRegexp  = regexp.MustCompile(`^(.+?)(?:\s*\([^)]*\))?\s*(?:已加入|加入了服务器)。?$`)
-	chinesePlayerLeaveRegexp = regexp.MustCompile(`^(.+?)(?:\s*\([^)]*\))?\s*(?:已离开|离开了游戏)。?$`)
+
+	// The patterns below follow the console strings of the servers the panel
+	// runs. Player names are free text: they may contain spaces, brackets and
+	// parentheses ("x(1)", "(a)b", "名字(测试)"), so a name is always everything
+	// in front of the fixed sentence and nothing is cut from its end unless
+	// the format itself puts something there.
+	//
+	// Terraria (vanilla, tModLoader and the server under TShock) announces each
+	// accepted socket with Net.ClientConnecting, "{0} is connecting..." /
+	// "{0}正在连接……", and since 1.4.6 a closed one with
+	// Net.ClientLostConnection, "{0} lost connection..." / "{0}断开了连接……".
+	// {0} is the remote endpoint, "203.0.113.9:5000" for TCP clients.
+	playerConnectionRegexp = regexp.MustCompile(`^(\S+?)\s*(is connecting|lost connection|正在连接|断开了连接)(?:\.\.\.|…+)?$`)
+	ipv4EndpointRegexp     = regexp.MustCompile(`^(\d{1,3}(?:\.\d{1,3}){3}):\d+$`)
+	// Terraria LegacyMultiplayer.19/20: "{0} has joined." / "{0} has left."
+	// (zh-Hans "{0}已加入。" / "{0}已离开。"). TShock replaces the join with
+	// its own "{0} has joined." ("{0}进入了游戏。"), with GeoIP enabled
+	// "{0} ({1}) has joined." ("{0}({1})加入了服务器。") where {1} is the
+	// country, and with DisplayIPToAdmins adds "{0} has joined. IP: {1}"
+	// ("{0}进入了游戏，IP：{1}。"). Its leave is "{0} has left."
+	// ("{0}离开了游戏。"). The sentences are anchored at the end so that
+	// "{0} has joined the red team." is not a join.
+	//
+	// No server prints "Name (203.0.113.9:5000) has joined.", which earlier
+	// panel versions split into a name and an address. Room logs are recreated
+	// at every start, so no such old line is read again, and the split let a
+	// player named "Bob (::1:0)" join as Bob with an address of their choice.
+	// Such a line is the join of the whole name, like every other join.
+	playerJoinRegexp = regexp.MustCompile(`(?i)^(.+) has joined\.?$`)
+	// Groups: the text in front of the address, the name, the address.
+	playerJoinWithIPRegexp   = regexp.MustCompile(`(?i)^((.+) has joined\. IP): ([0-9A-Fa-f:.]+)$`)
+	playerLeaveRegexp        = regexp.MustCompile(`(?i)^(.+) has left\.?$`)
+	chinesePlayerJoinRegexp  = regexp.MustCompile(`^(.+)(已加入|进入了游戏|加入了服务器)。?$`)
+	chineseJoinWithIPRegexp  = regexp.MustCompile(`^((.+)进入了游戏，IP)：([0-9A-Fa-f:.]+)。?$`)
+	chinesePlayerLeaveRegexp = regexp.MustCompile(`^(.+)(?:已离开|离开了游戏)。?$`)
 )
+
+// TShock's GeoIP join puts the country in parentheses after the name.
+const chineseGeoIPJoinSuffix = "加入了服务器"
 
 func NewLogMonitor(
 	db *sql.DB,
@@ -85,7 +150,7 @@ func NewLogMonitor(
 		statsStorage:       statsStorage,
 		dailyStatsStorage:  dailyStatsStorage,
 		playerNameToID:     make(map[string]int),
-		pendingPlayerIPs:   make(map[int][]string),
+		pendingPlayerIPs:   make(map[int][]pendingPlayerConnection),
 		activeRooms:        make(map[int]bool),
 		lastReadPos:        make(map[string]int64),
 		lastReadGeneration: make(map[int]uint64),
@@ -108,6 +173,15 @@ func NewLogMonitor(
 			}
 			return process.LogStartOffset()
 		},
+		roomRuntimeLineArrivals: func(room *models.Room) func(int64) (time.Time, bool) {
+			process, exists := utils.GetProcess(roomIDForLogMonitorRuntime(room))
+			if !exists || !roomRuntimeProcessIdentityMatches(room, process) {
+				return nil
+			}
+			return process.LogLineArrival
+		},
+		roomTShockJoinAnnouncements: readRoomTShockJoinAnnouncements,
+		lastJoinLine:                make(map[int]roomJoinLine),
 	}
 }
 
@@ -260,6 +334,7 @@ func (m *LogMonitor) processRoomLog(room *models.Room) {
 			}
 			m.mu.Lock()
 			delete(m.pendingPlayerIPs, roomID)
+			delete(m.lastJoinLine, roomID)
 			m.mu.Unlock()
 		}
 		m.positionMutex.Lock()
@@ -287,16 +362,41 @@ func (m *LogMonitor) processRoomLog(room *models.Room) {
 	if lastPos > 0 {
 		file.Seek(lastPos, 0)
 	}
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := scanner.Text()
-		m.parseRoomLine(line, roomID, currentRoom.ServerType)
+	// Read only up to the size observed above and only whole lines. Lines
+	// appended after the stat are read by the next poll instead of twice, and
+	// a line the server is still writing is not split into two halves that
+	// both fail to parse.
+	var lineArrival func(int64) (time.Time, bool)
+	if m.roomRuntimeLineArrivals != nil {
+		lineArrival = m.roomRuntimeLineArrivals(currentRoom)
 	}
-	if err := scanner.Err(); err != nil {
-		log.Printf("Error reading log file %s: %v", logFile, err)
+	readPos := lastPos
+	reader := bufio.NewReader(io.LimitReader(file, currentSize-lastPos))
+	for {
+		rawLine, readErr := reader.ReadString('\n')
+		if !strings.HasSuffix(rawLine, "\n") {
+			if readErr != nil && readErr != io.EOF {
+				log.Printf("Error reading log file %s: %v", logFile, readErr)
+			}
+			break
+		}
+		readPos += int64(len(rawLine))
+		// The monitor polls, so a line can be read seconds (or, behind a
+		// room lifecycle lock, minutes) after the server printed it. Date
+		// the event by the time the panel received the line.
+		arrivedAt := time.Now()
+		if lineArrival != nil {
+			if receivedAt, known := lineArrival(readPos); known {
+				arrivedAt = receivedAt
+			}
+		}
+		m.parseRoomLineAt(strings.TrimRight(rawLine, "\r\n"), roomID, currentRoom.ServerType, arrivedAt)
+		if readErr != nil {
+			break
+		}
 	}
 	m.positionMutex.Lock()
-	m.lastReadPos[logFile] = currentSize
+	m.lastReadPos[logFile] = readPos
 	m.positionMutex.Unlock()
 }
 
@@ -311,6 +411,7 @@ func (m *LogMonitor) clearRoomReadState(roomID int) {
 	m.positionMutex.Unlock()
 	m.mu.Lock()
 	delete(m.pendingPlayerIPs, roomID)
+	delete(m.lastJoinLine, roomID)
 	m.mu.Unlock()
 }
 
@@ -319,40 +420,99 @@ type logMonitorEventKind int
 const (
 	logMonitorEventNone logMonitorEventKind = iota
 	logMonitorEventConnecting
+	logMonitorEventDisconnected
 	logMonitorEventJoin
 	logMonitorEventLeave
 )
 
 // logMonitorEvent is the room-independent interpretation of one console line.
 // pendingIP marks join formats that carry no address; their IP comes from the
-// preceding "正在连接" line of the same room.
+// preceding "正在连接" / "is connecting" line of the same room. endpoint is the
+// remote address of a connection line.
 type logMonitorEvent struct {
 	kind       logMonitorEventKind
 	playerName string
 	ipAddress  string
+	endpoint   string
 	pendingIP  bool
+	// nameWithoutCountry is set for a TShock English join whose name ends
+	// with " (Country)". With GeoIP on, TShock added that country and the
+	// player is nameWithoutCountry; otherwise it is part of the name.
+	nameWithoutCountry string
+	// addressLine marks TShock's DisplayIPToAdmins line, and lineHead is its
+	// text in front of the address; see applyTShockAddressLine.
+	addressLine bool
+	lineHead    string
+}
+
+// joinName is the player a join line names, given what the room's TShock
+// adds to its join lines.
+func (event logMonitorEvent) joinName(announcements tshockJoinAnnouncements) string {
+	if event.nameWithoutCountry != "" && announcements.country {
+		return event.nameWithoutCountry
+	}
+	return event.playerName
 }
 
 func parseLogMonitorEvent(line, serverType string) logMonitorEvent {
 	normalizedLine := normalizeLogMonitorLineForServer(line, serverType)
-	if normalizedLine == "" || logChatLineRegexp.MatchString(normalizedLine) {
+	if normalizedLine == "" {
+		return logMonitorEvent{}
+	}
+	tshock := logMonitorServerIsTShock(serverType)
+	// Only TShock prints "Name has joined. IP: 203.0.113.9". It contains ": "
+	// by format, so the chat rule is applied to the text in front of the
+	// address: TShock chat is "Name: text", and a chat line that quotes this
+	// sentence, even one whose text starts with "has joined.", keeps "Name: "
+	// in front of it. A player named "Name has joined. IP" can still type the
+	// whole line; applyTShockAddressLine decides whether it is real.
+	if tshock {
+		if matches := playerJoinWithIPRegexp.FindStringSubmatch(normalizedLine); matches != nil {
+			if logChatLineRegexp.MatchString(matches[1]) {
+				return logMonitorEvent{}
+			}
+			return newTShockAddressLineEvent(matches[1], matches[2], matches[3])
+		}
+	}
+	if logChatLineRegexp.MatchString(normalizedLine) {
 		return logMonitorEvent{}
 	}
 
-	if matches := playerConnectingRegexp.FindStringSubmatch(normalizedLine); matches != nil {
-		return logMonitorEvent{kind: logMonitorEventConnecting, ipAddress: matches[1]}
+	if matches := playerConnectionRegexp.FindStringSubmatch(normalizedLine); matches != nil {
+		event := logMonitorEvent{kind: logMonitorEventConnecting, endpoint: matches[1]}
+		if matches[2] == "lost connection" || matches[2] == "断开了连接" {
+			event.kind = logMonitorEventDisconnected
+		}
+		if address := ipv4EndpointRegexp.FindStringSubmatch(matches[1]); address != nil {
+			event.ipAddress = address[1]
+		}
+		return event
+	}
+
+	if tshock {
+		if matches := chineseJoinWithIPRegexp.FindStringSubmatch(normalizedLine); matches != nil {
+			return newTShockAddressLineEvent(matches[1], matches[2], matches[3])
+		}
 	}
 
 	if matches := playerJoinRegexp.FindStringSubmatch(normalizedLine); matches != nil {
-		ipAddress := ""
-		if len(matches) > 2 {
-			ipAddress = strings.TrimSpace(matches[2])
+		event := newLogMonitorPlayerEvent(logMonitorEventJoin, matches[1], "", true)
+		if tshock && event.kind == logMonitorEventJoin {
+			event.nameWithoutCountry = tshockEnglishNameWithoutCountry(event.playerName)
 		}
-		return newLogMonitorPlayerEvent(logMonitorEventJoin, matches[1], ipAddress, false)
+		return event
 	}
 
 	if matches := chinesePlayerJoinRegexp.FindStringSubmatch(normalizedLine); matches != nil {
-		return newLogMonitorPlayerEvent(logMonitorEventJoin, matches[1], "", true)
+		playerName := matches[1]
+		if matches[2] == chineseGeoIPJoinSuffix {
+			// This sentence only exists as TShock's GeoIP join, so the final
+			// parenthesized group is always the country, never the name.
+			if name, _, ok := splitTrailingParenthesizedGroup(playerName); ok {
+				playerName = name
+			}
+		}
+		return newLogMonitorPlayerEvent(logMonitorEventJoin, playerName, "", true)
 	}
 
 	if matches := playerLeaveRegexp.FindStringSubmatch(normalizedLine); matches != nil {
@@ -365,6 +525,47 @@ func parseLogMonitorEvent(line, serverType string) logMonitorEvent {
 	return logMonitorEvent{}
 }
 
+// tshockEnglishNameWithoutCountry returns the name in front of a trailing
+// " (Country)", or "" when the name does not end with one. TShock's GeoIP
+// join "{0} ({1}) has joined." is otherwise the same sentence as its plain
+// join, so the caller removes the country only when the room has GeoIP on;
+// a player really named "Bob (China)" keeps the whole name everywhere else.
+// Only a value TShock can print there counts, so "Bob (AFK)" is never cut.
+func tshockEnglishNameWithoutCountry(playerName string) string {
+	name, country, ok := splitTrailingParenthesizedGroup(playerName)
+	if !ok || !strings.HasSuffix(name, " ") || !isTShockGeoIPCountry(country) {
+		return ""
+	}
+	return strings.TrimSpace(name)
+}
+
+// splitTrailingParenthesizedGroup splits "name(group)" at the parenthesis
+// that opens the final group, so a country such as "Holy See (Vatican City
+// State)" stays whole while "x(1)(N/A)" yields "x(1)". The parentheses are
+// ASCII and never part of a multi-byte UTF-8 sequence.
+func splitTrailingParenthesizedGroup(value string) (head, group string, ok bool) {
+	if !strings.HasSuffix(value, ")") {
+		return "", "", false
+	}
+	depth := 0
+	for index := len(value) - 1; index >= 0; index-- {
+		switch value[index] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				return value[:index], value[index+1 : len(value)-1], true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func logMonitorServerIsTShock(serverType string) bool {
+	return strings.EqualFold(strings.TrimSpace(serverType), "tshock")
+}
+
 func newLogMonitorPlayerEvent(kind logMonitorEventKind, rawName, ipAddress string, pendingIP bool) logMonitorEvent {
 	playerName := strings.TrimSpace(rawName)
 	if playerName == "" {
@@ -373,24 +574,191 @@ func newLogMonitorPlayerEvent(kind logMonitorEventKind, rawName, ipAddress strin
 	return logMonitorEvent{kind: kind, playerName: playerName, ipAddress: ipAddress, pendingIP: pendingIP}
 }
 
+func newTShockAddressLineEvent(lineHead, rawName, ipAddress string) logMonitorEvent {
+	event := newLogMonitorPlayerEvent(logMonitorEventJoin, rawName, ipAddress, false)
+	if event.kind == logMonitorEventJoin {
+		event.addressLine = true
+		event.lineHead = lineHead
+	}
+	return event
+}
+
 func (m *LogMonitor) parseLine(line string, roomID int) {
 	m.parseRoomLine(line, roomID, "")
 }
 
 func (m *LogMonitor) parseRoomLine(line string, roomID int, serverType string) {
+	m.parseRoomLineAt(line, roomID, serverType, time.Now())
+}
+
+// parseRoomLineAt applies one room log line that reached the panel at
+// arrivedAt. Join and leave times come from arrivedAt, not from when the
+// line happens to be parsed.
+func (m *LogMonitor) parseRoomLineAt(line string, roomID int, serverType string, arrivedAt time.Time) {
 	event := parseLogMonitorEvent(line, serverType)
+	previousJoin := m.takeLastJoinLine(roomID, event.kind)
 	switch event.kind {
 	case logMonitorEventConnecting:
-		m.enqueuePendingPlayerIP(roomID, event.ipAddress)
+		m.enqueuePendingConnection(roomID, event.endpoint, event.ipAddress, arrivedAt)
+	case logMonitorEventDisconnected:
+		m.dropPendingConnection(roomID, arrivedAt, func(pending pendingPlayerConnection) bool {
+			return pending.endpoint == event.endpoint
+		})
 	case logMonitorEventJoin:
+		if event.addressLine {
+			m.applyTShockAddressLine(event, roomID, arrivedAt, previousJoin)
+			return
+		}
+		playerName := event.playerName
+		if event.nameWithoutCountry != "" {
+			playerName = event.joinName(m.tshockJoinAnnouncementsOf(roomID))
+		}
 		ipAddress := event.ipAddress
 		if event.pendingIP {
-			ipAddress = m.dequeuePendingPlayerIP(roomID)
+			ipAddress = m.dequeuePendingPlayerIP(roomID, arrivedAt)
 		}
-		m.handlePlayerJoin(event.playerName, ipAddress, roomID)
+		m.handlePlayerJoinAt(playerName, ipAddress, roomID, arrivedAt)
+		if event.pendingIP {
+			m.rememberLastJoinLine(roomID, roomJoinLine{playerName: playerName, ipAddress: ipAddress})
+		}
 	case logMonitorEventLeave:
-		m.handlePlayerLeave(event.playerName, roomID)
+		m.handlePlayerLeaveAt(event.playerName, roomID, arrivedAt)
 	}
+}
+
+// takeLastJoinLine returns the join line the room printed before this line,
+// ignoring connection lines, and forgets it unless this is a connection line.
+// The server announces sockets from its listener thread, so those lines can
+// come between the two lines of one greeting; nothing a player does can (see
+// applyTShockAddressLine). Any other line breaks the pair, which only costs
+// the address line.
+func (m *LogMonitor) takeLastJoinLine(roomID int, kind logMonitorEventKind) roomJoinLine {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	previous := m.lastJoinLine[roomID]
+	if kind != logMonitorEventConnecting && kind != logMonitorEventDisconnected {
+		delete(m.lastJoinLine, roomID)
+	}
+	return previous
+}
+
+func (m *LogMonitor) rememberLastJoinLine(roomID int, join roomJoinLine) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastJoinLine == nil {
+		m.lastJoinLine = make(map[int]roomJoinLine)
+	}
+	m.lastJoinLine[roomID] = join
+}
+
+func (m *LogMonitor) tshockJoinAnnouncementsOf(roomID int) tshockJoinAnnouncements {
+	if m.roomTShockJoinAnnouncements == nil {
+		return tshockJoinAnnouncements{}
+	}
+	return m.roomTShockJoinAnnouncements(roomID)
+}
+
+// applyTShockAddressLine handles TShock's DisplayIPToAdmins line, "{0} has
+// joined. IP: {1}" ("{0}进入了游戏，IP：{1}。"). TShock.OnGreetPlayer prints it
+// only with DisplayIPToAdmins on, right after the join broadcast and in the
+// same call on the server's main thread, where chat is handled too: a line
+// directly after the same player's join line is that join's address.
+//
+// Anything else is either a silent join (a plugin set SilentJoinInProgress,
+// so no broadcast came first) or chat: TShock prints chat as
+// "{prefix}{name}{suffix}: {text}", so a player named "Bob has joined. IP"
+// who types an address prints exactly this line. It is taken as a silent
+// join only when no player in the room could have typed it and a pending
+// connection from that address is waiting.
+func (m *LogMonitor) applyTShockAddressLine(event logMonitorEvent, roomID int, arrivedAt time.Time, previousJoin roomJoinLine) {
+	if !m.tshockJoinAnnouncementsOf(roomID).address {
+		return
+	}
+	if previousJoin.playerName != "" && previousJoin.playerName == event.playerName {
+		m.correctJoinAddress(previousJoin, event.ipAddress, roomID, arrivedAt)
+		return
+	}
+	if m.roomPlayerIsOnline(roomID, event.playerName) || m.roomPlayerCouldHaveTyped(roomID, event.lineHead) {
+		return
+	}
+	if !m.dropPendingConnection(roomID, arrivedAt, func(pending pendingPlayerConnection) bool {
+		return pending.ip == event.ipAddress
+	}) {
+		return
+	}
+	m.handlePlayerJoinAt(event.playerName, event.ipAddress, roomID, arrivedAt)
+}
+
+// correctJoinAddress records the address TShock printed for the join line
+// just before it. That join took the oldest pending connection, which can be
+// a socket that closed without a line; then the player's own connection is
+// still pending and must not go to the next player.
+func (m *LogMonitor) correctJoinAddress(join roomJoinLine, ipAddress string, roomID int, at time.Time) {
+	if join.ipAddress == ipAddress {
+		return
+	}
+	m.dropPendingConnection(roomID, at, func(pending pendingPlayerConnection) bool {
+		return pending.ip == ipAddress
+	})
+	playerID := m.getPlayerID(join.playerName)
+	if playerID == 0 {
+		return
+	}
+	if _, err := m.db.Exec(
+		`UPDATE player_sessions SET ip_address = ? WHERE player_id = ? AND room_id = ? AND leave_time IS NULL`,
+		ipAddress, playerID, roomID,
+	); err != nil {
+		log.Printf("Failed to update session address: %v", err)
+	}
+	m.updatePlayerConnection(playerID, roomID, ipAddress, "online")
+}
+
+// roomPlayerIsOnline reports whether the player has an open session in the
+// room. It answers true when that cannot be checked.
+func (m *LogMonitor) roomPlayerIsOnline(roomID int, playerName string) bool {
+	playerID := m.getPlayerID(playerName)
+	if playerID == 0 {
+		return false
+	}
+	activeSession, err := m.sessionStorage.GetActiveSession(playerID, roomID)
+	if err != nil {
+		log.Printf("Failed to check active session: %v", err)
+		return true
+	}
+	return activeSession != nil
+}
+
+// roomPlayerCouldHaveTyped reports whether a player with an open session in
+// the room has a name inside lineHead, the part of an address line where a
+// chat line has the speaker's prefix, name and suffix. A chatting player's
+// own join line was recorded, so their name is known. It answers true when
+// that cannot be checked.
+func (m *LogMonitor) roomPlayerCouldHaveTyped(roomID int, lineHead string) bool {
+	rows, err := m.db.Query(`
+		SELECT DISTINCT p.name FROM player_sessions s
+		JOIN players p ON p.id = s.player_id
+		WHERE s.room_id = ? AND s.leave_time IS NULL
+	`, roomID)
+	if err != nil {
+		log.Printf("Failed to read online players: %v", err)
+		return true
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			log.Printf("Failed to read online player: %v", err)
+			return true
+		}
+		if name != "" && strings.Contains(lineHead, name) {
+			return true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("Failed to read online players: %v", err)
+		return true
+	}
+	return false
 }
 
 func normalizeLogMonitorLine(line string) string {
@@ -430,37 +798,89 @@ func stripLogMonitorPrefixes(line string, prefix *regexp.Regexp) string {
 	}
 }
 
-func (m *LogMonitor) enqueuePendingPlayerIP(roomID int, ipAddress string) {
-	ipAddress = strings.TrimSpace(ipAddress)
-	if ipAddress == "" {
-		return
-	}
-
+func (m *LogMonitor) enqueuePendingConnection(roomID int, endpoint, ipAddress string, seenAt time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pendingPlayerIPs[roomID] = append(m.pendingPlayerIPs[roomID], ipAddress)
+	pending := prunePendingPlayerConnections(m.pendingPlayerIPs[roomID], seenAt)
+	// A TCP endpoint is unique while it is connected, so an older entry with
+	// the same endpoint is a socket that closed without a "lost connection"
+	// line.
+	pending = removePendingPlayerConnection(pending, func(entry pendingPlayerConnection) bool {
+		return entry.endpoint == endpoint
+	})
+	pending = append(pending, pendingPlayerConnection{
+		endpoint: endpoint,
+		ip:       strings.TrimSpace(ipAddress),
+		seenAt:   seenAt,
+	})
+	if len(pending) > pendingPlayerConnectionLimit {
+		pending = append([]pendingPlayerConnection(nil), pending[len(pending)-pendingPlayerConnectionLimit:]...)
+	}
+	m.storePendingPlayerConnections(roomID, pending)
 }
 
-func (m *LogMonitor) dequeuePendingPlayerIP(roomID int) string {
+// dequeuePendingPlayerIP hands the oldest still-plausible pending connection
+// to a join line that carries no address.
+func (m *LogMonitor) dequeuePendingPlayerIP(roomID int, joinedAt time.Time) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	pending := m.pendingPlayerIPs[roomID]
+	pending := prunePendingPlayerConnections(m.pendingPlayerIPs[roomID], joinedAt)
 	if len(pending) == 0 {
+		m.storePendingPlayerConnections(roomID, nil)
 		return ""
 	}
-
-	ipAddress := pending[0]
-	if len(pending) == 1 {
-		delete(m.pendingPlayerIPs, roomID)
-	} else {
-		m.pendingPlayerIPs[roomID] = pending[1:]
-	}
-
+	ipAddress := pending[0].ip
+	m.storePendingPlayerConnections(roomID, pending[1:])
 	return ipAddress
 }
+
+// dropPendingConnection removes the oldest pending connection that matches,
+// for a socket that closed or joined without taking its entry, and reports
+// whether there was one.
+func (m *LogMonitor) dropPendingConnection(roomID int, at time.Time, matches func(pendingPlayerConnection) bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pending := prunePendingPlayerConnections(m.pendingPlayerIPs[roomID], at)
+	kept := removePendingPlayerConnection(pending, matches)
+	m.storePendingPlayerConnections(roomID, kept)
+	return len(kept) != len(pending)
+}
+
+// storePendingPlayerConnections must be called with m.mu held.
+func (m *LogMonitor) storePendingPlayerConnections(roomID int, pending []pendingPlayerConnection) {
+	if len(pending) == 0 {
+		delete(m.pendingPlayerIPs, roomID)
+		return
+	}
+	m.pendingPlayerIPs[roomID] = pending
+}
+
+func prunePendingPlayerConnections(pending []pendingPlayerConnection, at time.Time) []pendingPlayerConnection {
+	for len(pending) > 0 && at.Sub(pending[0].seenAt) > pendingPlayerConnectionMaxAge {
+		pending = pending[1:]
+	}
+	return pending
+}
+
+func removePendingPlayerConnection(pending []pendingPlayerConnection, matches func(pendingPlayerConnection) bool) []pendingPlayerConnection {
+	for index, entry := range pending {
+		if matches(entry) {
+			kept := make([]pendingPlayerConnection, 0, len(pending)-1)
+			kept = append(kept, pending[:index]...)
+			return append(kept, pending[index+1:]...)
+		}
+	}
+	return pending
+}
+
 func (m *LogMonitor) handlePlayerJoin(playerName, ipAddress string, roomID int) {
-	playerID := m.getOrCreatePlayerID(playerName, ipAddress, roomID)
+	m.handlePlayerJoinAt(playerName, ipAddress, roomID, time.Now())
+}
+
+// handlePlayerJoinAt records a join that happened at joinedAt. A repeated
+// join line of a player who is already in the room keeps that session.
+func (m *LogMonitor) handlePlayerJoinAt(playerName, ipAddress string, roomID int, joinedAt time.Time) {
+	playerID := m.getOrCreatePlayerIDAt(playerName, ipAddress, roomID, joinedAt)
 	if playerID == 0 {
 		return
 	}
@@ -476,18 +896,19 @@ func (m *LogMonitor) handlePlayerJoin(playerName, ipAddress string, roomID int) 
 	session := &models.PlayerSession{
 		PlayerID:  playerID,
 		RoomID:    roomID,
-		JoinTime:  time.Now(),
+		JoinTime:  joinedAt,
 		IPAddress: ipAddress,
 	}
 	if err := m.sessionStorage.Create(session); err != nil {
 		log.Printf("Failed to create session: %v", err)
 		return
 	}
-	m.updatePlayerStatsOnJoin(playerID)
+	m.updatePlayerStatsOnJoin(playerID, joinedAt)
 	m.updatePlayerConnection(playerID, roomID, ipAddress, "online")
 	log.Printf("Player %s joined room %d", playerName, roomID)
 }
-func (m *LogMonitor) handlePlayerLeave(playerName string, roomID int) {
+
+func (m *LogMonitor) handlePlayerLeaveAt(playerName string, roomID int, leftAt time.Time) {
 	playerID := m.getPlayerID(playerName)
 	if playerID == 0 {
 		return
@@ -500,7 +921,10 @@ func (m *LogMonitor) handlePlayerLeave(playerName string, roomID int) {
 	if activeSession == nil {
 		return
 	}
-	leaveTime := time.Now()
+	leaveTime := leftAt
+	if leaveTime.Before(activeSession.JoinTime) {
+		leaveTime = activeSession.JoinTime
+	}
 	duration := int(leaveTime.Sub(activeSession.JoinTime).Seconds())
 	claimed := true
 	if closer, ok := m.sessionStorage.(storage.ActivePlayerSessionCloser); ok {
@@ -523,11 +947,15 @@ func (m *LogMonitor) handlePlayerLeave(playerName string, roomID int) {
 		// Room shutdown or another duplicate leave already closed the session.
 		return
 	}
-	m.updatePlayerStatsOnLeave(playerID, duration)
+	m.updatePlayerStatsOnLeave(playerID, duration, leaveTime)
 	m.updatePlayerPresenceAfterLeave(playerID, roomID)
 	log.Printf("Player %s left room %d (duration: %d seconds)", playerName, roomID, duration)
 }
 func (m *LogMonitor) getOrCreatePlayerID(playerName, ipAddress string, roomID int) int {
+	return m.getOrCreatePlayerIDAt(playerName, ipAddress, roomID, time.Now())
+}
+
+func (m *LogMonitor) getOrCreatePlayerIDAt(playerName, ipAddress string, roomID int, seenAt time.Time) int {
 	m.mu.RLock()
 	if id, exists := m.playerNameToID[playerName]; exists {
 		m.mu.RUnlock()
@@ -560,7 +988,7 @@ func (m *LogMonitor) getOrCreatePlayerID(playerName, ipAddress string, roomID in
 	m.mu.Unlock()
 	stats := &models.PlayerStats{
 		PlayerID:  id,
-		FirstSeen: time.Now(),
+		FirstSeen: seenAt,
 	}
 	m.statsStorage.Create(stats)
 	return id
@@ -583,15 +1011,13 @@ func (m *LogMonitor) getPlayerID(playerName string) int {
 	m.mu.Unlock()
 	return id
 }
-func (m *LogMonitor) updatePlayerStatsOnJoin(playerID int) {
-	now := time.Now()
+func (m *LogMonitor) updatePlayerStatsOnJoin(playerID int, joinedAt time.Time) {
 	m.statsStorage.IncrementLoginCount(playerID)
-	m.statsStorage.UpdateLastLogin(playerID, now)
+	m.statsStorage.UpdateLastLogin(playerID, joinedAt)
 }
-func (m *LogMonitor) updatePlayerStatsOnLeave(playerID int, duration int) {
-	now := time.Now()
+func (m *LogMonitor) updatePlayerStatsOnLeave(playerID int, duration int, leftAt time.Time) {
 	m.statsStorage.IncrementPlayTime(playerID, duration)
-	m.statsStorage.UpdateLastLogout(playerID, now)
+	m.statsStorage.UpdateLastLogout(playerID, leftAt)
 }
 func (m *LogMonitor) updatePlayerStatus(playerID, roomID int, status string) {
 	query := `UPDATE players SET status = ?, room_id = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?`

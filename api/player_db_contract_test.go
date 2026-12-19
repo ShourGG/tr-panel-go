@@ -24,20 +24,22 @@ type playerDBContractFixture struct {
 	roomBetaID  int
 }
 
-func TestGetPlayersDefaultFilterReturnsOnlyOnlineUnbannedPlayersContract(t *testing.T) {
+// The online list is every online player, so its length (the dashboard's
+// online count) matches the room and stats counts. A banned player who is
+// still connected (Eve) is listed with banned=true so they can be kicked.
+func TestGetPlayersDefaultFilterReturnsOnlinePlayersIncludingBannedContract(t *testing.T) {
 	fixture := setupPlayerDBContractFixture(t)
 
 	response := performPlayerContractRequest(t, "/players", "/players", GetPlayers)
 	players := decodePlayerListContractResponse(t, response)
 
-	if len(players) != 1 {
-		t.Fatalf("unexpected player count: got %d want 1, body=%s", len(players), response.Body.String())
+	if len(players) != 2 {
+		t.Fatalf("unexpected player count: got %d want 2, body=%s", len(players), response.Body.String())
 	}
 
-	alice := players[0]
-	if alice.ID != 1 || alice.RoomID != fixture.roomAlphaID || alice.RoomTypeText != "TShock" || !alice.Online || alice.Banned {
-		t.Fatalf("unexpected player payload: %#v", alice)
-	}
+	byID := indexPlayersByID(players)
+	assertPlayerListItemContract(t, byID, 1, fixture.roomAlphaID, "TShock", true, false)
+	assertPlayerListItemContract(t, byID, 3, fixture.roomAlphaID, "TShock", true, true)
 }
 
 func TestGetPlayersOfflineFilterReturnsOnlyOfflineUnbannedPlayersContract(t *testing.T) {

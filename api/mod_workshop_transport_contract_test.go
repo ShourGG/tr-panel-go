@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -42,6 +43,61 @@ func TestSteamWorkshopHTTPClientUsesDedicatedBoundedTransport(t *testing.T) {
 	// Keep what the default transport offered: HTTP/2 and HTTPS_PROXY support.
 	if !transport.ForceAttemptHTTP2 || transport.Proxy == nil {
 		t.Fatalf("ForceAttemptHTTP2=%t Proxy set=%t, want both kept from the default transport", transport.ForceAttemptHTTP2, transport.Proxy != nil)
+	}
+}
+
+// README and .env.example tell users to reach Steam through HTTPS_PROXY /
+// NO_PROXY, so the Workshop transport must resolve its proxy from the
+// environment exactly like http.DefaultTransport does. (Go reads those
+// variables once per process, which is why the docs ask for a restart.)
+func TestSteamWorkshopTransportUsesProxyFromEnvironment(t *testing.T) {
+	for name, transport := range map[string]*http.Transport{
+		"shared client":   steamWorkshopHTTPClient.Transport.(*http.Transport),
+		"fresh transport": newSteamWorkshopHTTPTransport(steamWorkshopDefaultTransportTimeouts),
+	} {
+		if transport.Proxy == nil {
+			t.Fatalf("%s: no Proxy func, HTTPS_PROXY would be ignored", name)
+		}
+		if got, want := reflect.ValueOf(transport.Proxy).Pointer(), reflect.ValueOf(http.ProxyFromEnvironment).Pointer(); got != want {
+			t.Fatalf("%s: Proxy is not http.ProxyFromEnvironment", name)
+		}
+	}
+}
+
+// The public-IP lookup bypasses HTTPS_PROXY (see
+// TestPublicIPLookupClientIgnoresTheProxyEnvironment), so it fails on a server
+// that can reach the internet only through the proxy. README and .env.example
+// tell those users, and users behind NAT, to set SERVER_IP, which must win
+// without any lookup.
+func TestServerIPSkipsPublicIPLookupThroughProxy(t *testing.T) {
+	// The fixture starts from an empty cache and replaces the external
+	// lookup with one that blocks, so a lookup started in the background
+	// stays visible as running until the cleanup releases it.
+	fake := usePublicIPLookupFixture(t)
+	var interfaceLookups atomic.Int32
+	publicIPMutex.Lock()
+	publicIPInterfaceLookup = func() string {
+		interfaceLookups.Add(1)
+		return "198.51.100.9"
+	}
+	publicIPMutex.Unlock()
+	t.Setenv("SERVER_IP", " 203.0.113.10 ")
+
+	if ip, detecting := getConfiguredPublicIPStatus(); ip != "203.0.113.10" || detecting {
+		t.Fatalf("getConfiguredPublicIPStatus() = (%q, %t), want SERVER_IP and no detection", ip, detecting)
+	}
+	if got := getServerIP(); got != "203.0.113.10" {
+		t.Fatalf("getServerIP() = %q, want SERVER_IP", got)
+	}
+	publicIPMutex.Lock()
+	running, lookedUp := publicIPLookupRunning, !lastPublicIPLookupAt.IsZero()
+	publicIPMutex.Unlock()
+	if running || lookedUp || fake.calls.Load() != 0 {
+		t.Fatalf("SERVER_IP is set, but the panel still looked its public IP up over HTTP (running=%t finished=%t calls=%d)",
+			running, lookedUp, fake.calls.Load())
+	}
+	if n := interfaceLookups.Load(); n != 0 {
+		t.Fatalf("SERVER_IP is set, but the panel still inspected %d interface address lists", n)
 	}
 }
 

@@ -61,10 +61,26 @@ interface ApiResponse<T = any> {
   error?: string
   message?: string
 }
+// The browser's zone, so "today" and the trend's hours, days, weeks and
+// months are the viewer's rather than the server's. tz is the IANA name;
+// tzOffset (minutes east of UTC) is the backend's fallback when it cannot use
+// the name. Without either the backend uses its own zone.
+export function statsTimeZoneParams(now: Date = new Date()): { tz?: string; tzOffset: number } {
+  // getTimezoneOffset() is UTC minus local time; `|| 0` avoids sending -0.
+  const params: { tz?: string; tzOffset: number } = { tzOffset: -now.getTimezoneOffset() || 0 }
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+    if (tz) params.tz = tz
+  } catch {
+    // No Intl time zone support: the offset alone still places the buckets.
+  }
+  return params
+}
 export function getStatsOverview() {
   return api<ApiResponse<StatsOverview>>({
     url: '/stats/overview',
-    method: 'get'
+    method: 'get',
+    params: statsTimeZoneParams()
   })
 }
 export function getRankings(type: string = 'playtime', limit: number = 10) {
@@ -96,7 +112,7 @@ export function getTrends(params: TrendQuery) {
   return api<ApiResponse<TrendData>>({
     url: '/stats/trends',
     method: 'get',
-    params
+    params: { ...params, ...statsTimeZoneParams() }
   })
 }
 export function getDistribution() {

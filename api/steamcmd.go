@@ -46,6 +46,64 @@ type steamCMDSetupState struct {
 var steamSetupState = &steamCMDSetupState{}
 var steamCMDPrepareMu sync.Mutex
 
+// steamCMDSetupHooks are the steps of the one-click SteamCMD setup.
+type steamCMDSetupHooks struct {
+	// dependenciesRequired: SteamCMD needs the 32-bit runtime libraries (Linux).
+	dependenciesRequired  bool
+	dependenciesInstalled func() bool
+	installDependencies   func(report func(step, total int, stepName string)) error
+	installSteamCMD       func() error
+}
+
+func defaultSteamCMDSetupHooks() steamCMDSetupHooks {
+	return steamCMDSetupHooks{
+		dependenciesRequired:  runtime.GOOS == "linux",
+		dependenciesInstalled: steamCMDDependenciesInstalled,
+		installDependencies:   installSteamCMDDependencies,
+		installSteamCMD:       installSteamCMD,
+	}
+}
+
+// currentSteamCMDSetupHooks is replaceable in tests, which must not run dpkg
+// or apt-get or download SteamCMD.
+var currentSteamCMDSetupHooks = defaultSteamCMDSetupHooks
+
+// setup_action of GET /api/steamcmd/status: what the one-click setup
+// (POST /api/steamcmd/install) does next.
+const (
+	steamCMDSetupActionNone         = "none"
+	steamCMDSetupActionDependencies = "dependencies"
+	steamCMDSetupActionInstall      = "install"
+	steamCMDSetupActionRepair       = "repair"
+)
+
+// steamCMDDependenciesOnlyMessage describes a SteamCMD that finished its
+// initialization (ready marker present) on a server without the 32-bit
+// runtime libraries, for example a steamcmd directory copied from another
+// server. The setup then installs only the libraries.
+const steamCMDDependenciesOnlyMessage = "SteamCMD 已安装，但缺少 32 位运行库（lib32gcc-s1、lib32stdc++6），一键准备只会补装这些依赖，不会重新下载 SteamCMD"
+
+var steamCMDDependencyCommands = []string{
+	"sudo dpkg --add-architecture i386",
+	"sudo apt-get update",
+	"sudo apt-get install -y lib32gcc-s1 lib32stdc++6",
+}
+
+// steamCMDSetupAction tells what the setup still has to do. filesReady is the
+// ready state of getSteamCMDState (launcher, runtime and ready marker).
+func steamCMDSetupAction(launcherExists, filesReady, dependenciesInstalled bool) string {
+	switch {
+	case filesReady && dependenciesInstalled:
+		return steamCMDSetupActionNone
+	case filesReady:
+		return steamCMDSetupActionDependencies
+	case launcherExists:
+		return steamCMDSetupActionRepair
+	default:
+		return steamCMDSetupActionInstall
+	}
+}
+
 func GetDepsInstallStatus(c *gin.Context) {
 	depsState.mu.Lock()
 	defer depsState.mu.Unlock()
@@ -201,7 +259,9 @@ func getSteamCMDState() (bool, bool, string, string, string) {
 
 func CheckSteamCMD(c *gin.Context) {
 	installed, ready, steamcmdPath, runtimePath, stateMessage := getSteamCMDState()
-	if ready {
+	depsInstalled := currentSteamCMDSetupHooks().dependenciesInstalled()
+	setupAction := steamCMDSetupAction(installed, ready, depsInstalled)
+	if setupAction == steamCMDSetupActionNone {
 		c.JSON(http.StatusOK, gin.H{
 			"installed": true,
 			"ready":     true,
@@ -210,21 +270,20 @@ func CheckSteamCMD(c *gin.Context) {
 		})
 		return
 	}
-	if runtime.GOOS == "linux" {
-		depCheckCmd := exec.Command("dpkg", "-l", "lib32gcc-s1")
-		if err := depCheckCmd.Run(); err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"installed":    false,
-				"deps_missing": true,
-				"deps_commands": []string{
-					"sudo dpkg --add-architecture i386",
-					"sudo apt-get update",
-					"sudo apt-get install -y lib32gcc-s1 lib32stdc++6",
-				},
-				"message": "缺少32位库依赖",
-			})
-			return
+	if !depsInstalled {
+		message := "缺少32位库依赖"
+		if setupAction == steamCMDSetupActionDependencies {
+			message = steamCMDDependenciesOnlyMessage
 		}
+		c.JSON(http.StatusOK, gin.H{
+			"installed":     ready,
+			"ready":         false,
+			"deps_missing":  true,
+			"deps_commands": steamCMDDependencyCommands,
+			"setup_action":  setupAction,
+			"message":       message,
+		})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"installed":    installed,
@@ -233,6 +292,7 @@ func CheckSteamCMD(c *gin.Context) {
 		"runtime_path": runtimePath,
 		"needs_repair": installed,
 		"can_install":  true,
+		"setup_action": setupAction,
 		"message":      stateMessage,
 	})
 }
@@ -285,9 +345,15 @@ func InstallDepsAPI(c *gin.Context) {
 
 func InstallSteamCMDAPI(c *gin.Context) {
 	installed, ready, _, _, _ := getSteamCMDState()
-	if ready {
+	hooks := currentSteamCMDSetupHooks()
+	setupAction := steamCMDSetupAction(installed, ready, hooks.dependenciesInstalled())
+	if setupAction == steamCMDSetupActionNone {
 		c.JSON(http.StatusOK, models.MessageResponse("SteamCMD 已安装"))
 		return
+	}
+	total, startMessage := 5, "已开始一键准备 SteamCMD、32 位依赖和创意工坊组件"
+	if setupAction == steamCMDSetupActionDependencies {
+		total, startMessage = steamCMDDependenciesOnlySteps, "已开始补装 SteamCMD 所需的 32 位运行库（不会重新下载 SteamCMD）"
 	}
 
 	steamSetupState.mu.Lock()
@@ -302,7 +368,7 @@ func InstallSteamCMDAPI(c *gin.Context) {
 	}
 	steamSetupState.Running = true
 	steamSetupState.Step = 0
-	steamSetupState.Total = 5
+	steamSetupState.Total = total
 	steamSetupState.StepName = "准备 SteamCMD 环境"
 	steamSetupState.Done = false
 	steamSetupState.Success = false
@@ -310,13 +376,13 @@ func InstallSteamCMDAPI(c *gin.Context) {
 	steamSetupState.mu.Unlock()
 
 	go func(wasInstalled bool) {
-		err := prepareSteamCMD(func(step, total int, stepName string) {
+		err := prepareSteamCMDWithHooks(func(step, total int, stepName string) {
 			steamSetupState.mu.Lock()
 			steamSetupState.Step = step
 			steamSetupState.Total = total
 			steamSetupState.StepName = stepName
 			steamSetupState.mu.Unlock()
-		})
+		}, hooks)
 
 		steamSetupState.mu.Lock()
 		defer steamSetupState.mu.Unlock()
@@ -341,7 +407,7 @@ func InstallSteamCMDAPI(c *gin.Context) {
 
 	c.JSON(http.StatusAccepted, gin.H{
 		"success": true,
-		"message": "已开始一键准备 SteamCMD、32 位依赖和创意工坊组件",
+		"message": startMessage,
 		"data":    getSteamCMDSetupStatus(),
 	})
 }
@@ -372,36 +438,56 @@ func GetSteamCMDStatus(c *gin.Context) {
 		})
 		status["size_mb"] = totalSize / 1024 / 1024
 	}
-	if runtime.GOOS == "linux" {
-		depCheckCmd := exec.Command("dpkg", "-l", "lib32gcc-s1")
-		if err := depCheckCmd.Run(); err != nil {
-			status["deps_installed"] = false
-			status["deps_commands"] = []string{
-				"sudo dpkg --add-architecture i386",
-				"sudo apt-get update",
-				"sudo apt-get install -y lib32gcc-s1 lib32stdc++6",
-			}
-		} else {
-			status["deps_installed"] = true
-		}
-	} else {
-		status["deps_installed"] = true
+	// The same check as the setup's own (both packages fully installed), so
+	// the status never says ready while the setup would install something.
+	depsInstalled := currentSteamCMDSetupHooks().dependenciesInstalled()
+	status["deps_installed"] = depsInstalled
+	if !depsInstalled {
+		status["deps_commands"] = steamCMDDependencyCommands
+	}
+	setupAction := steamCMDSetupAction(installed, ready, depsInstalled)
+	status["setup_action"] = setupAction
+	if setupAction == steamCMDSetupActionDependencies {
+		status["message"] = steamCMDDependenciesOnlyMessage
 	}
 	status["downloaded_mods"] = countSteamCMDDownloadedMods(getSteamCMDWorkshopContentDirs())
 	c.JSON(http.StatusOK, models.SuccessResponse(status))
 }
 
+// steamCMDDependenciesOnlySteps is the step count of a setup that only
+// installs the 32-bit runtime libraries: their three steps and the check.
+const steamCMDDependenciesOnlySteps = 4
+
 func prepareSteamCMD(report func(step, total int, stepName string)) error {
+	return prepareSteamCMDWithHooks(report, currentSteamCMDSetupHooks())
+}
+
+func prepareSteamCMDWithHooks(report func(step, total int, stepName string), hooks steamCMDSetupHooks) error {
 	steamCMDPrepareMu.Lock()
 	defer steamCMDPrepareMu.Unlock()
 
-	if _, ready, _, _, _ := getSteamCMDState(); ready {
-		report(5, 5, "SteamCMD 已就绪")
+	_, ready, _, _, _ := getSteamCMDState()
+	if ready {
+		if hooks.dependenciesInstalled() {
+			report(5, 5, "SteamCMD 已就绪")
+			return nil
+		}
+		// SteamCMD itself is ready; downloading and initializing it again
+		// would not bring the missing libraries.
+		if err := hooks.installDependencies(func(step, _ int, stepName string) {
+			report(step, steamCMDDependenciesOnlySteps, stepName)
+		}); err != nil {
+			return err
+		}
+		if !hooks.dependenciesInstalled() {
+			return fmt.Errorf("32 位运行库安装后仍未检测到 lib32gcc-s1 和 lib32stdc++6")
+		}
+		report(steamCMDDependenciesOnlySteps, steamCMDDependenciesOnlySteps, "32 位运行库已补装，SteamCMD 已就绪")
 		return nil
 	}
 
-	if runtime.GOOS == "linux" {
-		if err := installSteamCMDDependencies(func(step, total int, stepName string) {
+	if hooks.dependenciesRequired {
+		if err := hooks.installDependencies(func(step, total int, stepName string) {
 			report(step, 5, stepName)
 		}); err != nil {
 			return err
@@ -411,7 +497,7 @@ func prepareSteamCMD(report func(step, total int, stepName string)) error {
 	}
 
 	report(4, 5, "下载并初始化 SteamCMD")
-	if err := installSteamCMD(); err != nil {
+	if err := hooks.installSteamCMD(); err != nil {
 		return err
 	}
 
@@ -427,13 +513,39 @@ func steamCMDDependenciesInstalled() bool {
 	if runtime.GOOS != "linux" {
 		return true
 	}
-	for _, pkg := range []string{"lib32gcc-s1", "lib32stdc++6"} {
-		output, err := exec.Command("dpkg-query", "-W", "-f=${Status}", pkg).CombinedOutput()
-		if err != nil || !strings.Contains(string(output), "install ok installed") {
+	return steamCMDDependencyPackagesInstalled(queryDpkgPackageStatus)
+}
+
+// steamCMDDependencyPackages are the 32-bit libraries SteamCMD needs on Linux
+// (tr.sh installs and checks the same ones).
+var steamCMDDependencyPackages = []string{"lib32gcc-s1", "lib32stdc++6"}
+
+// queryDpkgPackageStatus returns dpkg's ${Status} of pkg (stdout only, so a
+// warning on stderr is not read as part of it).
+func queryDpkgPackageStatus(pkg string) (string, error) {
+	output, err := exec.Command("dpkg-query", "-W", "-f=${Status}", pkg).Output()
+	return string(output), err
+}
+
+func steamCMDDependencyPackagesInstalled(queryStatus func(pkg string) (string, error)) bool {
+	for _, pkg := range steamCMDDependencyPackages {
+		status, err := queryStatus(pkg)
+		if err != nil || !dpkgStatusIsInstalled(status) {
 			return false
 		}
 	}
 	return true
+}
+
+// dpkgStatusIsInstalled reports whether a dpkg ${Status} value ("want flag
+// state") says the package is installed. Only the state counts, as tr.sh's
+// ${db:Status-Status} check does: a held package ("hold ok installed") or one
+// selected for removal ("deinstall ok installed") is still installed, and
+// SteamCMD runs with it. Requiring "install ok installed" blocked the
+// Workshop for a held lib32 package with no way to clear it from the panel.
+func dpkgStatusIsInstalled(status string) bool {
+	fields := strings.Fields(status)
+	return len(fields) == 3 && fields[2] == "installed"
 }
 
 func installSteamCMDDependencies(report func(step, total int, stepName string)) error {

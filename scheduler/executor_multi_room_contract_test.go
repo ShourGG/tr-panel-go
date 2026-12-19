@@ -112,13 +112,16 @@ func TestScheduledCleanupTargetsPreserveLegacyRoomIDAndSupportRoomIds(t *testing
 		t.Fatalf("log cleanup room IDs=%v, want [0 3 8]", logs.roomIDs)
 	}
 
+	// roomId 0 (like a missing room field) is the legacy "全部房间" form; the
+	// schedule page labels such tasks "all rooms", so it covers the panel log
+	// and every room log instead of only the panel log.
 	if err := executor.executeCleanupLog(map[string]interface{}{
 		"roomId":     float64(0),
 		"daysToKeep": float64(7),
 	}); err != nil {
-		t.Fatalf("execute legacy panel log cleanup: %v", err)
+		t.Fatalf("execute legacy all-room log cleanup: %v", err)
 	}
-	if !reflect.DeepEqual(logs.roomIDs, []int{0, 3, 8, 0}) {
-		t.Fatalf("legacy log cleanup room IDs=%v, want [0 3 8 0]", logs.roomIDs)
+	if !reflect.DeepEqual(logs.roomIDs, []int{0, 3, 8, 0, 3, 8}) {
+		t.Fatalf("legacy log cleanup room IDs=%v, want [0 3 8 0 3 8]", logs.roomIDs)
 	}
 }

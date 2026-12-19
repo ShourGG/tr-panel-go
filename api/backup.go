@@ -535,6 +535,10 @@ func RestoreBackup(c *gin.Context) {
 		return
 	}
 
+	if worldFileNameHasControlCharacters(restoredWorldFileForRoom(analysis.Backup)) {
+		respondInvalidWorldFileName(c, restoredWorldFileNameControlCharacterMessage, gin.H{"data": gin.H{"analysis": analysis}})
+		return
+	}
 	if !analysis.CanRestore {
 		c.JSON(http.StatusBadRequest, models.Response{
 			Success: false,
@@ -795,19 +799,32 @@ func analyzeBackupRestore(backupPath string, targetRoom *models.Room) (backupRes
 		appendAnalysisCheck(&analysis, "worldFile", "世界文件", "warning", "压缩包中没有识别到世界文件，恢复后可能无法直接启动。")
 	case summary.WorldFile == "" && len(summary.DetectedWorldFiles) > 1:
 		appendAnalysisCheck(&analysis, "worldFile", "世界文件", "warning", fmt.Sprintf("压缩包中检测到多个世界文件：%s。请确认目标房间配置会指向正确的世界文件。", strings.Join(summary.DetectedWorldFiles, "、")))
-	case summary.WorldFile == targetWorldFile:
+	// The restore stores the world name with a lower-case extension
+	// (restoredWorldFileForRoom), so Foo.WLD in the archive is Foo.wld.
+	case lowerWorldFileExtension(summary.WorldFile) == targetWorldFile:
 		appendAnalysisCheck(&analysis, "worldFile", "世界文件", "success", fmt.Sprintf("备份世界文件为 %s，与目标房间配置一致。", targetWorldFile))
 	default:
-		if len(summary.DetectedWorldFiles) > 1 && slices.Contains(summary.DetectedWorldFiles, targetWorldFile) {
+		if len(summary.DetectedWorldFiles) > 1 && slices.ContainsFunc(summary.DetectedWorldFiles, func(name string) bool {
+			return lowerWorldFileExtension(name) == targetWorldFile
+		}) {
 			appendAnalysisCheck(&analysis, "worldFile", "世界文件", "warning", fmt.Sprintf("压缩包中包含多个世界文件，其中包含目标房间配置的 %s。", targetWorldFile))
 		} else {
 			appendAnalysisCheck(&analysis, "worldFile", "世界文件", "warning", fmt.Sprintf("备份世界文件为 %s，目标房间当前配置为 %s。恢复后如不调整房间配置，可能不会加载到刚恢复的存档。", summary.WorldFile, targetWorldFile))
 		}
 	}
 
+	if worldFileNameHasControlCharacters(restoredWorldFileForRoom(summary)) {
+		appendAnalysisCheck(&analysis, "worldFileName", "世界文件名", "fatal", restoredWorldFileNameControlCharacterMessage)
+	}
+
 	analysis.RequiresForce = analysis.CanRestore && len(analysis.Warnings) > 0
 	return analysis, nil
 }
+
+// restoredWorldFileNameControlCharacterMessage refuses a restore that would
+// make a name with a control character the room's world name (see
+// invalidWorldFileNameCode).
+const restoredWorldFileNameControlCharacterMessage = "备份中的世界文件名包含换行符或其他控制字符，不能作为房间的世界名称，无法恢复"
 
 func appendAnalysisCheck(analysis *backupRestoreAnalysis, key string, label string, status string, detail string) {
 	analysis.Checks = append(analysis.Checks, backupAnalysisCheck{
@@ -826,6 +843,12 @@ func appendAnalysisCheck(analysis *backupRestoreAnalysis, key string, label stri
 	}
 }
 
+// restoredWorldFileForRoom returns the world name a restore stores for the
+// room, or "" to keep the room's own. It is the archive's world file name with
+// a lower-case extension, like a room's world name and an imported world
+// (Foo.WLD becomes Foo.wld; StartRoom finds the restored Foo.WLD under that
+// name). A name with a control character is returned as is, and the restore
+// is refused (worldFileNameHasControlCharacters).
 func restoredWorldFileForRoom(summary utils.BackupSummary) string {
 	candidate := strings.TrimSpace(summary.WorldFile)
 	if candidate != "" {
@@ -839,10 +862,10 @@ func restoredWorldFileForRoom(summary utils.BackupSummary) string {
 		return ""
 	}
 	if candidate != "" && slices.Contains(summary.DetectedWorldFiles, candidate) {
-		return candidate
+		return lowerWorldFileExtension(candidate)
 	}
 	if len(summary.DetectedWorldFiles) == 1 {
-		return summary.DetectedWorldFiles[0]
+		return lowerWorldFileExtension(summary.DetectedWorldFiles[0])
 	}
 	return ""
 }
@@ -917,7 +940,9 @@ func restoreBackupArchiveAtomically(backupPath string, targetDir string) error {
 		return err
 	}
 
-	tempDir, err := os.MkdirTemp(parentDir, fmt.Sprintf(".restore-%s-", filepath.Base(targetDir)))
+	// The extracted directory replaces the room directory, so it gets the mode
+	// rooms are created with instead of os.MkdirTemp's 0700.
+	tempDir, err := createStageDirectory(parentDir, fmt.Sprintf(".restore-%s-", filepath.Base(targetDir)), publishedDirectoryMode)
 	if err != nil {
 		return err
 	}

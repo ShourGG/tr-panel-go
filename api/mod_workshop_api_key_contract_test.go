@@ -37,7 +37,7 @@ func seedFreshWorkshopMemoryCache(t *testing.T, key string) {
 // before this process has ever searched.
 func seedFreshWorkshopDiskCache(t *testing.T, key string) {
 	t.Helper()
-	setWorkshopDiskCache(key, []byte(workshopStaleCachedResult))
+	setWorkshopDiskCache(key, []byte(workshopStaleCachedResult), time.Now())
 	if _, ok := getWorkshopDiskCache(key); !ok {
 		t.Fatalf("fresh disk cache fixture for %q was not stored", key)
 	}
@@ -63,8 +63,9 @@ var workshopAPIKeySearchCases = []struct {
 	path     string
 	cacheKey string
 }{
-	{name: "browse", path: "/mods/workshop?page=1&pageSize=20", cacheKey: workshopSearchCacheKey("3", "", "1", "20")},
-	{name: "search", path: "/mods/workshop?query=missing-key-fixture&page=1&pageSize=20", cacheKey: workshopSearchCacheKey("12", "missing-key-fixture", "1", "20")},
+	{name: "browse", path: "/mods/workshop?page=1&pageSize=20", cacheKey: workshopSearchCacheKey("3", "", 1, 20)},
+	// A keyword caches its candidate window, which serves every page.
+	{name: "search", path: "/mods/workshop?query=missing-key-fixture&page=1&pageSize=20", cacheKey: workshopKeywordWindowCacheKey("12", "missing-key-fixture")},
 }
 
 func decodeWorkshopKeyErrorPayload(t *testing.T, response *httptest.ResponseRecorder) workshopKeyErrorPayload {

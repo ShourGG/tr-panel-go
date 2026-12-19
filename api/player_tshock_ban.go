@@ -390,7 +390,10 @@ func finalizeTShockUnbanEvidenceTx(tx *sql.Tx, player *playerActionTarget, evide
 	var currentName string
 	var currentRoomID int
 	var currentlyBanned bool
-	if err := tx.QueryRow(`SELECT name, room_id, is_banned FROM players WHERE id = ?`, player.ID).Scan(&currentName, &currentRoomID, &currentlyBanned); err != nil {
+	// The room as getPlayerActionTargetInRoom derives it for a request naming
+	// the room the unban went to. The players row keeps only the room of the
+	// latest join, which differs while a same-named player is in another room.
+	if err := tx.QueryRow(`SELECT p.name, `+playerActionRoomForSQL(player.RoomID)+`, p.is_banned FROM players p WHERE p.id = ?`, player.ID).Scan(&currentName, &currentRoomID, &currentlyBanned); err != nil {
 		return false, fmt.Errorf("重读解封玩家失败: %w", err)
 	}
 	if currentRoomID != player.RoomID || currentName != player.Name {

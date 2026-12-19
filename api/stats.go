@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"terraria-panel/models"
@@ -19,8 +20,16 @@ var (
 	statsStorage      storage.PlayerStatsStorage
 	dailyStatsStorage storage.PlayerDailyStatsStorage
 	statsDB           *sql.DB
+	// statsNow is the clock activity counts and trend buckets end at.
+	statsNow = time.Now
 )
 
+// activeSessionPlayTimeSQL is the play time of p's sessions in progress: the
+// open sessions in a running or preparing room, the sessions that make a
+// player online (livePlayerPresenceSQL). An open session of a stopped or
+// deleted room is a leftover (see closeStalePlayerSessions) and adds nothing:
+// otherwise it would keep growing until the next panel start closes it at the
+// room's last activity.
 const activeSessionPlayTimeSQL = `
 	COALESCE((
 		SELECT SUM(
@@ -31,7 +40,9 @@ const activeSessionPlayTimeSQL = `
 			END
 		)
 		FROM player_sessions active_session
+		JOIN rooms active_room ON active_room.id = active_session.room_id
 		WHERE active_session.player_id = p.id AND active_session.leave_time IS NULL
+			AND active_room.status IN ` + liveRoomStatusesSQL + `
 	), 0)`
 
 // statsPageOffset computes a LIMIT/OFFSET offset without allowing the page
@@ -55,70 +66,178 @@ func InitStatsStorage(database *sql.DB) {
 }
 
 func startOfDay(t time.Time) time.Time {
-	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	return localDateStart(t.Year(), t.Month(), t.Day(), t.Location())
 }
 
 func startOfWeek(t time.Time) time.Time {
-	dayStart := startOfDay(t)
-	weekday := int(dayStart.Weekday())
+	weekday := int(t.Weekday())
 	if weekday == 0 {
 		weekday = 7
 	}
-	return dayStart.AddDate(0, 0, -(weekday - 1))
+	return localDateStart(t.Year(), t.Month(), t.Day()-(weekday-1), t.Location())
 }
 
 func startOfMonth(t time.Time) time.Time {
-	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+	return localDateStart(t.Year(), t.Month(), 1, t.Location())
 }
 
-func getActivityStatsInRange(start, end time.Time) (int, int, error) {
+// localDateStart is the first instant of the local calendar date
+// year-month-day in loc (out-of-range days and months are normalized as by
+// time.Date). Usually that is midnight, but a few zones change the clock at
+// midnight: when DST starts there (America/Santiago, Asia/Beirut, ...)
+// midnight does not exist, time.Date normalizes it to a time of the previous
+// or the same date, and the date really starts at the transition. Day, week
+// and month buckets are built from these starts, so they stay contiguous
+// with one bucket per date.
+func localDateStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	date := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+	localDate := func(instant time.Time) time.Time {
+		local := instant.In(loc)
+		return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	guess := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, loc)
+	if localDate(guess).Equal(date) && localDate(guess.Add(-time.Second)).Before(date) {
+		return guess
+	}
+	// The local date never decreases with time, and a clock change moves
+	// midnight by hours, so the start lies within a day of the guess. Zone
+	// transitions happen at whole seconds.
+	lo, hi := guess.Add(-26*time.Hour).Unix(), guess.Add(26*time.Hour).Unix()
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		if localDate(time.Unix(mid, 0)).Before(date) {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return time.Unix(hi, 0).In(loc)
+}
+
+// statsSession is a player session as an interval of instants; leaveTime is
+// unused while the session is open.
+type statsSession struct {
+	playerID  int
+	joinTime  time.Time
+	leaveTime time.Time
+	open      bool
+}
+
+// loadStatsSessions returns the sessions overlapping [start, end).
+//
+// player_sessions mixes timestamp representations: the SQLite driver writes Go
+// times as local time with an offset ("2026-01-02 00:00:00+08:00"), so the
+// offset follows the server's zone and DST, and other rows hold
+// CURRENT_TIMESTAMP-style UTC ("2026-01-01 16:00:00") or RFC3339
+// ("2026-01-01T16:00:00Z") values. As text they sort wrongly against each
+// other and against the bound window, so julianday() compares instants. The
+// driver parses every one of these forms back into the right instant.
+//
+// Only an open session in a running or preparing room is in progress (see
+// activeSessionPlayTimeSQL). An open session of a stopped or deleted room is a
+// leftover that the next panel start closes at the room's last activity; until
+// then it counts as joined at its join time, without play time, instead of
+// growing with every request.
+func loadStatsSessions(start, end time.Time) ([]statsSession, error) {
 	if statsDB == nil || !end.After(start) {
-		return 0, 0, nil
+		return nil, nil
 	}
 
 	rows, err := statsDB.Query(`
-		SELECT player_id, join_time, leave_time
-		FROM player_sessions
-		WHERE join_time < ? AND COALESCE(leave_time, ?) > ?
-	`, end, end, start)
+		SELECT stats_session.player_id, stats_session.join_time, stats_session.leave_time,
+			CASE WHEN stats_room.status IN `+liveRoomStatusesSQL+` THEN 1 ELSE 0 END
+		FROM player_sessions stats_session
+		LEFT JOIN rooms stats_room ON stats_room.id = stats_session.room_id
+		WHERE julianday(stats_session.join_time) < julianday(?)
+			AND (stats_session.leave_time IS NULL OR julianday(stats_session.leave_time) > julianday(?))
+	`, end.UTC(), start.UTC())
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	defer rows.Close()
 
+	sessions := make([]statsSession, 0)
+	for rows.Next() {
+		var session statsSession
+		var leaveTime sql.NullTime
+		var roomLive bool
+		if err := rows.Scan(&session.playerID, &session.joinTime, &leaveTime, &roomLive); err != nil {
+			return nil, err
+		}
+		switch {
+		case leaveTime.Valid:
+			session.leaveTime = leaveTime.Time
+		case roomLive:
+			session.open = true
+		default:
+			session.leaveTime = session.joinTime
+		}
+		sessions = append(sessions, session)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return sessions, nil
+}
+
+// overlap reports whether the session was active in [start, end) and the
+// whole seconds it played there.
+func (session statsSession) overlap(start, end time.Time) (bool, int) {
+	if !end.After(start) || !session.joinTime.Before(end) || (!session.open && !session.leaveTime.After(start)) {
+		return false, 0
+	}
+	effectiveStart := start
+	if session.joinTime.After(effectiveStart) {
+		effectiveStart = session.joinTime
+	}
+	effectiveEnd := end
+	if !session.open && session.leaveTime.Before(effectiveEnd) {
+		effectiveEnd = session.leaveTime
+	}
+	if !effectiveEnd.After(effectiveStart) {
+		return true, 0
+	}
+	return true, int(effectiveEnd.Sub(effectiveStart).Seconds())
+}
+
+// summarizeActivity counts the distinct players active in [start, end) and
+// their play time inside it.
+func summarizeActivity(sessions []statsSession, start, end time.Time) (int, int) {
 	activePlayers := make(map[int]struct{})
 	totalPlayTime := 0
-
-	for rows.Next() {
-		var playerID int
-		var joinTime time.Time
-		var leaveTime sql.NullTime
-		if err := rows.Scan(&playerID, &joinTime, &leaveTime); err != nil {
-			return 0, 0, err
-		}
-
-		activePlayers[playerID] = struct{}{}
-
-		effectiveStart := start
-		if joinTime.After(effectiveStart) {
-			effectiveStart = joinTime
-		}
-
-		effectiveEnd := end
-		if leaveTime.Valid && leaveTime.Time.Before(effectiveEnd) {
-			effectiveEnd = leaveTime.Time
-		}
-
-		if effectiveEnd.After(effectiveStart) {
-			totalPlayTime += int(effectiveEnd.Sub(effectiveStart).Seconds())
+	for _, session := range sessions {
+		if active, seconds := session.overlap(start, end); active {
+			activePlayers[session.playerID] = struct{}{}
+			totalPlayTime += seconds
 		}
 	}
+	return len(activePlayers), totalPlayTime
+}
 
-	if err := rows.Err(); err != nil {
-		return 0, 0, err
+// summarizeTrendBuckets is summarizeActivity for every bucket. Buckets are
+// ordered and contiguous, so each session only visits the buckets it spans.
+func summarizeTrendBuckets(sessions []statsSession, starts, ends []time.Time) ([]int, []int) {
+	activePlayers := make([]int, len(starts))
+	totalPlayTime := make([]int, len(starts))
+	seen := make([]map[int]struct{}, len(starts))
+	for _, session := range sessions {
+		first := sort.Search(len(ends), func(i int) bool { return ends[i].After(session.joinTime) })
+		for i := first; i < len(starts) && (session.open || session.leaveTime.After(starts[i])); i++ {
+			active, seconds := session.overlap(starts[i], ends[i])
+			if !active {
+				continue
+			}
+			if seen[i] == nil {
+				seen[i] = make(map[int]struct{})
+			}
+			if _, counted := seen[i][session.playerID]; !counted {
+				seen[i][session.playerID] = struct{}{}
+				activePlayers[i]++
+			}
+			totalPlayTime[i] += seconds
+		}
 	}
-
-	return len(activePlayers), totalPlayTime, nil
+	return activePlayers, totalPlayTime
 }
 
 func GetStatsOverview(c *gin.Context) {
@@ -128,24 +247,25 @@ func GetStatsOverview(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to get total players"))
 		return
 	}
-	var onlinePlayers int
-	err = statsDB.QueryRow("SELECT COUNT(*) FROM players WHERE status = 'online'").Scan(&onlinePlayers)
+	onlinePlayers, err := countOnlinePlayers(statsDB)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to get online players"))
 		return
 	}
-	now := time.Now()
-	todayActive, _, err := getActivityStatsInRange(startOfDay(now), now)
-	if err != nil {
-		todayActive = 0
+	// Today, this week and this month are the requester's.
+	now := statsNow().In(statsRequestLocation(c))
+	todayStart, weekStart, monthStart := startOfDay(now), startOfWeek(now), startOfMonth(now)
+	earliest := weekStart
+	if monthStart.Before(earliest) {
+		earliest = monthStart
 	}
-	weekActive, _, err := getActivityStatsInRange(startOfWeek(now), now)
-	if err != nil {
-		weekActive = 0
-	}
-	monthActive, _, err := getActivityStatsInRange(startOfMonth(now), now)
-	if err != nil {
-		monthActive = 0
+	todayActive, weekActive, monthActive := 0, 0, 0
+	if sessions, err := loadStatsSessions(earliest, now); err != nil {
+		log.Printf("[WARN] 读取玩家活跃统计失败: %v", err)
+	} else {
+		todayActive, _ = summarizeActivity(sessions, todayStart, now)
+		weekActive, _ = summarizeActivity(sessions, weekStart, now)
+		monthActive, _ = summarizeActivity(sessions, monthStart, now)
 	}
 	var bannedPlayers int
 	err = statsDB.QueryRow("SELECT COUNT(*) FROM players WHERE is_banned = 1").Scan(&bannedPlayers)
@@ -216,7 +336,8 @@ func GetRankings(c *gin.Context) {
 		for i, stats := range statsList {
 			valueStr := "从未登录"
 			if stats.LastLoginTime != nil {
-				valueStr = stats.LastLoginTime.Format("2006-01-02 15:04:05")
+				// With its offset, so the browser shows it in its own zone.
+				valueStr = stats.LastLoginTime.Format(time.RFC3339)
 			}
 			rankings = append(rankings, &models.PlayerRanking{
 				Rank:       i + 1,
@@ -301,8 +422,11 @@ func GetPlayerList(c *gin.Context) {
 	}
 
 	query := `
-		SELECT 
-			p.id, p.name, COALESCE(p.ip, ''), p.room_id, p.status, p.is_banned, CAST(p.created_at AS TEXT),
+		WITH ` + playerPresenceCTE + `
+		SELECT
+			p.id, p.name, COALESCE(p.ip, ''), p.room_id,
+			CASE WHEN online_player.player_id IS NULL THEN 'offline' ELSE 'online' END,
+			p.is_banned, CAST(p.created_at AS TEXT),
 			r.name as room_name,
 			COALESCE(ps.total_play_time, 0) + ` + activeSessionPlayTimeSQL + ` as total_play_time,
 			COALESCE(ps.login_count, 0) as login_count,
@@ -310,6 +434,7 @@ func GetPlayerList(c *gin.Context) {
 			ps.last_logout_time,
 			CAST(COALESCE(ps.first_seen, p.created_at) AS TEXT) as first_seen
 		FROM players p
+		LEFT JOIN online_player ON online_player.player_id = p.id
 		LEFT JOIN rooms r ON p.room_id = r.id
 		LEFT JOIN player_stats ps ON p.id = ps.player_id
 	`
@@ -323,7 +448,8 @@ func GetPlayerList(c *gin.Context) {
 	case "loginCount":
 		orderClause += "login_count"
 	case "lastLogin":
-		orderClause += "last_login_time"
+		// An instant, not text; see loadStatsSessions.
+		orderClause += "julianday(ps.last_login_time)"
 	case "name":
 		orderClause += "p.name"
 	default:
@@ -400,31 +526,32 @@ func GetPlayerList(c *gin.Context) {
 	}))
 }
 func GetTrends(c *gin.Context) {
-	rangeValue, granularity, bucketStarts := buildTrendBuckets(time.Now(), c.Query("range"), c.Query("granularity"), c.Query("days"))
+	// Buckets are the requester's hours, days, weeks and months.
+	now := statsNow().In(statsRequestLocation(c))
+	rangeValue, granularity, bucketStarts := buildTrendBuckets(now, c.Query("range"), c.Query("granularity"), c.Query("days"))
 	trend := &models.TrendData{
-		Dates:         []string{},
-		ActivePlayers: []int{},
-		TotalPlayTime: []int{},
+		Dates:         make([]string, 0, len(bucketStarts)),
+		ActivePlayers: make([]int, len(bucketStarts)),
+		TotalPlayTime: make([]int, len(bucketStarts)),
 		Range:         rangeValue,
 		Granularity:   granularity,
 	}
-	now := time.Now()
+	bucketEnds := make([]time.Time, 0, len(bucketStarts))
 	for _, bucketStart := range bucketStarts {
 		bucketEnd := nextTrendBucket(bucketStart, granularity)
 		if bucketEnd.After(now) {
 			bucketEnd = now
 		}
+		bucketEnds = append(bucketEnds, bucketEnd)
 		trend.Dates = append(trend.Dates, formatTrendBucket(bucketStart, granularity))
-
-		activePlayers, totalPlayTime, statErr := getActivityStatsInRange(bucketStart, bucketEnd)
-		if statErr != nil {
-			trend.ActivePlayers = append(trend.ActivePlayers, 0)
-			trend.TotalPlayTime = append(trend.TotalPlayTime, 0)
-			continue
+	}
+	if len(bucketStarts) > 0 {
+		sessions, err := loadStatsSessions(bucketStarts[0], now)
+		if err != nil {
+			log.Printf("[WARN] 读取玩家趋势统计失败: %v", err)
+		} else {
+			trend.ActivePlayers, trend.TotalPlayTime = summarizeTrendBuckets(sessions, bucketStarts, bucketEnds)
 		}
-
-		trend.ActivePlayers = append(trend.ActivePlayers, activePlayers)
-		trend.TotalPlayTime = append(trend.TotalPlayTime, totalPlayTime)
 	}
 	c.JSON(http.StatusOK, models.SuccessResponse(trend))
 }
@@ -503,7 +630,12 @@ func buildTrendBuckets(now time.Time, rangeRaw, granularityRaw, legacyDaysRaw st
 func trendBucketStart(value time.Time, granularity string) time.Time {
 	switch granularity {
 	case "hour":
-		return value.Truncate(time.Hour)
+		// The start of the local hour. Truncate(time.Hour) rounds the UTC
+		// clock and misses it in zones with a half-hour offset; time.Date can
+		// pick the wrong one of two identical wall-clock hours after a DST
+		// fall-back.
+		return value.Add(-(time.Duration(value.Minute())*time.Minute +
+			time.Duration(value.Second())*time.Second + time.Duration(value.Nanosecond())))
 	case "week":
 		return startOfWeek(value)
 	case "month":
@@ -513,16 +645,21 @@ func trendBucketStart(value time.Time, granularity string) time.Time {
 	}
 }
 
+// addTrendBuckets moves a bucket start by count buckets. Day, week and month
+// starts move by calendar date (localDateStart), not by shifting the instant:
+// after a clock change at midnight the shifted instant fell an hour into the
+// next or previous date, leaving a gap or an overlap between two buckets and
+// two buckets with the same label.
 func addTrendBuckets(value time.Time, granularity string, count int) time.Time {
 	switch granularity {
 	case "hour":
 		return value.Add(time.Duration(count) * time.Hour)
 	case "week":
-		return value.AddDate(0, 0, count*7)
+		return localDateStart(value.Year(), value.Month(), value.Day()+count*7, value.Location())
 	case "month":
-		return value.AddDate(0, count, 0)
+		return localDateStart(value.Year(), value.Month()+time.Month(count), value.Day(), value.Location())
 	default:
-		return value.AddDate(0, 0, count)
+		return localDateStart(value.Year(), value.Month(), value.Day()+count, value.Location())
 	}
 }
 
@@ -541,14 +678,13 @@ func formatTrendBucket(value time.Time, granularity string) string {
 	}
 }
 func GetDistribution(c *gin.Context) {
-	query := `
-		SELECT r.id, r.name, COUNT(p.id) as player_count
-		FROM rooms r
-		LEFT JOIN players p ON r.id = p.room_id AND p.status != 'offline'
-		GROUP BY r.id, r.name
-		ORDER BY player_count DESC
-	`
-	rows, err := statsDB.Query(query)
+	// The same per-room counts as GET /rooms.
+	counts, err := queryRoomOnlinePlayerCounts(statsDB)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to get distribution"))
+		return
+	}
+	rows, err := statsDB.Query(`SELECT id, name FROM rooms`)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("Failed to get distribution"))
 		return
@@ -557,12 +693,19 @@ func GetDistribution(c *gin.Context) {
 	distribution := []*models.RoomDistribution{}
 	for rows.Next() {
 		dist := &models.RoomDistribution{}
-		err := rows.Scan(&dist.RoomID, &dist.RoomName, &dist.PlayerCount)
+		err := rows.Scan(&dist.RoomID, &dist.RoomName)
 		if err != nil {
 			continue
 		}
+		dist.PlayerCount = counts[dist.RoomID]
 		distribution = append(distribution, dist)
 	}
+	sort.SliceStable(distribution, func(i, j int) bool {
+		if distribution[i].PlayerCount != distribution[j].PlayerCount {
+			return distribution[i].PlayerCount > distribution[j].PlayerCount
+		}
+		return distribution[i].RoomID < distribution[j].RoomID
+	})
 	c.JSON(http.StatusOK, models.SuccessResponse(distribution))
 }
 func GetPlayerSessions(c *gin.Context) {

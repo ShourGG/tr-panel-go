@@ -22,15 +22,17 @@ func seedV154WorkshopCache(t *testing.T, cachedAt time.Time) {
 	workshopCache[workshopV154BrowseKey] = &workshopCacheEntry{data: []byte(workshopV154CachedResult), cachedAt: cachedAt}
 	workshopCacheMu.Unlock()
 	// The disk cache survives the upgrade; write it in the v1.5.4 format.
-	setWorkshopDiskCache(workshopV154BrowseKey, []byte(workshopV154CachedResult))
+	setWorkshopDiskCache(workshopV154BrowseKey, []byte(workshopV154CachedResult), cachedAt)
 	if _, _, ok := getWorkshopStaleCache(workshopV154BrowseKey); !ok {
 		t.Fatal("v1.5.4 cache fixture was not stored")
 	}
 }
 
 func TestWorkshopSearchIgnoresResultsCachedByV154(t *testing.T) {
-	if !strings.HasPrefix(workshopSearchCacheKey("3", "", "1", "10"), workshopSearchCacheFormat+"|") {
-		t.Fatalf("search cache key %q does not carry the cache format", workshopSearchCacheKey("3", "", "1", "10"))
+	for _, key := range []string{workshopSearchCacheKey("3", "", 1, 10), workshopKeywordWindowCacheKey("12", "builder")} {
+		if !strings.HasPrefix(key, workshopSearchCacheFormat+"|") {
+			t.Fatalf("search cache key %q does not carry the cache format", key)
+		}
 	}
 
 	t.Run("fresh v1.5.4 entry is not served", func(t *testing.T) {

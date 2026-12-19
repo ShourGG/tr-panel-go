@@ -99,7 +99,9 @@ func installSteamCMDForRuntime(goos, targetDir string, hooks steamCMDInstallHook
 	if err := os.MkdirAll(parentDir, 0755); err != nil {
 		return fmt.Errorf("创建 SteamCMD 父目录失败: %w", err)
 	}
-	stageDir, err := os.MkdirTemp(parentDir, ".steamcmd-stage-")
+	// The staging directory becomes data/steamcmd, so it gets the mode of the
+	// panel's other directories instead of os.MkdirTemp's 0700.
+	stageDir, err := createStageDirectory(parentDir, ".steamcmd-stage-", publishedDirectoryMode)
 	if err != nil {
 		return fmt.Errorf("创建 SteamCMD 隔离安装目录失败: %w", err)
 	}

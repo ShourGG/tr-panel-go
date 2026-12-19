@@ -687,6 +687,18 @@ func TestPlayerActionsClassifyStoppedAndMissingRuntimeWithoutSideEffects(t *test
 					assertPlayerActionState(t, fixture.playerID, false, 1)
 					return
 				}
+				if runtimeCase.name == "stopped" && action.name == "ban" {
+					// v1.5.6: a players row still marked online in a stopped room
+					// is not online (shared presence predicate, which the player
+					// list shows), so the ban takes the offline path: it is
+					// recorded locally and no command is sent.
+					if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "目标玩家当前不在线") {
+						t.Fatalf("stopped ban status=%d body=%s", response.Code, response.Body.String())
+					}
+					assertPlayerActionState(t, fixture.playerID, true, 1)
+					assertCommandPlayerLogEmpty(t, fixture.commandLog)
+					return
+				}
 				if response.Code != http.StatusBadRequest {
 					t.Fatalf("%s %s status=%d body=%s", runtimeCase.name, action.name, response.Code, response.Body.String())
 				}

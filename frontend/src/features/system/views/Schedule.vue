@@ -206,6 +206,13 @@ import {
   updateTask,
   type ScheduledTask
 } from '@/api/task'
+import {
+  buildScheduleTaskParams,
+  scheduleTaskRequiresRoom,
+  scheduleTaskRoomId,
+  type ScheduleTaskParams,
+  type ScheduleTaskType
+} from '@/features/system/utils/scheduleTask'
 
 import Card from '@/components/ui/card/Card.vue'
 import Button from '@/components/ui/button/Button.vue'
@@ -215,24 +222,12 @@ import Switch from '@/components/ui/switch/Switch.vue'
 
 const { t } = useI18n()
 
-type TaskType = 'backup' | 'restart' | 'cleanup_backup' | 'cleanup_log' | 'broadcast' | 'custom_command'
-
-interface TaskParams {
-  roomId?: number
-  roomIds?: number[]
-  command?: string
-  message?: string
-  daysToKeep?: number
-  backupType?: string
-  note?: string
-}
-
 interface TaskForm {
   id: number | undefined
   name: string
   roomId: number | null
   cronExpression: string
-  type: TaskType
+  type: ScheduleTaskType
   payload: string
   daysToKeep: number
   enabled: boolean
@@ -257,9 +252,9 @@ const formData = ref<TaskForm>({
   enabled: true
 })
 
-const parseParams = (task: ScheduledTask): TaskParams => {
+const parseParams = (task: ScheduledTask): ScheduleTaskParams => {
   if (!task.params) return {}
-  if (typeof task.params === 'object') return task.params as unknown as TaskParams
+  if (typeof task.params === 'object') return task.params as unknown as ScheduleTaskParams
   try {
     const parsed = JSON.parse(task.params)
     return parsed && typeof parsed === 'object' ? parsed : {}
@@ -268,10 +263,7 @@ const parseParams = (task: ScheduledTask): TaskParams => {
   }
 }
 
-const getTaskRoomId = (task: ScheduledTask) => {
-  const params = parseParams(task)
-  return params.roomId || params.roomIds?.[0] || null
-}
+const getTaskRoomId = (task: ScheduledTask) => scheduleTaskRoomId(parseParams(task))
 
 const getTaskPayload = (task: ScheduledTask) => {
   const params = parseParams(task)
@@ -315,31 +307,14 @@ const showEditModal = (item: ScheduledTask) => {
   formData.value = {
     id: item.id,
     name: item.name,
-    roomId: params.roomId || params.roomIds?.[0] || null,
+    roomId: scheduleTaskRoomId(params),
     cronExpression: item.cronExpression,
-    type: item.type as TaskType,
+    type: item.type as ScheduleTaskType,
     payload: params.command || params.message || '',
     daysToKeep: params.daysToKeep || 7,
     enabled: item.enabled
   }
   modalVisible.value = true
-}
-
-const buildParams = (): TaskParams => {
-  const params: TaskParams = {}
-  if (formData.value.type === 'backup') {
-    if (formData.value.roomId) params.roomIds = [formData.value.roomId]
-    params.backupType = 'full'
-  } else if (formData.value.roomId) {
-    params.roomId = formData.value.roomId
-  }
-
-  if (formData.value.type === 'broadcast') params.message = formData.value.payload.trim()
-  if (formData.value.type === 'custom_command') params.command = formData.value.payload.trim()
-  if (formData.value.type === 'cleanup_backup' || formData.value.type === 'cleanup_log') {
-    params.daysToKeep = formData.value.daysToKeep
-  }
-  return params
 }
 
 const handleSave = async () => {
@@ -353,7 +328,7 @@ const handleSave = async () => {
     return
   }
 
-  if (['restart', 'broadcast', 'custom_command'].includes(formData.value.type) && !formData.value.roomId) {
+  if (scheduleTaskRequiresRoom(formData.value.type) && !formData.value.roomId) {
     message.error(t('schedule.roomRequired'))
     return
   }
@@ -372,7 +347,7 @@ const handleSave = async () => {
     name: formData.value.name.trim(),
     type: formData.value.type,
     cronExpression: formData.value.cronExpression.trim(),
-    params: buildParams(),
+    params: buildScheduleTaskParams(formData.value),
     enabled: formData.value.enabled
   }
 

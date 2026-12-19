@@ -82,6 +82,17 @@ func TestGetRoomsIncludesAggregatedOnlinePlayerCount(t *testing.T) {
 		}
 	}
 
+	// Presence rows without sessions count while their room is running.
+	// GET /rooms would reconcile a running room without a process to stopped,
+	// so read the counts it uses directly.
+	setOnlineCountRoomStatus(t, firstRoom.ID, "running")
+	if counts := readOnlineCounts(t); counts[firstRoom.ID] != 2 || counts[secondRoom.ID] != 0 {
+		t.Fatalf("online player counts=%v, want first=2 second=0", counts)
+	}
+	// A stopped room has no players, even while leftover presence rows still
+	// say online (the stats overview, distribution and player list agree).
+	setOnlineCountRoomStatus(t, firstRoom.ID, "stopped")
+
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.GET("/rooms", GetRooms)
@@ -105,14 +116,18 @@ func TestGetRoomsIncludesAggregatedOnlinePlayerCount(t *testing.T) {
 	for _, room := range payload.Data {
 		counts[room.ID] = room.OnlinePlayers
 	}
-	if counts[firstRoom.ID] != 2 || counts[secondRoom.ID] != 0 {
-		t.Fatalf("online player counts=%v, want first=2 second=0", counts)
+	if counts[firstRoom.ID] != 0 || counts[secondRoom.ID] != 0 {
+		t.Fatalf("GET /rooms online player counts=%v, want 0 for both stopped rooms", counts)
 	}
 }
 
 func TestGetPlayerListIncludesOpenSessionPlayTimeAndSortsByIt(t *testing.T) {
 	setupLivePlayerStatsContractDB(t)
 	room := createLivePlayerStatsRoom(t, "playtime-room")
+	// v1.5.6: a session is in progress only while its room runs (an open
+	// session of a stopped room is a leftover, see
+	// TestLeftoverSessionsOfStoppedRoomsAddNoInProgressPlayTime).
+	setOnlineCountRoomStatus(t, room.ID, "running")
 
 	result, err := db.DB.Exec(`INSERT INTO players (name, room_id, status) VALUES (?, ?, 'online')`, "Active", room.ID)
 	if err != nil {
@@ -198,6 +213,8 @@ func TestBuildTrendBucketsSupportsHourDayWeekAndMonthRanges(t *testing.T) {
 func TestLivePlayTimeIsIncludedInRankingAndCurrentTrendBucket(t *testing.T) {
 	setupLivePlayerStatsContractDB(t)
 	room := createLivePlayerStatsRoom(t, "trend-room")
+	// v1.5.6: only a running (or preparing) room's open sessions are live.
+	setOnlineCountRoomStatus(t, room.ID, "running")
 
 	result, err := db.DB.Exec(`INSERT INTO players (name, room_id, status) VALUES (?, ?, 'online')`, "Live Leader", room.ID)
 	if err != nil {

@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -94,7 +95,9 @@ func (e *TaskExecutor) executeBackup(params map[string]interface{}) error {
 	if e == nil {
 		return fmt.Errorf("task executor is unavailable")
 	}
-	roomIDs, allRooms := normalizeBackupRoomIDs(params["roomIds"])
+	if e.backupHandler == nil {
+		return fmt.Errorf("backup handler is unavailable")
+	}
 	backupType := "full"
 	if bt, ok := params["backupType"].(string); ok {
 		backupType = bt
@@ -103,21 +106,9 @@ func (e *TaskExecutor) executeBackup(params map[string]interface{}) error {
 	if n, ok := params["note"].(string); ok {
 		note = n
 	}
-	if allRooms || len(roomIDs) == 0 {
-		log.Println("[Executor] Backing up all rooms...")
-		if e.roomStorage == nil {
-			return fmt.Errorf("room storage is unavailable")
-		}
-		rooms, err := e.roomStorage.GetAll()
-		if err != nil {
-			return fmt.Errorf("failed to get rooms: %w", err)
-		}
-		for _, room := range rooms {
-			roomIDs = append(roomIDs, room.ID)
-		}
-	}
-	if e.backupHandler == nil {
-		return fmt.Errorf("backup handler is unavailable")
+	roomIDs, err := e.resolveTaskRoomIDs("backup", params)
+	if err != nil {
+		return err
 	}
 	for _, roomID := range roomIDs {
 		log.Printf("[Executor] Backing up room %d...", roomID)
@@ -131,15 +122,78 @@ func (e *TaskExecutor) executeBackup(params map[string]interface{}) error {
 	return nil
 }
 
-// normalizeBackupRoomIDs accepts the JSON-decoded and programmatic forms used
-// by scheduled tasks. A zero ID is the explicit "all rooms" sentinel.
-func normalizeBackupRoomIDs(raw interface{}) ([]int, bool) {
-	values := make([]interface{}, 0)
+// AllRoomsRoomID is the "all rooms" sentinel of a room selection: the schedule
+// page sends roomIds:[0] when "全部房间" is chosen.
+const AllRoomsRoomID = 0
+
+// Stable codes for rejected room selections, shared with the task API.
+const (
+	TaskRoomIDsInvalidCode = "TASK_ROOM_IDS_INVALID"
+	TaskRoomRequiredCode   = "TASK_ROOM_REQUIRED"
+	TaskRoomNotFoundCode   = "TASK_ROOM_NOT_FOUND"
+)
+
+// TaskRoomSelectionError explains why a task's room selection was rejected.
+// Message is user facing; it is also what a failed run records.
+type TaskRoomSelectionError struct {
+	Code    string
+	Message string
+}
+
+func (e *TaskRoomSelectionError) Error() string {
+	return e.Message
+}
+
+// TaskRoomSelection is the parsed target of a scheduled task: either All or a
+// non-empty list of distinct positive room IDs.
+type TaskRoomSelection struct {
+	RoomIDs []int
+	All     bool
+}
+
+// legacyAllRoomsTaskTypes are the types whose "all rooms" choice was stored
+// without any room field by v1.5.5 and earlier schedule pages (they had no
+// explicit sentinel). Those tasks keep meaning all rooms. The other types
+// always required a room there, so a missing room stays an error for them.
+var legacyAllRoomsTaskTypes = map[string]bool{
+	"backup":         true,
+	"cleanup_backup": true,
+	"cleanup_log":    true,
+}
+
+// ParseTaskRoomSelection reads roomIds (or the scalar roomId stored by older
+// releases) from task params. Only the explicit sentinel roomIds:[0] — and the
+// legacy forms above — mean all rooms. Anything that is not a positive integer
+// room ID is rejected instead of being dropped, so a bad value can never widen
+// a task to every room.
+func ParseTaskRoomSelection(taskType string, params map[string]interface{}) (TaskRoomSelection, error) {
+	if raw, ok := params["roomIds"]; ok && raw != nil {
+		return parseTaskRoomIDList(raw)
+	}
+	if raw, ok := params["roomId"]; ok && raw != nil {
+		roomID, valid := parseBackupRoomID(raw)
+		if !valid || roomID < 0 {
+			return TaskRoomSelection{}, invalidTaskRoomID("roomId", raw)
+		}
+		if roomID > 0 {
+			return TaskRoomSelection{RoomIDs: []int{roomID}}, nil
+		}
+		// roomId 0 is how older releases spelled "no room selected".
+	}
+	if legacyAllRoomsTaskTypes[taskType] {
+		return TaskRoomSelection{All: true}, nil
+	}
+	return TaskRoomSelection{}, &TaskRoomSelectionError{
+		Code:    TaskRoomRequiredCode,
+		Message: "此任务类型必须选择目标房间（全部房间请使用 roomIds: [0]）",
+	}
+}
+
+func parseTaskRoomIDList(raw interface{}) (TaskRoomSelection, error) {
+	var values []interface{}
 	switch typed := raw.(type) {
-	case nil:
-		return nil, true
 	case []interface{}:
-		values = append(values, typed...)
+		values = typed
 	case []int:
 		for _, value := range typed {
 			values = append(values, value)
@@ -148,21 +202,28 @@ func normalizeBackupRoomIDs(raw interface{}) ([]int, bool) {
 		for _, value := range typed {
 			values = append(values, value)
 		}
-	case int, int64, float64, json.Number, string:
-		values = append(values, typed)
 	default:
-		return nil, true
+		// A bare value is read as a one-element list.
+		values = []interface{}{typed}
+	}
+	if len(values) == 0 {
+		return TaskRoomSelection{}, &TaskRoomSelectionError{
+			Code:    TaskRoomIDsInvalidCode,
+			Message: "roomIds 不能为空：请选择目标房间，全部房间请使用 [0]",
+		}
 	}
 
-	seen := make(map[int]struct{})
+	seen := make(map[int]struct{}, len(values))
 	roomIDs := make([]int, 0, len(values))
+	all := false
 	for _, value := range values {
 		roomID, ok := parseBackupRoomID(value)
 		if !ok || roomID < 0 {
-			continue
+			return TaskRoomSelection{}, invalidTaskRoomID("roomIds", value)
 		}
-		if roomID == 0 {
-			return nil, true
+		if roomID == AllRoomsRoomID {
+			all = true
+			continue
 		}
 		if _, exists := seen[roomID]; exists {
 			continue
@@ -170,7 +231,56 @@ func normalizeBackupRoomIDs(raw interface{}) ([]int, bool) {
 		seen[roomID] = struct{}{}
 		roomIDs = append(roomIDs, roomID)
 	}
-	return roomIDs, len(roomIDs) == 0
+	if all && len(roomIDs) > 0 {
+		return TaskRoomSelection{}, &TaskRoomSelectionError{
+			Code:    TaskRoomIDsInvalidCode,
+			Message: "roomIds 中的 0 表示全部房间，不能与具体房间同时选择",
+		}
+	}
+	return TaskRoomSelection{RoomIDs: roomIDs, All: all}, nil
+}
+
+func invalidTaskRoomID(field string, value interface{}) error {
+	described, err := json.Marshal(value)
+	if err != nil {
+		described = []byte(fmt.Sprintf("%v", value))
+	}
+	return &TaskRoomSelectionError{
+		Code:    TaskRoomIDsInvalidCode,
+		Message: fmt.Sprintf("%s 含有无效的房间 ID %s：房间 ID 必须是正整数，全部房间请使用 roomIds: [0]", field, described),
+	}
+}
+
+// CheckTaskRoomsExist rejects room IDs that have no room, e.g. a room deleted
+// after the task was saved. A storage failure is returned as a plain error.
+func CheckTaskRoomsExist(roomStorage storage.RoomStorage, roomIDs []int) error {
+	if len(roomIDs) == 0 {
+		return nil
+	}
+	if roomStorage == nil {
+		return fmt.Errorf("room storage is unavailable")
+	}
+	rooms, err := roomStorage.GetAll()
+	if err != nil {
+		return fmt.Errorf("failed to get rooms: %w", err)
+	}
+	existing := make(map[int]struct{}, len(rooms))
+	for _, room := range rooms {
+		existing[room.ID] = struct{}{}
+	}
+	missing := make([]string, 0)
+	for _, roomID := range roomIDs {
+		if _, ok := existing[roomID]; !ok {
+			missing = append(missing, fmt.Sprintf("#%d", roomID))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return &TaskRoomSelectionError{
+		Code:    TaskRoomNotFoundCode,
+		Message: fmt.Sprintf("房间 %s 不存在（可能已被删除），请重新选择目标房间", strings.Join(missing, "、")),
+	}
 }
 
 func parseBackupRoomID(raw interface{}) (int, bool) {
@@ -200,9 +310,9 @@ func (e *TaskExecutor) executeRestart(params map[string]interface{}) error {
 	if e.restartHandler == nil {
 		return fmt.Errorf("restart handler is unavailable")
 	}
-	roomIDs, err := e.resolveTaskRoomIDs(params, false)
+	roomIDs, err := e.resolveTaskRoomIDs("restart", params)
 	if err != nil {
-		return fmt.Errorf("%w for restart task", err)
+		return err
 	}
 	for _, roomID := range roomIDs {
 		log.Printf("[Executor] Restarting room %d...", roomID)
@@ -225,18 +335,20 @@ func (e *TaskExecutor) executeCleanupBackup(params map[string]interface{}) error
 	if days, ok := params["daysToKeep"].(float64); ok {
 		daysToKeep = int(days)
 	}
-	selection := normalizeTaskRoomSelection(params)
-	if selection.all || selection.legacyZero {
+	selection, err := e.selectTaskRooms("cleanup_backup", params)
+	if err != nil {
+		return err
+	}
+	if selection.All {
+		// Room 0 cleans the whole backup directory, including backups of
+		// rooms that have since been deleted.
 		log.Printf("[Executor] Cleaning up backups older than %d days for all rooms...", daysToKeep)
 		if err := e.cleanupBackupHandler.CleanupOldBackups(0, daysToKeep); err != nil {
 			return fmt.Errorf("failed to cleanup old backups: %w", err)
 		}
 		return nil
 	}
-	if len(selection.roomIDs) == 0 {
-		return fmt.Errorf("room ID is required for cleanup backup task")
-	}
-	for _, roomID := range selection.roomIDs {
+	for _, roomID := range selection.RoomIDs {
 		log.Printf("[Executor] Cleaning up backups older than %d days for room %d...", daysToKeep, roomID)
 		if err := e.cleanupBackupHandler.CleanupOldBackups(roomID, daysToKeep); err != nil {
 			return fmt.Errorf("failed to cleanup old backups for room %d: %w", roomID, err)
@@ -257,28 +369,25 @@ func (e *TaskExecutor) executeCleanupLog(params map[string]interface{}) error {
 	if days, ok := params["daysToKeep"].(float64); ok {
 		daysToKeep = int(days)
 	}
-	selection := normalizeTaskRoomSelection(params)
-	if selection.all {
-		// Keep the panel log covered by the existing roomID=0 handler, then
-		// clean each room log independently because roomID=0 historically means
-		// the panel log for this handler.
-		if err := e.cleanupLogHandler.CleanupOldLogs(0, daysToKeep); err != nil {
-			return fmt.Errorf("failed to cleanup panel logs: %w", err)
-		}
-		roomIDs, err := e.getAllRoomIDs()
+	selection, err := e.selectTaskRooms("cleanup_log", params)
+	if err != nil {
+		return err
+	}
+	roomIDs := selection.RoomIDs
+	if selection.All {
+		// "All rooms" covers the panel log too: the handler's roomID=0 is the
+		// panel log, and each room log is cleaned on its own below. Resolve the
+		// rooms first so a storage failure does not leave a half-done run.
+		roomIDs, err = e.getAllRoomIDs()
 		if err != nil {
 			return fmt.Errorf("failed to get rooms: %w", err)
 		}
-		selection.roomIDs = roomIDs
-	} else if selection.legacyZero {
+		log.Printf("[Executor] Cleaning up panel logs older than %d days...", daysToKeep)
 		if err := e.cleanupLogHandler.CleanupOldLogs(0, daysToKeep); err != nil {
-			return fmt.Errorf("failed to cleanup old logs: %w", err)
+			return fmt.Errorf("failed to cleanup panel logs: %w", err)
 		}
-		return nil
-	} else if len(selection.roomIDs) == 0 {
-		return fmt.Errorf("room ID is required for cleanup log task")
 	}
-	for _, roomID := range selection.roomIDs {
+	for _, roomID := range roomIDs {
 		log.Printf("[Executor] Cleaning up logs older than %d days for room %d...", daysToKeep, roomID)
 		if err := e.cleanupLogHandler.CleanupOldLogs(roomID, daysToKeep); err != nil {
 			return fmt.Errorf("failed to cleanup old logs for room %d: %w", roomID, err)
@@ -302,9 +411,9 @@ func (e *TaskExecutor) executeBroadcast(params map[string]interface{}) error {
 	if message == "" {
 		return fmt.Errorf("message is required for broadcast task")
 	}
-	roomIDs, err := e.resolveTaskRoomIDs(params, false)
+	roomIDs, err := e.resolveTaskRoomIDs("broadcast", params)
 	if err != nil {
-		return fmt.Errorf("%w for broadcast task", err)
+		return err
 	}
 	for _, roomID := range roomIDs {
 		log.Printf("[Executor] Sending broadcast to room %d: %s", roomID, message)
@@ -330,9 +439,9 @@ func (e *TaskExecutor) executeCustomCommand(params map[string]interface{}) error
 	if command == "" {
 		return fmt.Errorf("command is required for custom command task")
 	}
-	roomIDs, err := e.resolveTaskRoomIDs(params, false)
+	roomIDs, err := e.resolveTaskRoomIDs("custom_command", params)
 	if err != nil {
-		return fmt.Errorf("%w for custom command task", err)
+		return err
 	}
 	for _, roomID := range roomIDs {
 		log.Printf("[Executor] Executing command on room %d: %s", roomID, command)
@@ -344,53 +453,47 @@ func (e *TaskExecutor) executeCustomCommand(params map[string]interface{}) error
 	return nil
 }
 
-type taskRoomSelection struct {
-	roomIDs    []int
-	all        bool
-	legacyZero bool
-}
-
-// New tasks use roomIds so every task type can target multiple rooms. The
-// scalar roomId form remains supported for tasks created by older releases.
-func normalizeTaskRoomSelection(params map[string]interface{}) taskRoomSelection {
-	if raw, ok := params["roomIds"]; ok {
-		roomIDs, all := normalizeBackupRoomIDs(raw)
-		return taskRoomSelection{roomIDs: roomIDs, all: all}
-	}
-
-	raw, ok := params["roomId"]
-	if !ok {
-		return taskRoomSelection{legacyZero: true}
-	}
-	roomID, ok := parseBackupRoomID(raw)
-	if !ok || roomID < 0 {
-		return taskRoomSelection{}
-	}
-	if roomID == 0 {
-		return taskRoomSelection{legacyZero: true}
-	}
-	return taskRoomSelection{roomIDs: []int{roomID}}
-}
-
-func (e *TaskExecutor) resolveTaskRoomIDs(params map[string]interface{}, allowLegacyZero bool) ([]int, error) {
+// selectTaskRooms parses a run's room selection and, for explicit rooms,
+// checks they still exist, so a bad selection fails the run before any room
+// is touched. The handlers check the room again under its mutation lock (and
+// fail closed on their own when an isolated executor has no room storage).
+func (e *TaskExecutor) selectTaskRooms(taskType string, params map[string]interface{}) (TaskRoomSelection, error) {
 	if e == nil {
-		return nil, fmt.Errorf("task executor is unavailable")
+		return TaskRoomSelection{}, fmt.Errorf("task executor is unavailable")
 	}
-	selection := normalizeTaskRoomSelection(params)
-	if selection.all {
-		roomIDs, err := e.getAllRoomIDs()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get rooms: %w", err)
+	selection, err := ParseTaskRoomSelection(taskType, params)
+	if err != nil {
+		return TaskRoomSelection{}, fmt.Errorf("invalid room selection for %s task: %w", taskType, err)
+	}
+	if selection.All || e.roomStorage == nil {
+		return selection, nil
+	}
+	if err := CheckTaskRoomsExist(e.roomStorage, selection.RoomIDs); err != nil {
+		var selectionErr *TaskRoomSelectionError
+		if errors.As(err, &selectionErr) {
+			return TaskRoomSelection{}, fmt.Errorf("invalid room selection for %s task: %w", taskType, err)
 		}
-		return roomIDs, nil
+		return TaskRoomSelection{}, err
 	}
-	if selection.legacyZero && !allowLegacyZero {
-		return nil, fmt.Errorf("room ID is required")
+	return selection, nil
+}
+
+// resolveTaskRoomIDs returns the rooms a run targets; "all rooms" is resolved
+// against storage at run time.
+func (e *TaskExecutor) resolveTaskRoomIDs(taskType string, params map[string]interface{}) ([]int, error) {
+	selection, err := e.selectTaskRooms(taskType, params)
+	if err != nil {
+		return nil, err
 	}
-	if len(selection.roomIDs) == 0 {
-		return nil, fmt.Errorf("room ID is required")
+	if !selection.All {
+		return selection.RoomIDs, nil
 	}
-	return selection.roomIDs, nil
+	log.Printf("[Executor] Resolving all rooms for %s task...", taskType)
+	roomIDs, err := e.getAllRoomIDs()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get rooms: %w", err)
+	}
+	return roomIDs, nil
 }
 
 func (e *TaskExecutor) getAllRoomIDs() ([]int, error) {
