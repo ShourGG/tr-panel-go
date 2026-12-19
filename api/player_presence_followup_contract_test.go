@@ -82,8 +82,15 @@ func TestLeftoverSessionsOfStoppedRoomsAddNoInProgressPlayTime(t *testing.T) {
 	if total < 595 || total > 610 {
 		t.Fatalf("24h trend play time = %ds, want Live's ~600s only (playtime=%v)", total, trend.TotalPlayTime)
 	}
-	if joined != 3 {
-		t.Fatalf("24h trend active players summed over buckets = %d, want 3 (one bucket each)", joined)
+	// A bucket counts every player active in it, so Live's in-progress session
+	// [now-10m, now] counts once per local hour it touches: twice when the test
+	// runs in the first 10 minutes of an hour.
+	wantJoined := 3
+	if now.Add(-10*time.Minute).Format("2006-01-02 15") != now.Format("2006-01-02 15") {
+		wantJoined = 4
+	}
+	if joined != wantJoined {
+		t.Fatalf("24h trend active players summed over buckets = %d, want %d (Leftover and Detached once, Live once per hour it spans)", joined, wantJoined)
 	}
 	var overview models.StatsOverview
 	getStatsJSON(t, "/overview", "/overview", GetStatsOverview, &overview)

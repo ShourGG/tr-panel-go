@@ -39,7 +39,8 @@ test('trend and overview requests carry the browser time zone', async () => {
   await stats.getStatsOverview()
 
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
-  const offset = -new Date().getTimezoneOffset()
+  // `0 - x` rather than `-x`: on a UTC machine `-0` would not strictly equal the 0 sent.
+  const offset = 0 - new Date().getTimezoneOffset()
   const [trends, overview] = requests
   assert.equal(trends.url, '/stats/trends')
   assert.equal(trends.params.range, '7d')
