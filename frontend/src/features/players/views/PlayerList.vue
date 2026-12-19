@@ -79,6 +79,8 @@
                   <span class="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span>
                   {{ t('common.online') }}
                 </Badge>
+                <!-- A banned player who is still connected is online too. -->
+                <Badge v-if="player.banned" variant="destructive" class="ml-2">{{ t('players.bannedStatus') }}</Badge>
               </td>
               <td class="px-6 py-4 text-muted-foreground">
                 {{ formatTime(player.joinTime) }}
@@ -86,7 +88,8 @@
               <td class="px-6 py-4 text-right">
                 <div class="flex justify-end gap-2">
                   <Button variant="outline" size="sm" @click="handleKick(player)">{{ t('common.kick') }}</Button>
-                  <Button variant="destructive" size="sm" @click="handleToggleBan(player)">{{ t('common.ban') }}</Button>
+                  <Button v-if="player.banned" variant="outline" size="sm" @click="handleUnban(player)">{{ t('common.unban') }}</Button>
+                  <Button v-else variant="destructive" size="sm" @click="handleToggleBan(player)">{{ t('common.ban') }}</Button>
                 </div>
               </td>
             </tr>
@@ -123,12 +126,12 @@
                 </div>
               </td>
               <td class="px-6 py-4">
-                <Badge v-if="player.banned" variant="destructive">{{ t('common.ban') }}</Badge>
+                <Badge v-if="player.banned" variant="destructive">{{ t('players.bannedStatus') }}</Badge>
                 <Badge v-else-if="player.online" variant="success">{{ t('common.online') }}</Badge>
                 <Badge v-else variant="secondary">{{ t('common.offline') }}</Badge>
               </td>
               <td class="px-6 py-4 text-muted-foreground">
-                {{ formatTime(player.lastSeen) }}
+                {{ player.roomName ? `#${player.roomId} - ${player.roomName}` : '-' }}
               </td>
               <td class="px-6 py-4 text-muted-foreground">
                 {{ formatDuration(player.playTime, t) }}
@@ -410,7 +413,7 @@ const loadAllPlayers = async (options: { silent?: boolean } = {}) => {
 
 const handleKick = async (player: any) => {
   if (await confirmDialog({ title: t('common.kick'), description: `${t('common.kick')} ${player.name}?`, variant: 'destructive' })) {
-    kickPlayer(player.id).then(res => {
+    kickPlayer(player.id, player.roomId).then(res => {
       if (res.success) {
         message.success(t('common.success'))
         loadPlayers()
@@ -430,7 +433,7 @@ const handleToggleBan = (player: any) => {
 const handleBanSubmit = async () => {
   banning.value = true
   try {
-    const res = await banPlayer(currentPlayer.value.id, banReason.value)
+    const res = await banPlayer(currentPlayer.value.id, banReason.value, currentPlayer.value.roomId)
     if (res.success) {
       message.success(t('common.success'))
       banModalVisible.value = false
@@ -448,7 +451,7 @@ const handleBanSubmit = async () => {
 const handleUnban = async (player: any) => {
   if (await confirmDialog({ title: t('common.unban'), description: `${t('common.unban')} ${player.name}?` })) {
     try {
-      const res = await unbanPlayer(player.id)
+      const res = await unbanPlayer(player.id, player.roomId)
       if (res.success) {
         message.success(t('common.success'))
         loadPlayers()

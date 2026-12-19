@@ -82,6 +82,12 @@ func ImportWorld(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("文件名不合法"))
 		return
 	}
+	// The name becomes the world name of the rooms using this world. A
+	// multipart filename*= (RFC 2231) can carry any percent-encoded byte.
+	if worldFileNameHasControlCharacters(filename) {
+		respondInvalidWorldFileName(c, worldFileNameControlCharacterMessage, nil)
+		return
+	}
 
 	ext := strings.ToLower(filepath.Ext(filename))
 	if ext != ".wld" && ext != ".twld" {
@@ -92,6 +98,14 @@ func ImportWorld(c *gin.Context) {
 	// ".wld"/".twld" (normalizeRoomWorldFile), and on a case-sensitive file
 	// system an imported "Foo.WLD" would not be found under that name.
 	filename = strings.TrimSuffix(filename, filepath.Ext(filename)) + ext
+	// A world stored here must be deletable from the panel, so the name
+	// follows DELETE /api/worlds/:filename's rule: ".wld" (no name in front of
+	// the extension) and, on Linux, where filepath.Base keeps it, a backslash
+	// were imported and listed but could not be deleted.
+	if _, ok := sharedWorldDeleteName(filename); !ok {
+		respondInvalidWorldFileName(c, worldFileNameInvalidMessage, nil)
+		return
+	}
 
 	if err := os.MkdirAll(config.SharedWorldsDir, 0755); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建共享世界目录失败"))
@@ -147,60 +161,10 @@ func GetRooms(c *gin.Context) {
 	c.JSON(http.StatusOK, models.SuccessResponse(rooms))
 }
 
-// getRoomOnlinePlayerCounts counts distinct players with a live session in
-// each room. players.status/room_id is a single row per player name and only
-// remembers the latest room, so it cannot represent a room switch in progress
-// or same-named players in two rooms.
-//
-// A session is live while it is open and its room exists and is running or
-// preparing. Open sessions of stopped or deleted rooms are leftovers (v1.0.0
-// never closed sessions on stop, a finalizer can fail after the stopped state
-// was saved) and are ignored as if they did not exist. A player marked online
-// without any live session (rows written before session tracking) still
-// counts in that row's room.
+// getRoomOnlinePlayerCounts counts the distinct players online in each room
+// with the predicate shared by every online count (livePlayerPresenceSQL).
 func getRoomOnlinePlayerCounts() (map[int]int, error) {
-	counts := make(map[int]int)
-	if db.DB == nil {
-		return counts, nil
-	}
-
-	rows, err := db.DB.Query(`
-		SELECT room_id, COUNT(DISTINCT player_id)
-		FROM (
-			SELECT live_session.room_id AS room_id, live_session.player_id AS player_id
-			FROM player_sessions live_session
-			JOIN rooms live_room ON live_room.id = live_session.room_id
-			WHERE live_session.leave_time IS NULL
-				AND live_room.status IN ('running', 'preparing')
-			UNION
-			SELECT p.room_id AS room_id, p.id AS player_id
-			FROM players p
-			WHERE p.status = 'online' AND p.room_id > 0
-				AND NOT EXISTS (
-					SELECT 1 FROM player_sessions live_session
-					JOIN rooms live_room ON live_room.id = live_session.room_id
-					WHERE live_session.player_id = p.id AND live_session.leave_time IS NULL
-						AND live_room.status IN ('running', 'preparing')
-				)
-		)
-		GROUP BY room_id
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var roomID, count int
-		if err := rows.Scan(&roomID, &count); err != nil {
-			return nil, err
-		}
-		counts[roomID] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return counts, nil
+	return queryRoomOnlinePlayerCounts(db.DB)
 }
 func requireInstalledRoomServer(c *gin.Context, serverType string) bool {
 	var name string
@@ -247,6 +211,10 @@ func CreateRoom(c *gin.Context) {
 		return
 	}
 	if !requireInstalledRoomServer(c, room.ServerType) {
+		return
+	}
+	if paramErr := validateRoomParameters(&room, func(string) bool { return true }); paramErr != nil {
+		respondInvalidRoomParameter(c, paramErr)
 		return
 	}
 	fmt.Printf("[DEBUG] 创建房间请求: Name=%s, Type=%s, World=%s, Port=%d\n",
@@ -385,6 +353,12 @@ func UpdateRoom(c *gin.Context) {
 	}
 	if req.Seed != nil {
 		updatedRoom.Seed = *req.Seed
+	}
+	if paramErr := validateRoomParameters(&updatedRoom, func(field string) bool {
+		return roomParameterChanged(existingRoom, &updatedRoom, field)
+	}); paramErr != nil {
+		respondInvalidRoomParameter(c, paramErr)
+		return
 	}
 	updatedRoom.WorldFile = normalizeRoomWorldFile(updatedRoom.ServerType, updatedRoom.WorldFile)
 	if err := roomStore.Update(&updatedRoom); err != nil {
@@ -994,7 +968,12 @@ func startRoomUnlocked(c *gin.Context, id int) {
 	worldExists := false
 	checkWorldCopy := newWorldCopyVersionCheck(room.ServerType, roomDir)
 	if room.ServerType != "tmodloader" {
-		if _, err := os.Stat(worldPath); err == nil {
+		// The room's own world may differ in the extension's case (Foo.WLD for
+		// Foo.wld, e.g. restored from a backup). Like every other world lookup
+		// (findWorldFileInDir) it is the room's world: the server loads it
+		// where it is, instead of creating or copying a second Foo.wld.
+		if ownWorldPath, found := findWorldFileInDir(roomDir, room.WorldFile); found {
+			worldPath = ownWorldPath
 			worldExists = true
 			log.Printf("[INFO] 使用已有世界文件: %s", worldPath)
 		} else if room.WorldSource == roomWorldSourceNew {
@@ -1519,9 +1498,74 @@ func startRoomByIDUnlocked(roomID int) error {
 	ginContext.Params = gin.Params{{Key: "id", Value: strconv.Itoa(roomID)}}
 	startRoomUnlocked(ginContext, roomID)
 	if recorder.Code < http.StatusOK || recorder.Code >= http.StatusMultipleChoices {
-		return fmt.Errorf("start room returned HTTP %d: %s", recorder.Code, strings.TrimSpace(recorder.Body.String()))
+		return newRoomStartReplyError(recorder)
 	}
 	return nil
+}
+
+// roomStartReplyError is a refused or failed start that ran without a client
+// (startRoomByIDUnlocked): the HTTP reply startRoomUnlocked wrote. RestartRoom
+// sends this reply on unchanged, so a restart answers like a start would (for
+// example 409 WORLD_NOT_FOUND with its explanation) and the frontend can treat
+// both alike. Error() is the reply's own message for callers that only log
+// the error, such as scheduled restarts.
+type roomStartReplyError struct {
+	Status      int
+	ContentType string
+	Body        []byte
+	Code        string
+	Message     string
+}
+
+func newRoomStartReplyError(recorder *httptest.ResponseRecorder) *roomStartReplyError {
+	reply := &roomStartReplyError{
+		Status:      recorder.Code,
+		ContentType: recorder.Header().Get("Content-Type"),
+		Body:        append([]byte(nil), recorder.Body.Bytes()...),
+	}
+	// Start replies are either models.Response ("error") or a coded gin.H
+	// ("code", "message").
+	var body struct {
+		Code    interface{} `json:"code"`
+		Message string      `json:"message"`
+		Error   string      `json:"error"`
+	}
+	if json.Unmarshal(reply.Body, &body) == nil {
+		if code, ok := body.Code.(string); ok {
+			reply.Code = code
+		}
+		reply.Message = strings.TrimSpace(body.Error)
+		if reply.Message == "" {
+			reply.Message = strings.TrimSpace(body.Message)
+		}
+	}
+	return reply
+}
+
+func (reply *roomStartReplyError) Error() string {
+	message := reply.Message
+	if message == "" {
+		message = fmt.Sprintf("HTTP %d", reply.Status)
+	}
+	if reply.Code != "" {
+		return fmt.Sprintf("启动房间失败（%s）：%s", reply.Code, message)
+	}
+	return "启动房间失败：" + message
+}
+
+// respondRoomStartReply writes the reply of a failed start (see
+// roomStartReplyError) and reports whether err was one.
+func respondRoomStartReply(c *gin.Context, err error) bool {
+	var reply *roomStartReplyError
+	if !errors.As(err, &reply) {
+		return false
+	}
+	contentType := reply.ContentType
+	if contentType == "" {
+		contentType = "application/json; charset=utf-8"
+	}
+	c.Data(reply.Status, contentType, reply.Body)
+	return true
 }
 
 // startRoomByIDForRestart is replaceable in contract tests so the stop,
@@ -1683,6 +1727,9 @@ func RestartRoom(c *gin.Context) {
 	defer unlock()
 	room, err := restartRoomByIDUnlocked(id)
 	if err != nil {
+		if respondRoomStartReply(c, err) {
+			return
+		}
 		if errors.Is(err, utils.ErrProcessRegistryIdentityChanged) {
 			respondRoomProcessIdentityChanged(c, id, nil, err)
 			return

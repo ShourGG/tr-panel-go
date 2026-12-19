@@ -111,6 +111,7 @@ type Process struct {
 	// separate the new process generation from the old tail.
 	logStartOffset      int64
 	logStartOffsetKnown bool
+	logArrivals         logArrivalJournal
 	// commandLease prevents a stopped process from being replaced in the
 	// registry while a command write is still in flight.  A replacement takes
 	// the write side; command sends take the read side for their full bounded
@@ -699,7 +700,7 @@ func (p *Process) readOutput(reader io.Reader, prefix string) {
 	for scanner.Scan() {
 		line := scanner.Text()
 		if p.logWriter != nil {
-			fmt.Fprintf(p.logWriter, "[%s] %s\n", prefix, line)
+			p.writeOutputLine(prefix, line, time.Now())
 		}
 		if p.serverType == "tshock" && adminTokenOutputPattern.MatchString(line) {
 			p.captureAdminToken(line)

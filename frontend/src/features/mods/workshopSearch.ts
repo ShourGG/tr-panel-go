@@ -57,6 +57,54 @@ export function classifyWorkshopSearchError(error: unknown, messages: WorkshopSe
   return { keyNotice: null, toastMessage: workshopFailureToast(error, messages) }
 }
 
+export interface LatestRequest {
+  signal: AbortSignal
+  isLatest(): boolean
+}
+
+// Only the newest Workshop search may update the page. Typing fast or changing
+// the page, sort or filter starts a new search while an older one can still be
+// in flight; begin() aborts the previous request, and isLatest() lets a late
+// response or error of an older request be dropped instead of replacing newer
+// results or ending the newer request's loading state.
+export function createLatestRequestTracker() {
+  let latest = 0
+  let controller: AbortController | null = null
+  return {
+    begin(): LatestRequest {
+      controller?.abort()
+      const current = new AbortController()
+      controller = current
+      const id = ++latest
+      return { signal: current.signal, isLatest: () => id === latest }
+    },
+    // Abort the request in flight and drop its result (the page is closing).
+    cancel(): void {
+      controller?.abort()
+      controller = null
+      latest++
+    },
+  }
+}
+
+export interface WorkshopStaleResult {
+  // When Steam returned these results; null if the backend sent no valid time.
+  cachedAt: Date | null
+}
+
+// GET /api/mods/search answers with cached results flagged stale: true (and
+// cachedAt) when Steam could not be reached. Configuration errors (missing or
+// rejected key, request rejected by Steam) never fall back to cached results.
+// Returns null for live results.
+export function workshopStaleResult(data: unknown): WorkshopStaleResult | null {
+  if (!data || typeof data !== 'object' || (data as { stale?: unknown }).stale !== true) {
+    return null
+  }
+  const raw = (data as { cachedAt?: unknown }).cachedAt
+  const cachedAt = typeof raw === 'string' && raw ? new Date(raw) : null
+  return { cachedAt: cachedAt && !Number.isNaN(cachedAt.getTime()) ? cachedAt : null }
+}
+
 // Type filter of the Workshop page. mod_type comes from the backend's
 // classifyWorkshopModSide (api/mod.go): server, both, client, nosync or unknown.
 // 'all' (and any unexpected value) applies no filter.

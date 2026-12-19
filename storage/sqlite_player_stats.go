@@ -197,7 +197,7 @@ func (s *SQLitePlayerStatsStorage) GetRecentActive(limit int) ([]*models.PlayerS
 		FROM player_stats ps
 		JOIN players p ON ps.player_id = p.id
 		WHERE ps.last_login_time IS NOT NULL
-		ORDER BY ps.last_login_time DESC
+		ORDER BY julianday(ps.last_login_time) DESC, ps.player_id ASC
 		LIMIT ?
 	`
 	rows, err := s.db.Query(query, limit)

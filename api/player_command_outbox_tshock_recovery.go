@@ -190,7 +190,9 @@ func recoverTShockUnbanOutbox(id int64, operator, note string) (TShockUnbanOutbo
 	if err != nil {
 		return result, err
 	}
-	player, err := getPlayerActionTargetByID(int(candidate.PlayerID.Int64))
+	// The player as the unban resolved them: in the outbox row's room, while
+	// they are online in it or it is still their default room.
+	player, err := getPlayerActionTargetInRoom(int(candidate.PlayerID.Int64), roomID)
 	if err != nil {
 		return result, err
 	}
@@ -221,8 +223,8 @@ func recoverTShockUnbanOutbox(id int64, operator, note string) (TShockUnbanOutbo
 	var currentRoomID int
 	var currentlyBanned bool
 	if err := tx.QueryRow(`
-		SELECT r.name, r.server_type, p.name, p.room_id, p.is_banned
-		FROM players p JOIN rooms r ON r.id = p.room_id
+		SELECT r.name, r.server_type, p.name, r.id, p.is_banned
+		FROM players p JOIN rooms r ON r.id = `+playerActionRoomForSQL(roomID)+`
 		WHERE p.id = ? AND r.id = ?
 	`, candidate.PlayerID.Int64, candidate.RoomID.Int64).Scan(
 		&currentRoomName, &currentServerType, &currentPlayerName, &currentRoomID, &currentlyBanned,

@@ -379,7 +379,7 @@
               @click="startSteamCMDSetup"
             >
               <Loader2 v-if="installingSteamCMD" class="w-5 h-5 mr-2 animate-spin" />
-              {{ installingSteamCMD ? t('install.installingSteamcmd') : t('install.installSteamcmd') }}
+              {{ installingSteamCMD ? t('install.installingSteamcmd') : t(dependenciesOnlySetup ? 'install.installSteamcmdDeps' : 'install.installSteamcmd') }}
             </Button>
             <Button v-else-if="steamcmdReady" variant="default" class="w-full py-5" @click="goToWorkshop">{{ t('install.goToWorkshop') }}</Button>
             <Button v-else-if="!statusError" variant="secondary" class="w-full py-5" :disabled="statusLoading" @click="loadSteamCMDStatus">{{ t('install.refreshComponents') }}</Button>
@@ -574,7 +574,7 @@ const uninstallTShockDialog = reactive({ visible: false, type: 'vanilla' as Game
 const pluginModeDialog = reactive({ visible: false })
 
 const { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
-  installingSteamCMD, canStartSteamCMDSetup, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
+  installingSteamCMD, canStartSteamCMDSetup, dependenciesOnlySetup, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
 const gameInfo = ref<GameInfoState>({
   vanilla: { installed: false, version: '-', size: '-', path: '' },
   tmodloader: { installed: false, version: '-', size: '-', path: '' },
@@ -607,7 +607,7 @@ const steamcmdStatusLabel = computed(() => {
 })
 const workshopStateText = computed(() => {
   if (!statusKnown.value) return t('install.steamcmdChecking')
-  if (installingSteamCMD.value) return t('install.steamcmdSetupDesc')
+  if (installingSteamCMD.value) return t(dependenciesOnlySetup.value ? 'install.steamcmdDepsSetupDesc' : 'install.steamcmdSetupDesc')
   if (steamcmdReady.value) return t('install.workshopAllReady')
   if (!steamcmdStatus.value.depsInstalled) return t('install.workshopMissingDeps')
   return steamcmdStatus.value.detail || t('install.workshopNoSteamcmd')

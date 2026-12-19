@@ -80,8 +80,16 @@ func getPluginServerUnlocked(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 func getServerIP() string {
-	if publicIP := getConfiguredPublicIP(); publicIP != "" && publicIP != "-" {
+	publicIP, detecting := getConfiguredPublicIPStatus()
+	if publicIP != "" && publicIP != "-" {
 		return publicIP
+	}
+	// Detecting only until the first lookup has finished. A failed lookup
+	// ("-") is retried in the background every minute; showing "detecting"
+	// for each retry made the label flip on hosts where it always fails
+	// (outbound traffic only through a proxy, which the lookup bypasses).
+	if detecting && publicIP == "" {
+		return "正在检测公网IP"
 	}
 	return "未配置公网IP"
 }

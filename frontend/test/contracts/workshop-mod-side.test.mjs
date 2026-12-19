@@ -20,7 +20,7 @@ function loadModule(path, context = {}) {
   return exports
 }
 
-const helpers = loadModule('../../src/features/mods/workshopSearch.ts', { URL })
+const helpers = loadModule('../../src/features/mods/workshopSearch.ts', { URL, AbortController })
 const zhCN = loadModule('../../src/locales/zh-CN.ts').default
 const enUS = loadModule('../../src/locales/en-US.ts').default
 const workshopView = read('../../src/features/mods/views/Workshop.vue')
@@ -62,10 +62,12 @@ function mountLoadMods(selectedType, response) {
   const context = createContext({
     workshopBlocked: ref(false), loading: ref(false), mods: ref([]), totalMods: ref(0),
     currentPage: ref(2), pageSize: ref(10), searchKeyword: ref(''), sortBy: ref('trend_days'),
-    selectedType: ref(selectedType), modTypeFilter: ref('all'), apiKeyNotice: ref(null),
+    selectedType: ref(selectedType), modTypeFilter: ref('all'), apiKeyNotice: ref(null), staleResult: ref(null),
+    searchRequests: helpers.createLatestRequestTracker(),
     queryMods: async () => response,
     classifyWorkshopSearchError: helpers.classifyWorkshopSearchError,
     filterWorkshopModsByType: helpers.filterWorkshopModsByType,
+    workshopStaleResult: helpers.workshopStaleResult,
     message: { error() {} },
     t: key => key,
   })

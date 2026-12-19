@@ -260,12 +260,16 @@
             {{ roomFormError }}
           </p>
 
+          <p v-if="usesExistingWorldSettings" class="text-xs text-muted-foreground">
+            {{ t('rooms.existingWorldSettingsHint') }}
+          </p>
+
           <div class="grid grid-cols-2 gap-4">
             <div class="space-y-2">
               <label class="text-sm font-medium">{{ t('rooms.worldSize') }}</label>
               <select
                 v-model="formData.worldSize"
-                :disabled="isEditMode"
+                :disabled="isEditMode || usesExistingWorldSettings"
                 class="flex h-10 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
               >
                 <option value="small">{{ t('rooms.small') }}</option>
@@ -277,7 +281,7 @@
               <label class="text-sm font-medium">{{ t('rooms.difficulty') }}</label>
               <select
                 v-model="formData.difficulty"
-                :disabled="isEditMode"
+                :disabled="isEditMode || usesExistingWorldSettings"
                 class="flex h-10 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
               >
                 <option value="journey">{{ t('rooms.difficultyJourney') }}</option>
@@ -287,20 +291,21 @@
               </select>
             </div>
           </div>
+          <p class="text-xs text-muted-foreground">{{ t('rooms.difficultyHint') }}</p>
 
           <div class="grid grid-cols-2 gap-4">
             <div class="space-y-2">
               <label class="text-sm font-medium">{{ t('rooms.evilType') }}</label>
               <select
                 v-model="formData.evilType"
-                :disabled="isEditMode || !canChooseRoomEvilType(formData.serverType)"
+                :disabled="isEditMode || usesExistingWorldSettings || !canChooseRoomEvilType(formData.serverType)"
                 class="flex h-10 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
               >
                 <option value="random">{{ t('rooms.evilRandom') }}</option>
                 <option value="corruption">{{ t('rooms.corruption') }}</option>
                 <option value="crimson">{{ t('rooms.crimson') }}</option>
               </select>
-              <p v-if="formData.serverType && !canChooseRoomEvilType(formData.serverType)" class="text-xs text-muted-foreground">
+              <p v-if="formData.serverType && !usesExistingWorldSettings && !canChooseRoomEvilType(formData.serverType)" class="text-xs text-muted-foreground">
                 {{ t('rooms.evilTypeRandomHint') }}
               </p>
             </div>
@@ -309,7 +314,7 @@
               <input
                 v-model="formData.seed"
                 type="text"
-                :disabled="isEditMode"
+                :disabled="isEditMode || usesExistingWorldSettings"
                 :placeholder="t('rooms.seedPlaceholder')"
                 class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
               />
@@ -421,7 +426,7 @@ import { importWorld, type WorldGenerationTask } from '@/api/world'
 import { useSharedWorldGeneration } from '@/features/rooms/composables/useSharedWorldGeneration'
 import { getModProfiles } from '@/api/modConfig'
 import { checkGameInstalled, type InstalledGameStatus, type RoomServerType } from '@/api/system'
-import { DEFAULT_ROOM_EVIL_TYPE, canChooseRoomEvilType, isRoomWorldConflictError, roomEvilTypeForServer, toastRoomActionError } from '@/features/rooms/utils/roomWorld'
+import { DEFAULT_ROOM_EVIL_TYPE, canChooseRoomEvilType, isRoomParameterError, isRoomWorldConflictError, roomEvilTypeForServer, toastRoomActionError } from '@/features/rooms/utils/roomWorld'
 
 import Card from '@/components/ui/card/Card.vue'
 import CardHeader from '@/components/ui/card/CardHeader.vue'
@@ -478,6 +483,11 @@ const canCreateRoom = computed(() => {
   const type = formData.value.serverType
   return !!type && installedServers.value?.[type] === true
 })
+// The world size, difficulty, evil and seed only shape a world the server
+// creates. A room created for an existing world gets that world's own
+// settings, so the new-world settings are disabled with a hint. (While
+// editing they are disabled anyway: a room's world is fixed.)
+const usesExistingWorldSettings = computed(() => !isEditMode.value && formData.value.worldMode === 'existing')
 
 const worldCreateForm = ref({
   name: '',
@@ -636,11 +646,13 @@ const showEditModal = (room: any) => {
 // (ROOM_WORLD_CONFLICT_CODES) are long explanations of what to do: a create
 // conflict stays inline in the dialog (roomFormError) and a start or restart
 // error is toasted for ROOM_WORLD_ERROR_TOAST_MS instead of the 3-second default
-// (toastRoomActionError, shared with the Dashboard).
+// (toastRoomActionError, shared with the Dashboard). A rejected field
+// (ROOM_INVALID_PARAMETER_CODE) is shown inline too.
 const roomRequestOptions = { suppressErrorToast: true }
 const roomFormError = ref('')
+// Any change to the form clears the explanation of the last refusal.
 watch(
-  () => [formData.value.serverType, formData.value.worldMode, formData.value.worldName, formData.value.worldFile],
+  () => ({ ...formData.value }),
   () => { roomFormError.value = '' }
 )
 const reportRoomActionError = (error: unknown) => toastRoomActionError(error, message.error, t)
@@ -687,6 +699,10 @@ const handleSave = async () => {
       // name that already belongs to another world (WORLD_NAME_CONFLICT).
       await createRoom({
         ...payload,
+        // The seed only shapes a world the server creates. With an existing
+        // world its input is disabled, so a seed typed before switching (and
+        // refused by the backend) could not be fixed: it is not sent.
+        seed: usesExistingWorldSettings.value ? '' : payload.seed,
         evilType: roomEvilTypeForServer(formData.value.serverType, formData.value.evilType),
         worldSource: formData.value.worldMode
       }, roomRequestOptions)
@@ -695,9 +711,9 @@ const handleSave = async () => {
     createModalVisible.value = false
     loadData()
   } catch (error: any) {
-    // The dialog stays open; a world error is shown next to the world fields
-    // until the user changes them.
-    if (createModalVisible.value && isRoomWorldConflictError(error)) {
+    // The dialog stays open; a world error or a rejected field is shown in
+    // the form until the user changes it.
+    if (createModalVisible.value && (isRoomWorldConflictError(error) || isRoomParameterError(error))) {
       roomFormError.value = error.message
     } else {
       reportRoomActionError(error)

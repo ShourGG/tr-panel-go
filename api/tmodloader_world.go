@@ -112,7 +112,10 @@ func prepareTModLoaderRoomWorld(roomDir string, configuredWorldFile string, opti
 			continue
 		}
 
-		candidateWorld := candidate.basePath + ".wld"
+		// The existing-world list offers a world whose extension differs in
+		// case (Foo.TWLD with Foo.WLD, imported before v1.5.5), so the
+		// candidate files are looked up the same way.
+		candidateWorld := resolveWorldFilePath(candidate.basePath + ".wld")
 		candidateExists, inspectErr := regularNonEmptyFile(candidateWorld)
 		if inspectErr != nil {
 			if invalidCandidateErr == nil {
@@ -135,7 +138,7 @@ func prepareTModLoaderRoomWorld(roomDir string, configuredWorldFile string, opti
 			return result, nil
 		}
 
-		candidateSidecar := candidate.basePath + ".twld"
+		candidateSidecar := resolveWorldFilePath(candidate.basePath + ".twld")
 		if exists, inspectErr := regularFileExists(candidateSidecar); inspectErr != nil {
 			if invalidCandidateErr == nil {
 				invalidCandidateErr = fmt.Errorf("inspect %s tModLoader sidecar: %w", candidate.source, inspectErr)
@@ -244,7 +247,9 @@ func copyTModLoaderWorldSet(sourceBasePath string, targetBasePath string) (err e
 		return nil
 	}
 
-	sourceWorld := sourceBasePath + ".wld"
+	// Source files may differ in the extension's case (see
+	// prepareTModLoaderRoomWorld); the copies always get lower-case names.
+	sourceWorld := resolveWorldFilePath(sourceBasePath + ".wld")
 	if exists, inspectErr := regularNonEmptyFile(sourceWorld); inspectErr != nil {
 		return inspectErr
 	} else if !exists {
@@ -273,7 +278,7 @@ func copyTModLoaderWorldSet(sourceBasePath string, targetBasePath string) (err e
 		".twld",
 		".wld",
 	} {
-		sourcePath := sourceBasePath + suffix
+		sourcePath := resolveWorldFilePath(sourceBasePath + suffix)
 		exists, inspectErr := regularFileExists(sourcePath)
 		if inspectErr != nil {
 			return inspectErr

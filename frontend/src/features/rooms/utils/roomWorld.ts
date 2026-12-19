@@ -30,6 +30,17 @@ export function isRoomWorldConflictError(error: unknown): boolean {
   return status === 409 && typeof code === 'string' && ROOM_WORLD_CONFLICT_CODES.includes(code)
 }
 
+// 400 code of a room create or update the backend refuses because of one
+// field: a value outside the accepted list, a port or player count out of
+// range, or a line break or other control character in a text field. The
+// message names the field, so the room dialog shows it next to the form.
+export const ROOM_INVALID_PARAMETER_CODE = 'INVALID_ROOM_PARAMETER'
+
+export function isRoomParameterError(error: unknown): boolean {
+  const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown }
+  return status === 400 && code === ROOM_INVALID_PARAMETER_CODE
+}
+
 // Reports a failed room action (create, update, start, restart, stop, delete) once.
 // The caller sends the request with { suppressErrorToast: true }, so the API client
 // does not toast it as well. A world error is shown for ROOM_WORLD_ERROR_TOAST_MS

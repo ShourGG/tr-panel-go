@@ -12,8 +12,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// downloadTicketPathPrefixes are the ticket routes below: the path segment is a
+// signed download credential and must not reach the access log.
+var downloadTicketPathPrefixes = []string{"/api/downloads/backups/", "/api/downloads/files/"}
+
 func SetupRouter(webFS fs.FS) *gin.Engine {
-	r := gin.Default()
+	// gin.Default() minus its stock logger, which wrote ?token= (the admin JWT
+	// on WebSocket and download URLs) and download tickets into the journal.
+	// gin's debug-mode trailing-slash redirect line bypasses middleware, so its
+	// writer is redacted too.
+	middleware.RedactGinDebugOutput(downloadTicketPathPrefixes...)
+	r := gin.New()
+	r.Use(
+		middleware.AccessLogger(nil, downloadTicketPathPrefixes...),
+		middleware.Recovery(nil, downloadTicketPathPrefixes...),
+	)
 	if err := configureTrustedProxies(r); err != nil {
 		panic(err)
 	}

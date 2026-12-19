@@ -142,6 +142,42 @@ func TestDotNetPackageCommandHelperProcess(t *testing.T) {
 			os.Exit(100)
 		}
 		os.Exit(0)
+	case "update-other-source-404", "update-other-source-no-release-file", "update-other-source-404-dotnet-fails-lenient",
+		"update-other-source-404-unnamed-lenient-failure":
+		// A persistent failure of a source: apt's default mode turns a
+		// transient fetch failure into a warning, but still exits 100 for a
+		// 404 Not Found of an index file or a repository without a Release
+		// file. The output of "update-other-source-404" is the one of the
+		// v1.5.5 QA run (panel-n1-literal.log), where the install stopped after
+		// reporting the sources as ignored.
+		commandLine := strings.Join(args, " ")
+		if strings.HasPrefix(commandLine, "apt-get update") {
+			strict := strings.Contains(commandLine, "APT::Update::Error-Mode=any")
+			level := "W:"
+			if strict {
+				level = "E:"
+			}
+			fmt.Println(level + " Failed to fetch http://trqa-nonexistent.invalid/ubuntu/dists/stable/InRelease  Could not resolve 'trqa-nonexistent.invalid'")
+			switch {
+			case mode == "update-other-source-no-release-file":
+				fmt.Println("E: The repository 'https://download.example.com/apt stable Release' does not have a Release file.")
+				fmt.Println("N: Updating from such a repository can't be done securely, and is therefore disabled by default.")
+			case mode == "update-other-source-404-unnamed-lenient-failure" && !strict:
+				// A failure that names no source, such as a failing
+				// APT::Update::Post-Invoke hook.
+				fmt.Println("E: Problem executing scripts APT::Update::Post-Invoke-Success 'if /usr/bin/test -w /var/lib/command-not-found/ ; then fi'")
+				fmt.Println("E: Sub-process returned an error code")
+			default:
+				fmt.Println("E: Failed to fetch https://packages.microsoft.com/repos/trqa-nonexistent/dists/stable/main/binary-amd64/Packages  404  Not Found [IP: 13.107.213.74 443]")
+			}
+			if mode == "update-other-source-404-dotnet-fails-lenient" && !strict {
+				// The .NET source was refreshed by the strict update and fails now.
+				fmt.Println("E: Failed to fetch https://ppa.launchpadcontent.net/dotnet/backports/ubuntu/dists/noble/main/binary-amd64/Packages  404  Not Found [IP: 185.125.190.80 443]")
+			}
+			fmt.Println(level + " Some index files failed to download. They have been ignored, or old ones used instead.")
+			os.Exit(100)
+		}
+		os.Exit(0)
 	default:
 		os.Exit(2)
 	}

@@ -83,19 +83,20 @@ func GetBannedPlayers(c *gin.Context) {
 }
 
 func KickPlayer(c *gin.Context) {
-	player, room, unlock, err := lockPlayerActionTarget(c.Param("id"))
+	player, room, unlock, err := lockPlayerActionTarget(c.Param("id"), c.Query("roomId"))
 	if err != nil {
 		writePlayerActionError(c, err)
 		return
 	}
 	defer unlock()
 
-	if player.Status != "online" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("玩家当前不在线"))
-		return
-	}
 	if err := validatePlayerCommandField("玩家名", player.Name); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
+		return
+	}
+	// Online in the room the player list shows (getPlayerActionTargetInRoom).
+	if player.Status != "online" {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("玩家当前不在线"))
 		return
 	}
 
@@ -151,7 +152,7 @@ func BanPlayer(c *gin.Context) {
 		reason = "面板封禁"
 	}
 
-	player, room, unlock, err := lockPlayerActionTarget(c.Param("id"))
+	player, room, unlock, err := lockPlayerActionTarget(c.Param("id"), c.Query("roomId"))
 	if err != nil {
 		writePlayerActionError(c, err)
 		return
@@ -231,7 +232,7 @@ func BanPlayer(c *gin.Context) {
 }
 
 func UnbanPlayer(c *gin.Context) {
-	player, room, unlock, err := lockPlayerActionTarget(c.Param("id"))
+	player, room, unlock, err := lockPlayerActionTarget(c.Param("id"), c.Query("roomId"))
 	if err != nil {
 		writePlayerActionError(c, err)
 		return
@@ -303,14 +304,15 @@ func UnbanPlayer(c *gin.Context) {
 }
 
 var (
-	errInvalidPlayerID       = fmt.Errorf("无效的玩家ID")
-	errPlayerNotFound        = fmt.Errorf("玩家不存在")
-	errPlayerRoomNotFound    = fmt.Errorf("房间不存在")
-	errPlayerRoomUnavailable = fmt.Errorf("玩家当前不在可操作的房间中")
-	errPlayerRoomChanged     = fmt.Errorf("玩家所在房间已变化，请重试")
-	errPlayerRoomNotRunning  = fmt.Errorf("目标房间当前未运行")
-	errPlayerProcessMissing  = fmt.Errorf("目标房间进程不可用")
-	errPlayerProcessMismatch = fmt.Errorf("目标房间进程身份不匹配")
+	errInvalidPlayerID           = fmt.Errorf("无效的玩家ID")
+	errInvalidPlayerActionRoomID = fmt.Errorf("无效的房间ID")
+	errPlayerNotFound            = fmt.Errorf("玩家不存在")
+	errPlayerRoomNotFound        = fmt.Errorf("房间不存在")
+	errPlayerRoomUnavailable     = fmt.Errorf("玩家当前不在可操作的房间中")
+	errPlayerRoomChanged         = fmt.Errorf("玩家所在房间已变化，请重试")
+	errPlayerRoomNotRunning      = fmt.Errorf("目标房间当前未运行")
+	errPlayerProcessMissing      = fmt.Errorf("目标房间进程不可用")
+	errPlayerProcessMismatch     = fmt.Errorf("目标房间进程身份不匹配")
 	// These sentinels make the command-vs-database crash window explicit.  A
 	// runtime command cannot be rolled back by SQLite, so callers must surface
 	// the state as reconciliation-required instead of reporting a generic
@@ -341,55 +343,89 @@ func queryPlayers(statusFilter string, roomID int) ([]PlayerListItem, error) {
 	filters := make([]string, 0, 3)
 	args := make([]interface{}, 0, 3)
 
-	if roomID > 0 {
-		filters = append(filters, "p.room_id = ?")
-		args = append(args, roomID)
-	}
-
+	// Online means the shared presence predicate (see livePlayerPresenceSQL),
+	// so this list, its online flags, the dashboard and the room and stats
+	// counts agree. A banned player who is still connected is online too: they
+	// occupy a slot in the room count and must stay visible to be kicked.
 	switch statusFilter {
 	case "", "online":
-		filters = append(filters, "COALESCE(p.status, 'offline') = 'online'", "COALESCE(p.is_banned, 0) = 0")
+		if roomID > 0 {
+			filters = append(filters, "EXISTS (SELECT 1 FROM player_presence WHERE player_presence.player_id = p.id AND player_presence.room_id = ?)")
+			args = append(args, roomID)
+		} else {
+			filters = append(filters, "online_player.player_id IS NOT NULL")
+		}
 	case "all":
 		filters = append(filters, "COALESCE(p.is_banned, 0) = 0")
 	case "banned":
 		filters = append(filters, "COALESCE(p.is_banned, 0) = 1")
 	case "offline":
-		filters = append(filters, "COALESCE(p.status, 'offline') != 'online'", "COALESCE(p.is_banned, 0) = 0")
+		filters = append(filters, "online_player.player_id IS NULL", "COALESCE(p.is_banned, 0) = 0")
 	default:
 		return nil, fmt.Errorf("无效的玩家状态过滤条件")
 	}
+	if roomID > 0 && statusFilter != "" && statusFilter != "online" {
+		filters = append(filters, "p.room_id = ?")
+		args = append(args, roomID)
+	}
+
+	// The room a row shows, and the join time of the session there. The
+	// players row keeps one room per name, which lags behind a room switch
+	// and is shared by same-named players in two rooms, so an online player
+	// is shown in the room of their newest live session (playerLiveRoomSQL),
+	// and in the online list of one room in that room, where the filter
+	// found them online. A player who is not online keeps the last room.
+	shownRoomSQL := `COALESCE(` + playerLiveRoomSQL + `, p.room_id, 0)`
+	var shownRoomArgs []interface{}
+	if (statusFilter == "" || statusFilter == "online") && roomID > 0 {
+		shownRoomSQL = `CAST(? AS INTEGER)`
+		shownRoomArgs = append(shownRoomArgs, roomID)
+	}
+	args = append(shownRoomArgs, args...)
 
 	query := `
+		WITH ` + playerPresenceCTE + `,
+		listed_player AS (
+			SELECT p.id AS player_id, ` + shownRoomSQL + ` AS shown_room_id
+			FROM players p
+		)
 		SELECT
 			p.id,
 			p.name,
 			COALESCE(p.ip, ''),
-			COALESCE(p.room_id, 0),
+			listed_player.shown_room_id,
 			COALESCE(r.name, ''),
 			COALESCE(r.server_type, ''),
 			COALESCE(ps.login_count, 0),
 			COALESCE(ps.total_play_time, 0) + ` + activeSessionPlayTimeSQL + `,
-			COALESCE(p.status, 'offline'),
+			CASE WHEN online_player.player_id IS NULL THEN 'offline' ELSE 'online' END,
 			COALESCE(p.is_banned, 0),
 			COALESCE(p.last_seen, p.created_at),
 			(
-				SELECT ps2.join_time
-				FROM player_sessions ps2
-				WHERE ps2.player_id = p.id AND ps2.leave_time IS NULL
-				ORDER BY ps2.join_time DESC
+				SELECT shown_session.join_time
+				FROM player_sessions shown_session
+				JOIN rooms shown_session_room ON shown_session_room.id = shown_session.room_id
+				WHERE shown_session.player_id = p.id AND shown_session.leave_time IS NULL
+					AND shown_session.room_id = listed_player.shown_room_id
+					AND shown_session_room.status IN ` + liveRoomStatusesSQL + `
+				ORDER BY julianday(shown_session.join_time) DESC, shown_session.id DESC
 				LIMIT 1
 			)
 		FROM players p
-		LEFT JOIN rooms r ON p.room_id = r.id
+		JOIN listed_player ON listed_player.player_id = p.id
+		LEFT JOIN online_player ON online_player.player_id = p.id
+		LEFT JOIN rooms r ON r.id = listed_player.shown_room_id
 		LEFT JOIN player_stats ps ON p.id = ps.player_id
 	`
 	if len(filters) > 0 {
 		query += " WHERE " + strings.Join(filters, " AND ")
 	}
+	// Times are compared as instants: last_login_time is written with the
+	// server's offset, last_seen/created_at as CURRENT_TIMESTAMP UTC.
 	query += `
 		ORDER BY
-			CASE WHEN COALESCE(p.status, 'offline') = 'online' THEN 0 ELSE 1 END,
-			COALESCE(ps.last_login_time, p.last_seen, p.created_at) DESC,
+			CASE WHEN online_player.player_id IS NULL THEN 1 ELSE 0 END,
+			julianday(COALESCE(ps.last_login_time, p.last_seen, p.created_at)) DESC,
 			p.name COLLATE NOCASE ASC
 	`
 
@@ -513,15 +549,34 @@ func parsePlayerActionID(rawID string) (int, error) {
 }
 
 func getPlayerActionTargetByID(id int) (*playerActionTarget, error) {
+	return getPlayerActionTargetInRoom(id, 0)
+}
+
+// getPlayerActionTargetInRoom resolves the player id for kick, ban and unban
+// from the list row of room requestedRoomID (0: a request without a room).
+func getPlayerActionTargetInRoom(id int, requestedRoomID int) (*playerActionTarget, error) {
 	target := &playerActionTarget{}
 	if db.DB == nil {
 		return nil, fmt.Errorf("玩家数据库未初始化")
 	}
+	// Kick, ban and unban act on the room the player list shows the player in
+	// (see queryPlayers and playerActionRoomForSQL): the requested room while
+	// the player is online in it, else the room of their newest live session,
+	// else the last room of the players row. Status is the shared presence
+	// predicate in that room, not players.status, which can lag behind a live
+	// session or still say online after the room stopped.
 	err := db.DB.QueryRow(`
-		SELECT p.id, p.name, COALESCE(p.ip, ''), COALESCE(p.room_id, 0), COALESCE(r.name, ''), COALESCE(r.server_type, ''), COALESCE(p.status, 'offline'), COALESCE(p.is_banned, 0)
-		FROM players p
-		LEFT JOIN rooms r ON p.room_id = r.id
-		WHERE p.id = ?
+		SELECT action_player.id, action_player.name, COALESCE(action_player.ip, ''), action_player.action_room_id,
+			COALESCE(r.name, ''), COALESCE(r.server_type, ''),
+			CASE WHEN `+playerPresentInRoomSQL("action_player.id", "action_player.action_room_id")+`
+				THEN 'online' ELSE 'offline' END,
+			COALESCE(action_player.is_banned, 0)
+		FROM (
+			SELECT p.id, p.name, p.ip, p.is_banned, `+playerActionRoomForSQL(requestedRoomID)+` AS action_room_id
+			FROM players p
+			WHERE p.id = ?
+		) action_player
+		LEFT JOIN rooms r ON r.id = action_player.action_room_id
 	`, id).Scan(&target.ID, &target.Name, &target.IP, &target.RoomID, &target.RoomName, &target.RoomType, &target.Status, &target.IsBanned)
 	if err == sql.ErrNoRows {
 		return nil, errPlayerNotFound
@@ -532,17 +587,29 @@ func getPlayerActionTargetByID(id int) (*playerActionTarget, error) {
 	return target, nil
 }
 
-func lockPlayerActionTarget(rawID string) (*playerActionTarget, *models.Room, func(), error) {
+// lockPlayerActionTarget resolves the player rawID for kick, ban and unban
+// and takes the mutation lock of the room the action goes to. rawRoomID is
+// the request's roomId, the room of the list row the action was clicked in
+// (empty: no room). A player who is no longer in that room is refused with
+// errPlayerRoomChanged rather than acted on in another room.
+func lockPlayerActionTarget(rawID string, rawRoomID string) (*playerActionTarget, *models.Room, func(), error) {
 	id, err := parsePlayerActionID(rawID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	snapshot, err := getPlayerActionTargetByID(id)
+	requestedRoomID, err := parseOptionalRoomID(rawRoomID)
+	if err != nil {
+		return nil, nil, nil, errInvalidPlayerActionRoomID
+	}
+	snapshot, err := getPlayerActionTargetInRoom(id, requestedRoomID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if snapshot.RoomID <= 0 {
 		return nil, nil, nil, errPlayerRoomUnavailable
+	}
+	if requestedRoomID > 0 && snapshot.RoomID != requestedRoomID {
+		return nil, nil, nil, errPlayerRoomChanged
 	}
 
 	lockedRoomID := snapshot.RoomID
@@ -557,7 +624,7 @@ func lockPlayerActionTarget(rawID string) (*playerActionTarget, *models.Room, fu
 		}
 	}()
 
-	current, err := getPlayerActionTargetByID(id)
+	current, err := getPlayerActionTargetInRoom(id, requestedRoomID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -594,7 +661,7 @@ func writePlayerActionFailure(c *gin.Context, prefix string, err error) {
 
 func playerActionErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, errInvalidPlayerID):
+	case errors.Is(err, errInvalidPlayerID), errors.Is(err, errInvalidPlayerActionRoomID):
 		return http.StatusBadRequest
 	case errors.Is(err, errPlayerNotFound), errors.Is(err, errPlayerRoomNotFound):
 		return http.StatusNotFound
@@ -813,13 +880,21 @@ func validatePersistedPlayerCommandTargetIdentity(player *playerActionTarget, ro
 		persistedRoomID, persistedPID                             int64
 		persistedGeneration                                       sql.NullInt64
 	)
+	// The player's room and status as getPlayerActionTargetInRoom derives them
+	// for a request naming the room the command goes to: the player must still
+	// be online in it, or it must still be their default action room.
 	err := db.DB.QueryRow(`
-		SELECT p.name, COALESCE(p.status, 'offline'),
+		SELECT action_player.name,
+		       CASE WHEN `+playerPresentInRoomSQL("action_player.id", "action_player.action_room_id")+`
+		            THEN 'online' ELSE 'offline' END,
 		       COALESCE(r.id, 0), COALESCE(r.name, ''), COALESCE(r.server_type, ''),
 		       COALESCE(r.status, ''), COALESCE(r.pid, 0), COALESCE(r.process_generation, 0)
-		FROM players p
-		LEFT JOIN rooms r ON p.room_id = r.id
-		WHERE p.id = ?
+		FROM (
+			SELECT p.id, p.name, `+playerActionRoomForSQL(room.ID)+` AS action_room_id
+			FROM players p
+			WHERE p.id = ?
+		) action_player
+		LEFT JOIN rooms r ON r.id = action_player.action_room_id
 	`, player.ID).Scan(
 		&persistedPlayerName, &persistedPlayerStatus,
 		&persistedRoomID, &persistedRoomName, &persistedRoomType,
@@ -925,7 +1000,14 @@ func persistPlayerBanStateTx(tx *sql.Tx, player *playerActionTarget, banned bool
 	if tx == nil || player == nil || player.ID <= 0 || player.RoomID <= 0 {
 		return fmt.Errorf("无效的玩家封禁状态")
 	}
-	result, err := tx.Exec(`UPDATE players SET is_banned = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ? AND room_id = ?`, banned, player.ID, player.RoomID)
+	// The player must still be in the room the action was taken in, derived
+	// as getPlayerActionTargetInRoom does for a request naming that room.
+	result, err := tx.Exec(`
+		UPDATE players SET is_banned = ?, last_seen = CURRENT_TIMESTAMP
+		WHERE id = ? AND EXISTS (
+			SELECT 1 FROM players p WHERE p.id = players.id AND `+playerActionRoomForSQL(player.RoomID)+` = ?
+		)
+	`, banned, player.ID, player.RoomID)
 	if err != nil {
 		return fmt.Errorf("update local player state: %w", err)
 	}
