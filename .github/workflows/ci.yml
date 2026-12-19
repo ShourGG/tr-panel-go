@@ -1,0 +1,94 @@
+# Runs the same gates as tools/build-release.ps1 on every pull request and on
+# pushes to main, on Linux (the platform the panel ships for). The committed
+# web/dist bundle is not compared here: it is regenerated at release time and
+# its hashes depend on the Windows checkout's line endings.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go test and vet (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "0"
+      JWT_SECRET: test-only-jwt-secret-for-ci-validation-0123456789
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          # Release binaries are built with Go 1.27; go.mod only states the minimum.
+          go-version: "1.27.x"
+      - name: go vet (linux)
+        run: go vet ./...
+      - name: go vet (windows)
+        run: GOOS=windows go vet ./...
+      - name: go test
+        run: go test -count=1 ./...
+      - name: Release-style linux build
+        run: go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/terraria-panel" .
+
+  frontend:
+    name: Frontend contracts, type check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run test:contracts
+      - name: Type check and production build (into a temp dir)
+        run: npm run build -- --outDir "$RUNNER_TEMP/web-dist" --emptyOutDir
+
+  audit:
+    # Separate job: a newly published advisory should not hide test results.
+    # The release build requires a clean audit, so a red audit blocks releasing.
+    name: npm audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+      - run: npm audit --audit-level=low
+
+  shell:
+    name: Installer script and whitespace
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: bash -n
+        run: |
+          bash -n tr.sh
+          for f in tools/*.sh; do bash -n "$f"; done
+      - name: tr.sh Steam key helpers
+        run: bash tools/test-tr-steam-api-key.sh
+      - name: Whitespace (git diff --check)
+        if: github.event_name == 'pull_request'
+        run: git diff --check "origin/${{ github.base_ref }}...HEAD"
