@@ -432,7 +432,7 @@ func TestTwoLivePanelsSchedulerAndLogMonitorRecoverDeleteBeforeMutation(t *testi
 		if err != nil {
 			t.Fatalf("open live room log: %v", err)
 		}
-		if _, err := file.WriteString("[Terraria]: Player StagedPeerAlice has joined.\n"); err != nil {
+		if _, err := file.WriteString("[STDOUT] StagedPeerAlice has joined.\n"); err != nil {
 			_ = file.Close()
 			t.Fatalf("append staged join line: %v", err)
 		}

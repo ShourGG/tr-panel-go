@@ -56,7 +56,7 @@ func newLifecycleLogMonitorFixture(t *testing.T) (*LogMonitor, *storage.SQLiteRo
 	if err != nil {
 		t.Fatalf("create room log: %v", err)
 	}
-	if _, err := logFile.WriteString("[Terraria]: LifecycleAlice has joined.\n"); err != nil {
+	if _, err := logFile.WriteString("[STDOUT] LifecycleAlice has joined.\n"); err != nil {
 		t.Fatalf("write room log: %v", err)
 	}
 	if err := logFile.Close(); err != nil {
@@ -271,7 +271,7 @@ func TestLogMonitorSkipsOldLogTailWhenRuntimeGenerationChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open room log for stale-tail fixture: %v", err)
 	}
-	if _, err := file.WriteString("[Terraria]: LifecycleAlice has joined.\n"); err != nil {
+	if _, err := file.WriteString("[STDOUT] LifecycleAlice has joined.\n"); err != nil {
 		_ = file.Close()
 		t.Fatalf("append stale join: %v", err)
 	}
@@ -293,7 +293,7 @@ func TestLogMonitorSkipsOldLogTailWhenRuntimeGenerationChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen room log for current-generation event: %v", err)
 	}
-	if _, err := file.WriteString("[Terraria]: LifecycleAlice has left.\n"); err != nil {
+	if _, err := file.WriteString("[STDOUT] LifecycleAlice has left.\n"); err != nil {
 		_ = file.Close()
 		t.Fatalf("append current-generation leave: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestLogMonitorUsesCapturedGenerationBoundaryBeforeNextPoll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open room log for pre-restart tail: %v", err)
 	}
-	if _, err := file.WriteString("[Terraria]: LifecycleAlice has joined.\n"); err != nil {
+	if _, err := file.WriteString("[STDOUT] LifecycleAlice has joined.\n"); err != nil {
 		_ = file.Close()
 		t.Fatalf("append previous-generation tail: %v", err)
 	}
@@ -348,7 +348,7 @@ func TestLogMonitorUsesCapturedGenerationBoundaryBeforeNextPoll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen room log for early current-generation event: %v", err)
 	}
-	if _, err := file.WriteString("[Terraria]: LifecycleAlice has left.\n"); err != nil {
+	if _, err := file.WriteString("[STDOUT] LifecycleAlice has left.\n"); err != nil {
 		_ = file.Close()
 		t.Fatalf("append early current-generation leave: %v", err)
 	}
@@ -383,7 +383,7 @@ func TestLogMonitorReadsTruncatedLogForNewRuntimeGeneration(t *testing.T) {
 	monitor.processRoomLog(room)
 
 	logPath := config.RoomLogFile(room.ID)
-	if err := os.WriteFile(logPath, []byte("[Terraria]: LifecycleBob has joined.\n"), 0644); err != nil {
+	if err := os.WriteFile(logPath, []byte("[STDOUT] LifecycleBob has joined.\n"), 0644); err != nil {
 		t.Fatalf("replace truncated room log: %v", err)
 	}
 	generation = 2

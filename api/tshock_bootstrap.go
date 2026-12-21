@@ -3,10 +3,10 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -95,7 +95,8 @@ func getTShockBootstrapStatus() TShockBootstrapStatus {
 	}
 
 	if status.Installed {
-		status.RuntimeReady = isRequiredDotNetRuntimeInstalled(getRequiredDotNetRuntime(status.TShockVersion))
+		// A runtime check that timed out counts as not ready.
+		status.RuntimeReady, _ = checkRequiredDotNetRuntime(getRequiredDotNetRuntime(status.TShockVersion), dotnetRuntimeCheckNow)
 	}
 
 	storageType, dbPath, configExists, configErr := getTShockStorageInfo()
@@ -447,22 +448,53 @@ func getRequiredDotNetRuntime(version string) string {
 	return "6.0"
 }
 
-func isRequiredDotNetRuntimeInstalled(required string) bool {
+// dotnetRuntimeListProbe runs dotnet --list-runtimes for the TShock runtime
+// checks. GET /api/system/info, which the dashboard polls every 5s, makes
+// one for every running TShock room, so a stalled dotnet host (for example
+// one installed on an unresponsive network mount) must not hold the request;
+// see statusCommandProbe and dotnetRuntimeCheckMode.
+var dotnetRuntimeListProbe = newStatusCommandProbe("dotnet --list-runtimes", "期间仪表盘不显示 TShock 版本，启动房间、安装等操作仍会重新检查，超时则提示运行时检查超时；请检查 dotnet 安装，例如是否位于无响应的网络挂载上", runStatusCommandCombined)
+
+// dotnetRuntimeCheckMode says how checkRequiredDotNetRuntime runs dotnet
+// --list-runtimes.
+type dotnetRuntimeCheckMode int
+
+const (
+	// dotnetRuntimeCheckNow runs dotnet now, even right after a run timed
+	// out (statusCommandProbe.outputNow). Starting, restarting, installing
+	// and uninstalling TShock, world generation and the plugin server use
+	// it: one slow dashboard poll must not refuse them.
+	dotnetRuntimeCheckNow dotnetRuntimeCheckMode = iota
+	// dotnetRuntimeCheckPolled fails at once for the retry delay after a run
+	// timed out (statusCommandProbe.output). Only GET /api/system/info, which
+	// the dashboard polls every 5s, uses it.
+	dotnetRuntimeCheckPolled
+)
+
+// checkRequiredDotNetRuntime reports whether the .NET runtime required is
+// installed; false when dotnet is missing or fails. errStatusCommandTimedOut
+// means dotnet did not answer in time, so it is not known whether the runtime
+// is installed.
+func checkRequiredDotNetRuntime(required string, mode dotnetRuntimeCheckMode) (bool, error) {
 	if required == "" {
-		return true
+		return true, nil
 	}
 
-	dotnetPath, err := exec.LookPath("dotnet")
+	listRuntimes := dotnetRuntimeListProbe.outputNow
+	if mode == dotnetRuntimeCheckPolled {
+		listRuntimes = dotnetRuntimeListProbe.output
+	}
+	// exec resolves dotnet on PATH inside the bounded run; a missing dotnet
+	// fails the run like before.
+	output, err := listRuntimes("dotnet", "--list-runtimes")
+	if errors.Is(err, errStatusCommandTimedOut) {
+		return false, err
+	}
 	if err != nil {
-		return false
+		return false, nil
 	}
 
-	output, err := exec.Command(dotnetPath, "--list-runtimes").CombinedOutput()
-	if err != nil {
-		return false
-	}
-
-	return strings.Contains(string(output), "Microsoft.NETCore.App "+required)
+	return strings.Contains(string(output), "Microsoft.NETCore.App "+required), nil
 }
 
 func getRuntimeInstallHint(version string) string {

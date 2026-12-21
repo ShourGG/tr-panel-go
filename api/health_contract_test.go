@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"terraria-panel/buildinfo"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -36,11 +38,13 @@ func TestHealthRouteIsStorageIndependentAndOutsideAPIRateLimits(t *testing.T) {
 			Success bool   `json:"success"`
 			Status  string `json:"status"`
 			Service string `json:"service"`
+			Version string `json:"version"`
 		}
 		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 			t.Fatalf("health request %d returned invalid JSON: %v", requestNumber, err)
 		}
-		if !payload.Success || payload.Status != "ok" || payload.Service != "tr-panel" {
+		// tr.sh's menu [4] reads the version to refuse a downgrade.
+		if !payload.Success || payload.Status != "ok" || payload.Service != "tr-panel" || payload.Version != buildinfo.Version {
 			t.Fatalf("health request %d returned unexpected payload: %+v", requestNumber, payload)
 		}
 	}

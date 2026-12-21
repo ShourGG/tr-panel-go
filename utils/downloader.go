@@ -2,6 +2,8 @@ package utils
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,6 +46,50 @@ func DownloadWithRetry(opts DownloadOptions) error {
 		}
 	}
 	return fmt.Errorf("download failed after %d retries: %v", opts.Retries, lastErr)
+}
+
+// HTTPStatusError is the error of a download whose (final, after redirects)
+// response was not 200 OK, so that a caller can tell a definite answer such
+// as 404 Not Found from a network failure.
+type HTTPStatusError struct {
+	StatusCode int
+	Status     string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return "bad status: " + e.Status
+}
+
+// DownloadLimits bounds one DownloadOnce call.
+type DownloadLimits struct {
+	// IdleTimeout is the downloader's usual timeout: for connecting, for the
+	// response headers and for each read of the body. 0 means none.
+	IdleTimeout time.Duration
+	// Deadline bounds the whole download, so that a source that sends a byte
+	// now and then, never idle for IdleTimeout, cannot hold it forever.
+	// 0 means none.
+	Deadline time.Duration
+	// MaxBytes fails the download as soon as the body would exceed it; no
+	// more than MaxBytes are ever written to the file. 0 means no limit.
+	MaxBytes int64
+}
+
+// DownloadOnce fetches url into filePath from exactly that URL, once: no
+// mirror, no retry. For callers that walk sources and retry rounds themselves,
+// whose own error then reports what they tried (DownloadWithRetry's error
+// would say "after 0 retries" for every single attempt).
+func DownloadOnce(url string, filePath string, limits DownloadLimits) error {
+	ctx := context.Background()
+	if limits.Deadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limits.Deadline)
+		defer cancel()
+	}
+	err := downloadFileContext(ctx, url, filePath, nil, limits.IdleTimeout, limits.MaxBytes)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("download did not finish within %s: %v", limits.Deadline, err)
+	}
+	return err
 }
 
 var defaultGitHubMirrors = []string{
@@ -143,8 +189,14 @@ func normalizeMirrorURL(rawURL string) string {
 	return parsed.String()
 }
 func downloadFile(url string, filepath string, onProgress func(int), timeout time.Duration) error {
+	return downloadFileContext(context.Background(), url, filepath, onProgress, timeout, 0)
+}
+
+// downloadFileContext is downloadFile, cancelled with ctx and, with maxBytes
+// above 0, refusing a body larger than maxBytes.
+func downloadFileContext(ctx context.Context, url string, filepath string, onProgress func(int), timeout time.Duration, maxBytes int64) error {
 	client := newDownloadHTTPClient(timeout)
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return fmt.Errorf("create request failed: %v", err)
 	}
@@ -155,10 +207,13 @@ func downloadFile(url string, filepath string, onProgress func(int), timeout tim
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bad status: %s", resp.Status)
+		return &HTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	totalSize := resp.ContentLength
+	if maxBytes > 0 && totalSize > maxBytes {
+		return fmt.Errorf("declared size %d bytes exceeds the limit of %d bytes", totalSize, maxBytes)
+	}
 	if totalSize > 0 {
 		fmt.Printf("File size: %.2f MB\n", float64(totalSize)/1024/1024)
 	}
@@ -173,8 +228,11 @@ func downloadFile(url string, filepath string, onProgress func(int), timeout tim
 	lastReportTime := time.Now()
 	startTime := time.Now()
 	for {
-		n, err := readDownloadChunk(resp.Body, buf, timeout)
+		n, err := readDownloadChunk(ctx, resp.Body, buf, timeout)
 		if n > 0 {
+			if maxBytes > 0 && downloaded+int64(n) > maxBytes {
+				return fmt.Errorf("body exceeds the limit of %d bytes", maxBytes)
+			}
 			_, writeErr := out.Write(buf[:n])
 			if writeErr != nil {
 				return fmt.Errorf("write file failed: %v", writeErr)
@@ -254,7 +312,10 @@ func newDownloadHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
-func readDownloadChunk(body io.ReadCloser, buffer []byte, timeout time.Duration) (int, error) {
+// readDownloadChunk reads the next chunk of body, failing after timeout
+// without data or once ctx is done. The request carries ctx as well, so even
+// without a timeout a cancelled ctx ends a pending read.
+func readDownloadChunk(ctx context.Context, body io.ReadCloser, buffer []byte, timeout time.Duration) (int, error) {
 	if timeout <= 0 {
 		return body.Read(buffer)
 	}
@@ -277,6 +338,9 @@ func readDownloadChunk(body io.ReadCloser, buffer []byte, timeout time.Duration)
 	case <-timer.C:
 		_ = body.Close()
 		return 0, fmt.Errorf("body read idle timeout after %s", timeout)
+	case <-ctx.Done():
+		_ = body.Close()
+		return 0, fmt.Errorf("body read cancelled: %v", ctx.Err())
 	}
 }
 

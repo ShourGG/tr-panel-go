@@ -2,9 +2,7 @@ package services
 
 import (
 	"database/sql"
-	"fmt"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -63,12 +61,22 @@ func TestHandlePlayerJoinRefreshesExistingPlayerIPAndRoom(t *testing.T) {
 		t.Fatalf("player connection=%q/%d/%q, want refreshed ip/current room/online", ip, roomID, status)
 	}
 
+	// Terraria refuses a second player whose name is online, so a join of
+	// a player who is still in the room is not that player's connection:
+	// the open session and the stored address stay as they are.
 	monitor.handlePlayerJoin("Alice", "203.0.113.26", room.ID)
+	var sessions int
+	var sessionIP string
 	if err := testDB.QueryRow(`SELECT ip FROM players WHERE id = ?`, playerID).Scan(&ip); err != nil {
 		t.Fatalf("read duplicate join player: %v", err)
 	}
-	if ip != "203.0.113.26" {
-		t.Fatalf("duplicate join did not refresh player IP: %q", ip)
+	if err := testDB.QueryRow(`
+		SELECT COUNT(*), MAX(ip_address) FROM player_sessions WHERE player_id = ?
+	`, playerID).Scan(&sessions, &sessionIP); err != nil {
+		t.Fatalf("read duplicate join sessions: %v", err)
+	}
+	if ip != "203.0.113.25" || sessions != 1 || sessionIP != "203.0.113.25" {
+		t.Fatalf("duplicate join changed the online player: ip=%q sessions=%d session ip=%q, want 203.0.113.25 and one session", ip, sessions, sessionIP)
 	}
 }
 
@@ -103,7 +111,7 @@ func TestParseLineRecognizesTerrariaJoinLeaveLogVariantsAndRecordsPlayTime(t *te
 		storage.NewSQLitePlayerDailyStatsStorage(testDB),
 	)
 
-	monitor.parseLine("[STDOUT] [12:34:56] [Server thread/INFO] [Terraria]: Alice has joined.", room.ID)
+	monitor.parseLine("[STDOUT] Alice has joined.", room.ID)
 	var playerID int
 	if err := testDB.QueryRow(`SELECT id FROM players WHERE name = ?`, "Alice").Scan(&playerID); err != nil {
 		t.Fatalf("join log did not create Alice: %v", err)
@@ -134,19 +142,28 @@ func TestParseLineRecognizesTerrariaJoinLeaveLogVariantsAndRecordsPlayTime(t *te
 		t.Fatalf("total play time=%d, want at least 299 seconds", totalPlayTime)
 	}
 
-	variants := []string{
-		"[17:01:02] [Terraria]: Bob (198.51.100.7:4123) has joined.",
-		"Player Carol has joined",
-		"Dave已加入。",
-		"QA319Diag(N/A)加入了服务器。",
-		"[17:01:05] [Terraria]: Bob has left.",
-		"Player Carol has left",
-		"Dave已离开",
-		"QA319Diag离开了游戏。",
+	// No server prints a logger tag or a clock on stdout; such text stays
+	// in front of the sentence and turns the line into chat (": ") or into
+	// part of the name.
+	variants := []struct {
+		line     string
+		wantKind logMonitorEventKind
+		wantName string
+	}{
+		{"[STDOUT] [17:01:02] [Terraria]: Bob (198.51.100.7:4123) has joined.", logMonitorEventNone, ""},
+		{"[STDOUT] Player Carol has joined", logMonitorEventJoin, "Player Carol"},
+		{"[STDOUT] Dave已加入。", logMonitorEventJoin, "Dave"},
+		{"[STDOUT] QA319Diag(N/A)加入了服务器。", logMonitorEventJoin, "QA319Diag"},
+		{"[STDOUT] [17:01:05] [Terraria]: Bob has left.", logMonitorEventNone, ""},
+		{"[STDOUT] 17:01:05 Bob has left.", logMonitorEventLeave, "17:01:05 Bob"},
+		{"[STDOUT] Player Carol has left", logMonitorEventLeave, "Player Carol"},
+		{"[STDOUT] Dave已离开", logMonitorEventLeave, "Dave"},
+		{"[STDOUT] QA319Diag离开了游戏。", logMonitorEventLeave, "QA319Diag"},
 	}
-	for _, line := range variants {
-		if normalized := normalizeLogMonitorLine(line); strings.Contains(normalized, "[Terraria]") {
-			t.Fatalf("logger prefix was not normalized from %q: %q", line, normalized)
+	for _, variant := range variants {
+		event := parseRoomLogEventForTest(variant.line, "vanilla")
+		if event.kind != variant.wantKind || event.playerName != variant.wantName {
+			t.Fatalf("event of %q = kind %d name %q, want kind %d name %q", variant.line, event.kind, event.playerName, variant.wantKind, variant.wantName)
 		}
 	}
 }
@@ -219,9 +236,18 @@ func TestParseLineRecognizesTShockChineseJoinLeaveLogVariants(t *testing.T) {
 	}
 }
 
-func TestNormalizeLogMonitorLineRemovesPrefixesAndAnsi(t *testing.T) {
-	got := normalizeLogMonitorLine(fmt.Sprintf("\x1b[32m[STDOUT] [01:02:03] [Info]: Player Alice has joined.\x1b[0m"))
-	if got != "Player Alice has joined." {
-		t.Fatalf("normalized log line=%q, want %q", got, "Player Alice has joined.")
+// L5: the parser removes the panel prefix at byte 0 and nothing else. ANSI
+// sequences and prefix-like text are server text; a line that does not start
+// with the panel prefix is not server output at all.
+func TestRoomLogLineKeepsAnsiAndPrefixLikeText(t *testing.T) {
+	if _, _, _, ok := parseRoomLogLine("\x1b[32m[STDOUT] [01:02:03] [Info]: Player Alice has joined.\x1b[0m"); ok {
+		t.Fatal("a line starting with an ANSI sequence was read as server output")
+	}
+	_, _, content, ok := parseRoomLogLine("[STDOUT] \x1b[32mPlayer Alice has joined.\x1b[0m")
+	if !ok || content != "\x1b[32mPlayer Alice has joined.\x1b[0m" {
+		t.Fatalf("content=%q ok=%v, want the ANSI sequences kept", content, ok)
+	}
+	if event := parseLogMonitorEvent(content, "vanilla"); event.kind != logMonitorEventNone {
+		t.Fatalf("a line ending in an ANSI sequence was read as event %+v", event)
 	}
 }

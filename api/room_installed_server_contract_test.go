@@ -275,7 +275,7 @@ func writeRoomTShockCore(t *testing.T, version string, runtimeReady bool) {
 	}
 	oldRuntimeCheck := tshockRuntimeInstalled
 	t.Cleanup(func() { tshockRuntimeInstalled = oldRuntimeCheck })
-	tshockRuntimeInstalled = func(string) bool { return runtimeReady }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return runtimeReady, nil }
 }
 
 func writeRoomGameFixtureFile(t *testing.T, name, contents string) {

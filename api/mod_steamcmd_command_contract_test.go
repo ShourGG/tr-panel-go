@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -98,21 +100,100 @@ func TestRunModSteamCMDCommandCapturesNonZeroExitAndOutput(t *testing.T) {
 	}
 }
 
+// manualDeadlineContext expires with context.DeadlineExceeded when the test
+// calls expire instead of when a wall-clock timer fires. Code under test
+// cannot tell it apart from an expired context.WithTimeout.
+type manualDeadlineContext struct {
+	done      chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	err       error
+	expiredAt time.Time
+}
+
+func newManualDeadlineContext() *manualDeadlineContext {
+	return &manualDeadlineContext{done: make(chan struct{})}
+}
+
+func (*manualDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *manualDeadlineContext) Done() <-chan struct{}     { return c.done }
+func (*manualDeadlineContext) Value(any) any               { return nil }
+
+func (c *manualDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *manualDeadlineContext) expire() {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = context.DeadlineExceeded
+		c.expiredAt = time.Now()
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+func (c *manualDeadlineContext) sinceExpired() (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		return 0, false
+	}
+	return time.Since(c.expiredAt), true
+}
+
 func TestRunModSteamCMDCommandKillsStuckProcessOnTimeout(t *testing.T) {
 	useModSteamCMDHelper(t, "timeout")
-	// Starting a fresh test binary costs more than a few scheduler ticks on
-	// Windows; leave enough time for the helper to emit its pre-timeout lines.
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	helperFactory := modSteamCMDCommandContext
+	var command *exec.Cmd
+	modSteamCMDCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		command = helperFactory(ctx, name, args...)
+		return command
+	}
+	// The deadline expires once the helper has printed both pre-timeout lines
+	// and is sleeping. A fixed short timeout would also have to cover starting
+	// a fresh test binary, which takes seconds on a loaded machine, and then
+	// kills the helper before it has printed anything.
+	ctx := newManualDeadlineContext()
+	var sawStdout, sawStderr atomic.Bool
+	expireOncePrinted := func() {
+		if sawStdout.Load() && sawStderr.Load() {
+			ctx.expire()
+		}
+	}
+	onStdout := func(line string) {
+		if strings.Contains(line, "Downloading item") {
+			sawStdout.Store(true)
+			expireOncePrinted()
+		}
+	}
+	onStderr := func(line string) {
+		if strings.Contains(line, "waiting") {
+			sawStderr.Store(true)
+			expireOncePrinted()
+		}
+	}
 	stdoutLog := &commandLogBuffer{}
 	stderrLog := &commandLogBuffer{}
-	startedAt := time.Now()
-	err := runModSteamCMDCommand(ctx, "unused-steamcmd", []string{"+quit"}, stdoutLog, stderrLog, nil, nil, nil)
+	err := runModSteamCMDCommand(ctx, "unused-steamcmd", []string{"+quit"}, stdoutLog, stderrLog, nil, onStdout, onStderr)
+	returnedAfter, expired := ctx.sinceExpired()
+	if !expired {
+		t.Fatalf("helper exited before printing its pre-timeout lines: error=%v", err)
+	}
 	if !errors.Is(err, errModSteamCMDTimeout) {
 		t.Fatalf("runModSteamCMDCommand error=%v, want timeout classification", err)
 	}
-	if elapsed := time.Since(startedAt); elapsed > 4*time.Second {
-		t.Fatalf("stuck SteamCMD was not terminated promptly: %s", elapsed)
+	// Left alone the helper sleeps for 10s and then exits 0.
+	if command == nil || command.ProcessState == nil {
+		t.Fatal("SteamCMD command was not started and waited for")
+	}
+	if command.ProcessState.Success() {
+		t.Fatalf("stuck SteamCMD exited on its own instead of being killed: state=%v", command.ProcessState)
+	}
+	if returnedAfter > 4*time.Second {
+		t.Fatalf("stuck SteamCMD was not terminated promptly: returned %s after the deadline", returnedAfter)
 	}
 	if got := stdoutLog.LastRelevant(); !strings.Contains(got, "Downloading item") {
 		t.Fatalf("stdout diagnostics=%q, want pre-timeout output", got)

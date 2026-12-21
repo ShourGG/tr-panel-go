@@ -17,7 +17,7 @@ func (s *PlayerSession) IsOnline() bool {
 }
 func (s *PlayerSession) GetDurationString() string {
 	if s.Duration == 0 && s.IsOnline() {
-		duration := int(time.Since(s.JoinTime).Seconds())
+		duration := SessionSeconds(s.JoinTime, time.Now())
 		return formatDuration(duration)
 	}
 	return formatDuration(s.Duration)

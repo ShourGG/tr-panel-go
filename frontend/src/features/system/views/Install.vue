@@ -822,6 +822,10 @@ const getUninstalledTShockState = (type: GameType) =>
   (type === 'tshock5' || type === 'tshock6') && !gameInfo.value[type].installed ? gameInfo.value[type].installationState || '' : ''
 const isTShockLeftover = (type: GameType) => TSHOCK_LEFTOVER_STATES.includes(getUninstalledTShockState(type))
 const isTShockDataKept = (type: GameType) => getUninstalledTShockState(type) === 'data-kept'
+// A verified TShock whose .NET runtime check timed out (dotnet did not answer
+// in time) may well be fine: it is neither offered for removal nor for an
+// install, which the backend refuses until the check answers.
+const isTShockRuntimeCheckTimedOut = (type: GameType) => getUninstalledTShockState(type) === 'runtime-check-timeout'
 const getTShockLeftoverUninstallType = (type: GameType) => {
   if (!isTShockLeftover(type)) return ''
   const detected = gameInfo.value[type].detectedVersion || 'unknown'
@@ -841,6 +845,7 @@ const getCardNote = (game: (typeof gameCards.value)[number]) => {
     return t('install.tshockOtherMajorLeftover', { version: game.info.detectedVersion, name: game.title })
   }
   if ((isTShockLeftover(game.key) || isTShockDataKept(game.key)) && game.info.detectionMessage) return game.info.detectionMessage
+  if (!game.info.installed && game.info.installationState === 'runtime-check-timeout' && game.info.detectionMessage) return game.info.detectionMessage
   if (game.key === 'vanilla' && !game.info.installed) {
     return selectedVanillaVersionCode.value ? t('install.vanillaInstallSelection', { version: selectedVanillaVersionLabel.value }) : game.installHint
   }
@@ -853,12 +858,13 @@ const getCardNote = (game: (typeof gameCards.value)[number]) => {
 }
 const getCardNoteClass = (type: GameType) => {
   if (getConflictText(type)) return 'border border-destructive/30 bg-destructive/10 text-destructive text-sm font-semibold'
-  if (hasRuntimeRepairIssue(type) || isTShockLeftover(type)) return 'bg-amber-500/10 text-amber-600 dark:text-amber-500'
+  if (hasRuntimeRepairIssue(type) || isTShockLeftover(type) || isTShockRuntimeCheckTimedOut(type)) return 'bg-amber-500/10 text-amber-600 dark:text-amber-500'
   if (installing.value[type] || updating.value[type] || repairing.value[type] || isActionLocked(type) || (gameInfo.value[type].installed && gameInfo.value[type].updateAvailable)) return 'bg-primary/10 text-primary-foreground dark:text-primary'
   if (gameInfo.value[type].installed) return 'bg-green-500/10 text-green-600 dark:text-green-500'
   return 'bg-muted/50 text-muted-foreground'
 }
-const isInstallDisabled = (type: GameType) => Boolean(getConflictText(type) || isActionLocked(type) || (type === 'vanilla' && !selectedVanillaVersionCode.value))
+const isInstallDisabled = (type: GameType) => Boolean(getConflictText(type) || isActionLocked(type) || (type === 'vanilla' && !selectedVanillaVersionCode.value) ||
+  (isTShockRuntimeCheckTimedOut(type) && !hasRuntimeRepairIssue(type)))
 const getInstallButtonText = (type: GameType, gameName: string) => getConflictText(type) ? t('install.uninstallConflict') : hasRuntimeRepairIssue(type) ? t('install.repairDotnetBtn') : isActionLocked(type) ? t('install.taskRunningBtn') : installing.value[type] ? t('install.installingBtn') : `安装 ${gameName}`
 const getUpdateButtonText = (info: GameInstallInfo) => info.installedVersion ? `更新到 ${info.latestVersion || info.releaseVersion || info.version || '最新版'}` : t('install.overlayUpdate')
 const getProgressTitle = (type: GameType) => progress.value[type]?.action === 'update' ? t('install.progressUpdate') : progress.value[type]?.action === 'repair' ? t('install.progressRepair') : t('install.progressInstall')

@@ -2,10 +2,12 @@ package scheduler
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,24 +110,29 @@ func waitForSchedulerCommandLines(t *testing.T, path string, want int) []string 
 	// to drain its stdin pipe. Keep this bounded, but allow full-suite/race CI
 	// contention without misclassifying a delayed child read as a lost command.
 	deadline := time.Now().Add(schedulerCommandContractTimeout)
-	for time.Now().Before(deadline) {
-		payload, err := os.ReadFile(path)
-		if err == nil {
-			lines := strings.Split(strings.TrimSpace(string(payload)), "\n")
-			if len(lines) == want || (want == 0 && strings.TrimSpace(string(payload)) == "") {
-				if want == 0 && strings.TrimSpace(string(payload)) == "" {
-					return nil
-				}
-				return lines
-			}
+	for {
+		lines := readSchedulerCommandLines(path)
+		if len(lines) == want || !time.Now().Before(deadline) {
+			return lines
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	payload, _ := os.ReadFile(path)
-	if strings.TrimSpace(string(payload)) == "" {
+}
+
+// readSchedulerCommandLines returns the complete lines in the helper's command
+// log. The helper creates the file before it writes a line into it, so an empty
+// file holds no command yet (splitting "" would yield one empty "line") and a
+// line still missing its newline is not complete.
+func readSchedulerCommandLines(path string) []string {
+	payload, err := os.ReadFile(path)
+	if err != nil {
 		return nil
 	}
-	return strings.Split(strings.TrimSpace(string(payload)), "\n")
+	end := strings.LastIndexByte(string(payload), '\n')
+	if end < 0 {
+		return nil
+	}
+	return strings.Split(string(payload[:end]), "\n")
 }
 
 func TestScheduledRoomCommandsRequirePersistedProcessGeneration(t *testing.T) {
@@ -164,7 +171,7 @@ func TestScheduledRoomCommandsRequirePersistedProcessGeneration(t *testing.T) {
 			}
 			lines := waitForSchedulerCommandLines(t, logPath, 1)
 			if len(lines) != 1 || lines[0] != testCase.want {
-				t.Fatalf("runtime commands=%v, want [%q]", lines, testCase.want)
+				t.Fatalf("runtime commands=%q, want [%q]", lines, testCase.want)
 			}
 
 			store.room.ProcessGeneration++
@@ -172,9 +179,17 @@ func TestScheduledRoomCommandsRequirePersistedProcessGeneration(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "process identity mismatch") {
 				t.Fatalf("mismatched generation error=%v, want process identity mismatch", err)
 			}
-			lines = waitForSchedulerCommandLines(t, logPath, 1)
-			if len(lines) != 1 {
-				t.Fatalf("mismatched generation reached runtime: commands=%v", lines)
+			// The helper reads stdin in order: had the rejected command been
+			// written, it would be logged before this marker sent to the live
+			// generation, so waiting for the marker replaces guessing how long
+			// a late line might take to show up.
+			const marker = "scheduler-contract-marker"
+			if err := process.SendCommandContextForGeneration(context.Background(), process.Generation(), marker); err != nil {
+				t.Fatalf("send marker command: %v", err)
+			}
+			lines = waitForSchedulerCommandLines(t, logPath, 2)
+			if want := []string{testCase.want, marker}; !slices.Equal(lines, want) {
+				t.Fatalf("mismatched generation reached runtime: commands=%q, want %q", lines, want)
 			}
 		})
 	}

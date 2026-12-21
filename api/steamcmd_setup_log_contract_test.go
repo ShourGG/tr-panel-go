@@ -108,6 +108,8 @@ func assertLogLinesInOrder(t *testing.T, output string, lines []string) {
 
 // v1.5.6 QA: the panel log did not show which dpkg/apt-get commands the
 // SteamCMD dependency setup ran; only the chroot's apt history did.
+// v1.5.7: lib32gcc-s1, lib32stdc++6 and libc6-i386 are amd64 packages, so the
+// setup no longer runs "dpkg --add-architecture i386" (tr.sh never did).
 func TestSteamCMDDependencyStepsLogEachPackageCommand(t *testing.T) {
 	commands := useFakeSteamCMDPackageCommands(t, func([]string) (string, error) { return "ok", nil })
 	logs := capturePanelLog(t)
@@ -116,21 +118,21 @@ func TestSteamCMDDependencyStepsLogEachPackageCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"dpkg --add-architecture i386",
-		"apt-get update -y",
+		"apt-get update -qq",
 		"apt-get install -y lib32gcc-s1 lib32stdc++6",
 	}
 	if strings.Join(*commands, "|") != strings.Join(want, "|") {
 		t.Fatalf("commands = %q, want %q", *commands, want)
 	}
-	if len(progress) != 3 {
+	if strings.Join(progress, "|") != "更新软件包列表|安装 SteamCMD 32 位运行库" {
 		t.Fatalf("progress = %q", progress)
 	}
+	if strings.Contains(logs.String(), "add-architecture") || strings.Contains(logs.String(), "i386 架构") {
+		t.Fatalf("the setup added the i386 architecture:\n%s", logs.String())
+	}
 	assertLogLinesInOrder(t, logs.String(), []string{
-		"[SteamCMD] 添加 i386 架构：执行 dpkg --add-architecture i386",
-		"[SteamCMD] 添加 i386 架构：完成（dpkg --add-architecture i386）",
-		"[SteamCMD] 更新软件包列表：执行 DEBIAN_FRONTEND=noninteractive apt-get update -y",
-		"[SteamCMD] 更新软件包列表：完成（DEBIAN_FRONTEND=noninteractive apt-get update -y）",
+		"[SteamCMD] 更新软件包列表：执行 DEBIAN_FRONTEND=noninteractive apt-get update -qq",
+		"[SteamCMD] 更新软件包列表：完成（DEBIAN_FRONTEND=noninteractive apt-get update -qq）",
 		"[SteamCMD] 安装 SteamCMD 32 位运行库：执行 DEBIAN_FRONTEND=noninteractive apt-get install -y lib32gcc-s1 lib32stdc++6",
 		"[SteamCMD] 安装 SteamCMD 32 位运行库：完成（DEBIAN_FRONTEND=noninteractive apt-get install -y lib32gcc-s1 lib32stdc++6）",
 	})
@@ -157,9 +159,9 @@ func TestSteamCMDPackageCommandLogsLockRetriesAndFailures(t *testing.T) {
 		t.Fatalf("error = %v, want the failed install", err)
 	}
 	assertLogLinesInOrder(t, logs.String(), []string{
-		"[SteamCMD] 更新软件包列表：执行 DEBIAN_FRONTEND=noninteractive apt-get update -y",
+		"[SteamCMD] 更新软件包列表：执行 DEBIAN_FRONTEND=noninteractive apt-get update -qq",
 		"[SteamCMD] 更新软件包列表 遇到 apt/dpkg 锁，0 秒后重试（1/24）",
-		"[SteamCMD] 更新软件包列表：完成（DEBIAN_FRONTEND=noninteractive apt-get update -y）",
+		"[SteamCMD] 更新软件包列表：完成（DEBIAN_FRONTEND=noninteractive apt-get update -qq）",
 		"[SteamCMD] 安装 SteamCMD 32 位运行库：执行 DEBIAN_FRONTEND=noninteractive apt-get install -y lib32gcc-s1 lib32stdc++6",
 		"[SteamCMD] 安装 SteamCMD 32 位运行库：失败（DEBIAN_FRONTEND=noninteractive apt-get install -y lib32gcc-s1 lib32stdc++6）: exit status 100\nE: Unable to locate package lib32gcc-s1",
 	})

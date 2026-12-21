@@ -132,11 +132,14 @@ curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh &
 直接指定版本并自动下载、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机健康检查后返回成功：
 
 ```bash
-rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.6
+rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --version v1.5.7
 ```
 
 > [!TIP]
-> 安装命令优先从 `gh-proxy.org` 获取脚本，获取失败时使用 GitHub 直连。安装脚本在查询版本、下载发布包或校验失败时会尝试其他镜像。`--version` 可指定 [Releases](https://github.com/ShourGG/tr-panel-go/releases) 中的版本，省略时查询最新正式版。
+> 安装命令优先从 `gh-proxy.org` 获取脚本，获取失败时使用 GitHub 直连。安装脚本在查询版本、下载发布包或校验失败时会尝试其他镜像（校验规则见[面板更新的下载来源与校验](#面板更新的下载来源与校验)）。`--version` 可指定 [Releases](https://github.com/ShourGG/tr-panel-go/releases) 中的版本，省略时查询最新正式版。
+
+> [!NOTE]
+> 端口：新安装默认使用 8800；重装已安装的面板时（`--install`、`[0]`、`[5]`；`[4]` 不改动 service）沿用现有 service 中的端口。要指定或更换端口，在命令中加上 `--port`，例如 `--install --port 9000 --version v1.5.7`。脚本会在输出中注明所用的端口。以下情况脚本不做任何修改，并给出可以直接运行的 `--install --port` 命令：现有 service 中的端口无法识别（例如手动改成了其他写法，或有多行设置 `PORT`）；面板实际使用的端口被 drop-in（例如 `systemctl edit` 生成的 override.conf）或 `EnvironmentFile=` 覆盖，与 service 文件中的不同。
 
 ### 新机一键初始化
 
@@ -147,13 +150,28 @@ bash ./tr.sh --init --check --port 8800 --steamcmd-deps
 bash ./tr.sh --init --port 8800 --steamcmd-deps
 ```
 
-`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.6`。
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。这些依赖都来自系统自带的 Ubuntu/Debian 软件源（或其镜像），更新软件包列表时按下文“SteamCMD 的 32 位运行库与软件源”的规则处理：安装要用到的系统软件源文件报错、或 apt 没有指明出错的软件源时，初始化停止；其他情况下脚本列出出错的软件源并继续，其中系统软件源会注明这次没有更新成功、沿用已有的软件包列表。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.7`。
 
 ### Debian 12
 
 原版服务端无需安装系统 .NET。面板从 Microsoft 的 Debian 12 软件源按需安装 TShock 5 的 .NET 6、TShock 6 的 .NET 9 和 tModLoader 的 .NET 8。TShock 的“修复 .NET 环境”会重装目标运行时及所需的启动组件，并保留其他 .NET 运行时。网络需要能访问 Debian 和 Microsoft 软件源，以及所选游戏服务端的下载站点。使用 Workshop 时还需访问 Steam 下载服务。
 
 Linux 上，SteamCMD 初始化自更新会先使用 Valve 的 Akamai 更新源，失败后自动切换到 SteamCMD 内置源重试，每次尝试最多等待 15 分钟。若要让两次尝试都使用内置源，可在面板进程环境或工作目录的 `.env` 中设置 `STEAMCMD_UPDATE_CDN=default`，重启面板后再准备 SteamCMD。`STEAMCMD_UPDATE_CDN=akamai` 与默认配置一致。使用安装脚本部署时，面板的工作目录为 `/opt/tr-panel`。
+
+### SteamCMD 的 32 位运行库与软件源
+
+Linux 上 SteamCMD 需要 32 位运行库 lib32gcc-s1 和 lib32stdc++6。「游戏安装」页的一键准备会先安装它们；SteamCMD 已安装、只缺这两个运行库时，按钮显示为「补装 32 位运行库」，只补装运行库，不会重新下载 SteamCMD。
+
+这两个软件包及其依赖 libc6-i386 都是 amd64 架构的软件包（64 位系统上的 32 位库，安装到 `/usr/lib32`），安装它们不需要 i386 架构。因此从 v1.5.7 起，一键准备不再执行 `dpkg --add-architecture i386`，只运行 `apt-get update` 和 `apt-get install -y lib32gcc-s1 lib32stdc++6`（`tr.sh --steamcmd-deps` 一直如此）。v1.5.6 及更早版本添加的 i386 架构会保留，apt 仍会下载各软件源的 i386 索引。只同步 amd64、但 Release 文件仍列出 i386 的镜像会对这些索引返回 404，apt 因此放弃更新整个套件，每次都沿用已有的软件包列表（见下文）：准备不会因此中断，但系统软件源一直得不到更新，安装可能因软件包列表过旧或缺失而失败。这时面板和 `tr.sh` 会提示移除 i386 架构：服务器上没有其他软件需要它时，执行 `sudo dpkg --remove-architecture i386`，之后 apt 不再下载 i386 索引，系统软件源即可正常更新（仍装有 i386 软件包时 dpkg 会拒绝移除）。
+
+这两个软件包只来自系统自带的 Ubuntu/Debian 软件源或其镜像，所以只有这些软件源出错会中断准备。面板按 apt 的默认方式更新一次软件包列表（与 v1.5.6 的 `apt-get update` 相同，不像 .NET 安装那样先严格检查），再按结果处理：
+
+- **其他软件源出错**：例如返回 404 的第三方源、没有 Release 文件或签名无效的软件源。面板在日志中记录 `[WARN] [SteamCMD]` 警告并列出这些软件源，然后继续安装；之后安装失败时，错误信息会一并列出它们。v1.5.6 遇到这种情况会直接失败。
+- **apt 只给出警告的软件源**：连接超时、域名解析失败等暂时性的网络问题，apt 只给出 `W:` 警告并沿用已有的软件包列表。面板记录警告后继续安装，系统软件源也是如此（面板在 v1.5.6 中也会继续），日志中会单独写明“系统自带的软件源这次没有更新成功，沿用已有的软件包列表继续”；之后安装失败时，错误信息会列出这些软件源。
+- **系统软件源报错**：apt 以 `E:` 报告安装要用到的系统软件源文件出错（例如 404、没有 Release 文件、签名无效、校验和不匹配）时，这一步失败。错误信息先列出这些文件，再另行列出同时没有更新成功的其他软件源。请确认服务器能访问这些软件源，或换用可以访问的镜像后重试。系统软件源中安装不直接读取的文件出错（见下文）不会中断准备，按上一条处理：apt 沿用该套件已有的软件包列表，日志写明是系统软件源这次没有更新成功。
+- **看不出是哪个软件源出错**：apt 更新失败，但输出里没有指明软件源时（例如 apt 的更新钩子出错）同样会失败，请按其中的 `E:` 行修复。只提到软件源的其他警告（如 `Key is stored in legacy trusted.gpg keyring`）不算该软件源出错。
+
+系统软件源按地址识别：路径以 `/ubuntu`、`/ubuntu-ports`、`/debian` 或 `/debian-security` 开头（如 `archive.ubuntu.com/ubuntu`、`security.debian.org/debian-security`、`mirrors.aliyun.com/ubuntu`），套件是当前版本的代号或它的 `-updates`、`-security`（Ubuntu 24.04 为 `noble`，Debian 12 为 `bookworm`）。在这些套件中，只有安装要用到的文件出错才会中断准备：整个套件的 `InRelease`/`Release` 文件，以及 `main` 组件的 `binary-amd64`、`binary-all` 软件包索引（这些运行库都在 `main` 中，都是 amd64 软件包）。套件中的其他文件出错不会中断准备，包括其他组件（如 `universe`）的索引，以及 `main` 中安装不直接读取的索引：`binary-i386`（例如只同步 amd64、但 Release 文件仍列出 i386 的镜像对它返回 404）、翻译（`i18n`）、AppStream 元数据（`dep11`）、command-not-found 元数据（`cnf`）、Contents 和源码索引（`source`）。但 apt 不会跳过这些文件：Release 文件列出的任何一个文件下载失败，apt 都会放弃这次对整个套件的更新，沿用该套件已有的软件包列表（包括 `main` 的 amd64 索引；从未更新成功过时则没有列表）。因此面板和 `tr.sh` 把它们记为系统软件源这次没有更新成功，而不是无关的软件源；之后安装失败时，错误信息会列出它们，出错的是 `binary-i386` 索引时还会提示移除 i386 架构（见上文）。这种识别有两类误判：路径更深的镜像（如 `example.com/pub/ubuntu`）会被当作其他软件源；地址结构与系统软件源相同的第三方软件源（如 `apt.kitware.com/ubuntu noble`、`archive.canonical.com/ubuntu noble partner`）会被当作系统软件源，整体无法更新时准备因此失败，错误信息会列出它的地址，修复或停用该软件源后重试即可；它的其他文件出错时，日志也会把它记为系统软件源没有更新成功。`tr.sh --init --steamcmd-deps` 安装初始化依赖时使用同样的规则。
 
 ### .NET 运行时安装慢或超时
 
@@ -165,6 +183,7 @@ TShock 5、tModLoader、TShock 6 分别需要 .NET 6、8、9。面板用 apt 安
 - **dpkg 被中断**：提示 dpkg 上次运行被中断时，先在服务器上执行 `sudo dpkg --configure -a`，完成后再重试。
 - **软件源报错**：更新软件包列表时先严格检查（`APT::Update::Error-Mode=any`）：.NET 软件源（`ppa.launchpadcontent.net` 上的 dotnet PPA 或 packages.microsoft.com）无法更新时，这一步立即失败，避免之后只报“找不到 dotnet-runtime 软件包”；只有其他软件源出错时（例如服务器访问不到的第三方源），面板记录警告，按 apt 的默认方式重新更新后继续安装，之后安装失败时会一并列出这些软件源。错误信息中看不出是哪个软件源出错时同样会失败，请按其中的 `E:` 行修复。
 - **修复 .NET**：修复会先添加 .NET 软件源并更新软件包列表，成功后才卸载旧的 .NET 运行时再重新安装，所以软件源出错时，现有的运行时保持不变。
+- **运行时检查超时**：`dotnet --list-runtimes` 没有及时返回时（例如 dotnet 位于无响应的网络挂载上），面板不会把 TShock 当成缺少运行时：创建或修改 TShock 房间时会提示检查超时（`SERVER_CHECK_TIMEOUT`），而不是“未安装”；房间表单中显示“检测超时”和说明，稍后重试即可。
 
 面板每次开始 .NET 安装或修复时都会重新读取 `.env`，但只补充它还没有的变量：新添加的设置保存后直接重试即可生效，不需要重启面板；修改或删除面板已经读取过的设置，要执行 `systemctl restart tr-panel` 才生效。重启面板会停止所有运行中的房间，请在房间空闲时执行。
 
@@ -187,6 +206,30 @@ TShock 5、tModLoader、TShock 6 分别需要 .NET 6、8、9。面板用 apt 安
 
 > [!NOTE]
 > 脚本每次启动会自动检测自身与面板是否有新版本，有更新时会给出醒目提示。
+
+### 面板更新的下载来源与校验
+
+面板内的「一键升级」和 `tr.sh` 的安装与更新（`--install`、`[0]`、`[4]`、`[5]`）按同一套规则下载和校验发布包：
+
+- **版本信息**：面板先查询 `api.github.com`，失败时才改用第三方代理（`cors.isteed.cc`、`gh.noki.icu`）；`tr.sh` 同样先直接查询 `api.github.com`（超时较短），失败时才依次查询镜像（所选镜像优先）。代理或镜像可以返回任意版本号，因此下载地址始终固定为本仓库该版本的 GitHub Releases 地址，版本号必须是 `vX.Y.Z` 或 `vX.Y.Z-预发布标识`；stable 通道只接受不带 `-` 的版本号，不论版本信息是否把它标为预发布；dev 通道取开发预发布与正式版中版本最高的一个。更新提示中的「查看发布」链接同样固定为本仓库该版本的 GitHub 页面。
+- **SHA256SUMS**：先不经镜像、直接从 `github.com` 获取（超时较短）；获取失败时才改用镜像，并且不使用提供版本信息的那个代理或镜像（同一主机上的其他镜像地址也不使用）。这样，即使某个代理宣布了一个伪造的版本，它也无法同时为自己的二进制提供配套的校验值。`github.com` 明确答复该版本没有 `SHA256SUMS`（HTTP 404/410，即本仓库没有这个版本）时直接拒绝，不会改用镜像。版本号由 `api.github.com` 直接给出时，所有镜像（包括所选镜像）都可以提供 `SHA256SUMS`；只有某个镜像代替 GitHub 给出版本号、而其他来源又都取不到 `SHA256SUMS` 时，`tr.sh` 才会拒绝并提示换镜像重试，或用 `tr.sh --install --version vX.Y.Z` 指定版本（不查询版本号，数据和端口保留）。直接来自 GitHub 的 `SHA256SUMS`（面板内升级时还包括与 GitHub API `digest` 一致的）是最终依据；镜像提供的 `SHA256SUMS` 如果与所有下载源的二进制都不一致（可能是错误或伪造的副本），会改用下一个镜像的 `SHA256SUMS` 再核对，单个镜像挡不住安装或升级。
+- **二进制**：可以来自任何下载源（镜像优先，最后是 GitHub），但必须与上述 `SHA256SUMS` 中 `terraria-panel` 的 SHA-256 一致；不一致的下载源会被跳过，所有下载源都不一致时拒绝安装，当前版本保持不变。面板内升级时，如果版本信息直接来自 `api.github.com` 且附带 GitHub 计算的 `digest`（`sha256:...`），二进制还必须与该 digest 一致。面板内升级的每次下载都有总时限（`SHA256SUMS` 60 秒、二进制 10 分钟），一个卡住的下载源不会让升级一直挂起；面板和 `tr.sh` 的下载都有大小上限（二进制 256 MiB、`SHA256SUMS` 64 KiB），无尽的响应不会写满磁盘。
+- **只能取自镜像时**：服务器无法访问 GitHub、`SHA256SUMS` 只能取自镜像时，校验只能确认下载完整，不能确认文件来自 GitHub 官方发布。面板的更新对话框会在升级成功后用黄色提示注明这一点和所用的镜像，并且不自动刷新页面，由你确认后刷新；`tr.sh` 的输出同样会注明。需要确认来源时，请在能访问 GitHub 的网络下更新。
+- **不降级**：面板内升级和 `tr.sh` 的 `[4] 更新面板` 都会跳过比正在运行的版本更旧的版本（`[4]` 通过面板的 `/api/health` 读取运行中的版本，v1.5.7 起提供）。确需装回旧版本时，用 `tr.sh --install --version vX.Y.Z` 明确指定（数据和端口保留）。
+- **手动升级命令**：在线升级失败时，更新对话框给出的手动命令只使用更新检查宣布的那个版本自己的 GitHub 下载地址，并在替换前用 `sha256sum -c` 校验；更新检查没有得到该版本可验证的下载地址时（例如版本信息来自异常的代理），对话框不提供手动命令，请改用 `tr.sh` 的 `[4]`。
+- **更新脚本（`[6]`）**：新脚本以 root 身份运行，而校验只能确认它完整、版本不低于当前脚本，所以先不经镜像、直接从 `raw.githubusercontent.com` 获取；失败时才使用当前所选的镜像（`[12]` 或 `--mirror` 选择的镜像；安装和更新面板时自动改用过的其他镜像不算），并注明新脚本是镜像提供的副本；仍然失败时，其他镜像要你确认后才会尝试（默认不尝试）。新脚本的大小上限为 4 MiB。
+
+### 房间控制台日志与玩家记录
+
+面板从房间的控制台输出中识别玩家的加入、离开和 IP。v1.5.7 起，为了不让聊天内容或特殊的玩家名伪造这些记录：
+
+- **日志标记**：房间日志文件（`/opt/tr-panel/logs/` 下）每行开头是面板写入的标记。`[STDOUT]` / `[STDERR]` 是服务器一次完整输出的一行；`[STDOUT+]` / `[STDERR+]` 是同一次输出中的多行之一（例如带换行的聊天、堆栈信息、过长行被切开的片段），永远不算玩家事件；`[STDOUT?]` / `[STDERR?]` 是边界无法确定的行，其中的加入或离开要等之后的完整行确认后才记录。网页上的控制台和日志统一显示为 `[STDOUT]` / `[STDERR]`；用 `grep` 等外部工具读取日志文件时会看到这些标记。
+- **日志只读**：文件管理中的房间控制台日志只能查看，不能保存修改，以免手工改动伪造玩家事件。
+- **玩家名原样保留**：解析时只去掉面板自己写入的一个标记，不再去掉 `: ` 提示符、颜色代码、日志标签或时间戳，所以 `: alice`、`[Info] Bob`、`12:34:56 Bob` 都是各自独立的玩家。v1.5.7 之前已经被合并成一个玩家的记录不会自动拆分。
+- **IP 只记录能确定的**：原版和 tModLoader 的加入行不带 IP，面板只在等待中的连接能唯一确定是这名玩家时才记录 IP，从不猜测；确定不了时这次会话不记录 IP（显示为未知），玩家资料保留上次已知的 IP。之后出现确切证据（例如其他候选连接断开）时会补上。注意：两名玩家的连接和加入相互重叠时（例如好友同时进入，tModLoader 同步模组较慢时很常见），两人的这次会话都可能一直没有 IP。TShock 在加入时会给出地址，不受影响。
+- **兼容模式**：面板无法确认输出边界时（例如“监听端口”横幅的自检未通过、一次读取超过一个数据包、系统不支持 O_DIRECT 管道），该房间本次运行按 v1.5.6 的方式解析每一行，面板日志中会有 `mode=legacy` 的警告；此时聊天中用换行伪造的事件无法识别。
+- **游玩时长**：会话时长按四舍五入计到秒（之前是直接舍去不足一秒的部分）；升级前已累计的总时长不会重新计算。
+- **已知限制**：TShock 的颜色标签可能把一行输出拆开；在旧版服务器上停留在输入密码界面超过 3 分钟的连接会被遗忘，可能导致 IP 记错；面板重启后，重启前写入但尚未读取的日志行只能按文件时间推算离开时间；边界不确定的离开如果一直没有得到确认，只会让该玩家自己的游玩时长偏长。
 
 ### 创意工坊搜索：Steam Web API Key（可选）
 
@@ -276,7 +319,7 @@ TShock 5、tModLoader、TShock 6 分别需要 .NET 6、8、9。面板用 apt 安
 | 功能域 | 核心能力 |
 |---|---|
 | **🏠 多房间与游戏管理** | 原版 / tModLoader / TShock 房间创建与启停控制 · 自定义世界大小 / 难度 / 邪恶类型 / 种子 · 现有世界导入与共享世界管理 · 一键安装/更新/卸载各版本服务端与 .NET 运行时修复 |
-| **👥 玩家与统计分析** | 在线玩家实时列表与 IP 展示 · 玩家会话历史与活动审计日志 · 踢出 / 封禁 / 解封命令 Outbox 事务追踪 · 支持 **小时 / 日 / 周 / 月** 颗粒度的游玩趋势与活跃排行图表 |
+| **👥 玩家与统计分析** | 在线玩家实时列表与 IP 展示（只记录可确认的 IP） · 玩家会话历史与活动审计日志 · 踢出 / 封禁 / 解封命令 Outbox 事务追踪 · 支持 **小时 / 日 / 周 / 月** 颗粒度的游玩趋势与活跃排行图表 |
 | **🧩 模组与创意工坊** | SteamCMD + 32 位运行库一键准备 · Steam 创意工坊在线搜索与下载 · 本地 MOD 上传（实时传输进度与服务端校验反馈） · 多套模组配置组（Profile）自由切换 |
 | **🔌 TShock 插件服生态** | TShock 5 / 6 自动检测与兼容提示 · 插件上传、启用/禁用、卸载 · Monaco Editor 在线可视化编辑核心配置与插件配置 · TShock 数据库直连管理（用户 / 封禁 / 领地 / 传送点） |
 | **🛠️ 运维工具与系统监控** | WebSocket 实时面板日志与服务端终端 · 在线文件管理器（上传 / 下载 / 压缩解压 / 重命名 / 在线编辑） · 手动与自动世界备份及恢复前校验 · Cron 定时任务调度 · CPU / 内存 / 磁盘 / 网络实时图表 |
@@ -390,7 +433,7 @@ location /__downloads/data/ {
 先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本，再执行：
 
 ```powershell
-$version = 'v1.5.6'
+$version = 'v1.5.7'
 .\tools\build-release.ps1 -Version $version -PrepareFrontend
 git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
 git commit -m "release: $version"

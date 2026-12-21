@@ -110,15 +110,21 @@ func waitForPublicIPLookupToStart(t *testing.T, fake *fakePublicIPLookup) {
 	}
 }
 
-// getSystemInfoWithin calls GET /api/system/info and fails the test if the
-// handler has not answered within limit.
+// getSystemInfoWithin calls GET /api/system/info without any rooms and fails
+// the test if the handler has not answered within limit.
 func getSystemInfoWithin(t *testing.T, limit time.Duration) map[string]any {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	oldRoomStorage := roomStorage
 	roomStorage = nil
 	t.Cleanup(func() { roomStorage = oldRoomStorage })
+	return requestSystemInfoWithin(t, limit)
+}
 
+// requestSystemInfoWithin is getSystemInfoWithin with the rooms of the
+// current roomStorage.
+func requestSystemInfoWithin(t *testing.T, limit time.Duration) map[string]any {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		recorder := httptest.NewRecorder()
@@ -131,7 +137,7 @@ func getSystemInfoWithin(t *testing.T, limit time.Duration) map[string]any {
 	select {
 	case recorder = <-done:
 	case <-time.After(limit):
-		t.Fatalf("GET /api/system/info did not answer within %s: it waits for the public IP lookup", limit)
+		t.Fatalf("GET /api/system/info did not answer within %s: it waits for a blocked lookup (public IP, df or dotnet)", limit)
 	}
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())

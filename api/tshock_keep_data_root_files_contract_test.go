@@ -77,7 +77,7 @@ func TestIsTShockRootDataFileSeparatesSavePathDataFromProgramFiles(t *testing.T)
 // deleted, and only ServerPlugins, tshock/, Worlds/ and root worlds survived.
 func TestUninstallTShockKeepDataKeepsPluginServerRootData(t *testing.T) {
 	previousRuntime := tshockRuntimeInstalled
-	tshockRuntimeInstalled = func(string) bool { return true }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return true, nil }
 	t.Cleanup(func() { tshockRuntimeInstalled = previousRuntime })
 	targetDir := filepath.Join(t.TempDir(), "tshock")
 	writeTShockTree(t, targetDir, pluginServerRootData)
@@ -110,7 +110,7 @@ func TestUninstallTShockKeepDataKeepsPluginServerRootData(t *testing.T) {
 
 func TestTShockDataOnlyDirectoryRecognizesPluginServerRootData(t *testing.T) {
 	previousRuntime := tshockRuntimeInstalled
-	tshockRuntimeInstalled = func(string) bool { return true }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return true, nil }
 	t.Cleanup(func() { tshockRuntimeInstalled = previousRuntime })
 	for _, tc := range []struct {
 		name  string

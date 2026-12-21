@@ -10,6 +10,7 @@ import (
 	"strings"
 	"terraria-panel/config"
 	"terraria-panel/models"
+	"terraria-panel/utils"
 )
 
 func GetPanelLogs(c *gin.Context) {
@@ -36,6 +37,7 @@ func GetServerLogs(c *gin.Context) {
 	logFileName := c.DefaultQuery("file", "")
 
 	var logFile string
+	roomLog := false
 	if roomID == "0" {
 		if logFileName != "" {
 			logFile = filepath.Join(config.PluginServerLogsDir(), logFileName)
@@ -49,6 +51,7 @@ func GetServerLogs(c *gin.Context) {
 			return
 		}
 		logFile = config.RoomLogFile(roomIDInt)
+		roomLog = true
 	}
 	if _, err := os.Stat(logFile); os.IsNotExist(err) {
 		c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
@@ -60,6 +63,13 @@ func GetServerLogs(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取服务器日志失败"))
 		return
+	}
+	if roomLog {
+		// The room log keeps the capture class markers; the console shows
+		// every captured line as "[STDOUT] " / "[STDERR] ".
+		for index, line := range logsArray {
+			logsArray[index] = utils.DisplayRoomLogLine(line)
+		}
 	}
 	logsString := strings.Join(logsArray, "\n")
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{

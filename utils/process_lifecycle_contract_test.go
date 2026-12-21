@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,27 +111,28 @@ func TestSendCommandContextTimesOutWithoutHoldingProcessMutationLock(t *testing.
 	cleanupProcessForLifecycleTest(t, roomID, p)
 	waitForProcessState(t, p, true)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	err = p.SendCommandContext(ctx, strings.Repeat("x", 4<<20))
-	if !errors.Is(err, ErrProcessCommandTimeout) {
-		t.Fatalf("blocked command error=%v, want timeout", err)
+	err, returnedAfter := expireBlockedProcessCommand(t, p, strings.Repeat("x", 4<<20))
+	if !errors.Is(err, ErrProcessCommandTimeout) || !errors.Is(err, ErrProcessCommandOutcomeUnknown) {
+		t.Fatalf("blocked command error=%v, want timeout+outcome-unknown", err)
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("blocked command exceeded bounded timeout: %s", elapsed)
+	if returnedAfter > blockedProcessCommandReturnBound {
+		t.Fatalf("blocked command took %s to return after its deadline expired, want <= %s", returnedAfter, blockedProcessCommandReturnBound)
 	}
+	if !p.commandTransportClosed || !p.transport.isPoisoned() {
+		t.Fatal("timed-out command left the command transport reusable")
+	}
+	assertProcessCommandLocksReleased(t, p)
 	if !p.IsCurrent() {
 		t.Fatal("timed-out command unexpectedly replaced its registered process")
 	}
 
 	// A transport that had to be closed for cancellation is poisoned.  A
 	// second command must fail closed rather than racing a late write.
-	secondCtx, secondCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer secondCancel()
-	if secondErr := p.SendCommandContext(secondCtx, "save"); !errors.Is(secondErr, ErrProcessCommandTransportClosed) && !errors.Is(secondErr, ErrProcessCommandTimeout) {
+	secondErr := p.SendCommandContext(context.Background(), "save")
+	if !errors.Is(secondErr, ErrProcessCommandTransportClosed) && !errors.Is(secondErr, ErrProcessCommandTimeout) {
 		t.Fatalf("second command error=%v, want closed/timeout", secondErr)
 	}
+	assertProcessCommandNotDelivered(t, "second command", secondErr)
 }
 
 func TestSendCommandContextTimesOutAndPoisonsRealPTY(t *testing.T) {
@@ -158,27 +160,34 @@ func TestSendCommandContextTimesOutAndPoisonsRealPTY(t *testing.T) {
 	cleanupProcessForLifecycleTest(t, roomID, p)
 	waitForProcessState(t, p, true)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	err = p.SendCommandContext(ctx, strings.Repeat("x", 4<<20))
+	err, returnedAfter := expireBlockedProcessCommand(t, p, strings.Repeat("x", 4<<20))
 	if !errors.Is(err, ErrProcessCommandTimeout) || !errors.Is(err, ErrProcessCommandOutcomeUnknown) {
 		t.Fatalf("blocked PTY command error=%v, want timeout+outcome-unknown", err)
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("blocked PTY command exceeded bounded timeout: %s", elapsed)
+	if returnedAfter > blockedProcessCommandReturnBound {
+		t.Fatalf("blocked PTY command took %s to return after its deadline expired, want <= %s", returnedAfter, blockedProcessCommandReturnBound)
 	}
 	if !p.commandTransportClosed || !p.transport.isPoisoned() {
 		t.Fatal("timed-out PTY command left the command transport reusable")
 	}
+	assertProcessCommandLocksReleased(t, p)
 	if !p.IsCurrent() {
 		t.Fatal("timed-out PTY command unexpectedly replaced its registered process")
 	}
 
-	secondCtx, secondCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer secondCancel()
-	if secondErr := p.SendCommandContext(secondCtx, "save"); !errors.Is(secondErr, ErrProcessCommandTransportClosed) {
-		t.Fatalf("second PTY command error=%v, want closed transport", secondErr)
+	// Closing the PTY master to cancel the write also hangs up the helper's
+	// controlling terminal, so the helper can die of SIGHUP and be reaped
+	// before this command runs its identity checks. Either way it must fail
+	// closed without writing anything: ErrProcessCommandTransportClosed while
+	// the helper is still alive, ErrProcessNotRunning once the reaper has
+	// observed its exit.
+	secondErr := p.SendCommandContext(context.Background(), "save")
+	if !errors.Is(secondErr, ErrProcessCommandTransportClosed) && !errors.Is(secondErr, ErrProcessNotRunning) {
+		t.Fatalf("second PTY command error=%v, want closed transport or process not running", secondErr)
+	}
+	assertProcessCommandNotDelivered(t, "second PTY command", secondErr)
+	if !p.commandTransportClosed || !p.transport.isPoisoned() {
+		t.Fatal("rejected second PTY command left the command transport reusable")
 	}
 }
 
@@ -465,6 +474,210 @@ func TestProcessCapturesLogStartOffsetBeforeChildWrites(t *testing.T) {
 type ioDiscardForProcessTest struct{}
 
 func (ioDiscardForProcessTest) Write(p []byte) (int, error) { return len(p), nil }
+
+// manualDeadlineContext expires with context.DeadlineExceeded when the test
+// calls expire instead of when a wall-clock timer fires. SendCommandContext
+// cannot tell it apart from an expired context.WithTimeout: Done closes and
+// Err reports DeadlineExceeded.
+type manualDeadlineContext struct {
+	done chan struct{}
+	once sync.Once
+	mu   sync.Mutex
+	err  error
+}
+
+func newManualDeadlineContext() *manualDeadlineContext {
+	return &manualDeadlineContext{done: make(chan struct{})}
+}
+
+func (*manualDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *manualDeadlineContext) Done() <-chan struct{}     { return c.done }
+func (*manualDeadlineContext) Value(any) any               { return nil }
+
+func (c *manualDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *manualDeadlineContext) expire() {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = context.DeadlineExceeded
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+// blockedProcessCommandReturnBound is how long SendCommandContext may take to
+// return once the deadline of a write blocked in the transport has expired:
+// the cancellation path closes the transport (bounded by
+// processCommandCloseTimeout) and then waits for the writer to drain (bounded
+// by processCommandCancelDrainTimeout).
+const blockedProcessCommandReturnBound = processCommandCloseTimeout + processCommandCancelDrainTimeout
+
+func processCommandWriteInFlight(p *Process) bool {
+	p.transport.mu.Lock()
+	defer p.transport.mu.Unlock()
+	return p.transport.writeInFlight > 0
+}
+
+// expireBlockedProcessCommand sends payload to a helper that never reads its
+// console and expires the command deadline only once the write is blocked in
+// the transport. It returns the command error and how long the call took to
+// return after the expiry.
+//
+// A short real context.WithTimeout cannot pin that order. On a loaded machine
+// the deadline can pass while SendCommandContext is still copying the payload
+// or taking its locks; the command then fails as a known zero-byte timeout
+// that rightly leaves the transport usable, which is not the in-flight
+// timeout these contracts verify (and lets a second command through).
+//
+// The manual context has no deadline of its own, so SendCommandContext only
+// puts its 5s default bound on the transport, and the expiry takes the
+// cancel-and-close path. A real pipe whose OS write deadline fires first is
+// covered by TestProcessCommandRealPipeWriteDeadlineIsAnInFlightTimeout.
+func expireBlockedProcessCommand(t *testing.T, p *Process, payload string) (error, time.Duration) {
+	t.Helper()
+	const attempts = 3
+attempt:
+	for range attempts {
+		ctx := newManualDeadlineContext()
+		result := make(chan error, 1)
+		go func() { result <- p.SendCommandContext(ctx, payload) }()
+		for !processCommandWriteInFlight(p) {
+			select {
+			case err := <-result:
+				// ctx was never expired, so SendCommandContext's own
+				// defaultProcessCommandTimeout ended the call: the test
+				// process was starved for that long.
+				if p.transport.isPoisoned() {
+					// The bound expired after the writer had started, which is
+					// the in-flight outcome the caller verifies.
+					return err, 0
+				}
+				// The bound expired before the writer started. That failure
+				// must be a zero-byte timeout that leaves the transport usable.
+				if !errors.Is(err, ErrProcessCommandTimeout) {
+					t.Fatalf("command returned before the write started: %v", err)
+				}
+				assertProcessCommandNotDelivered(t, "pre-write timeout", err)
+				continue attempt
+			case <-time.After(time.Millisecond):
+			}
+		}
+		expiredAt := time.Now()
+		ctx.expire()
+		select {
+		case err := <-result:
+			return err, time.Since(expiredAt)
+		case <-time.After(30 * time.Second):
+			t.Fatal("blocked command did not return after its deadline expired")
+		}
+	}
+	t.Fatalf("SendCommandContext's own %s bound expired before the write started in %d attempts", defaultProcessCommandTimeout, attempts)
+	return nil, 0
+}
+
+// The lifecycle contracts above expire a blocked write through its context,
+// which closes the transport. This one pins the other real-transport path:
+// the OS write deadline of a real pipe fires before the context reports its
+// expiry, so the write itself fails with os.ErrDeadlineExceeded. That is
+// still an in-flight timeout whose outcome is unknown, and the transport must
+// not be reused.
+func TestProcessCommandRealPipeWriteDeadlineIsAnInFlightTimeout(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create pipe: %v", err)
+	}
+	t.Cleanup(func() {
+		reader.Close()
+		writer.Close()
+	})
+	if err := writer.SetWriteDeadline(time.Time{}); err != nil {
+		t.Skipf("pipes have no write deadline on %s: %v", runtime.GOOS, err)
+	}
+
+	process := &Process{pid: 41, generation: 1}
+	// A real context.WithTimeout. Its own expiry is far away, so the pipe
+	// deadline moved to now below is what ends the write, deterministically.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	type writeResult struct {
+		n      int
+		err    error
+		closed bool
+	}
+	done := make(chan writeResult, 1)
+	go func() {
+		// Nothing reads the pipe, so the write blocks once its buffer is full.
+		n, err, closed := process.writeProcessCommand(ctx, writer, writer.Close, []byte(strings.Repeat("x", 4<<20)))
+		done <- writeResult{n: n, err: err, closed: closed}
+	}()
+
+	// writeProcessCommand puts the context deadline on the pipe before it
+	// starts the write; move it to now only after that.
+	startDeadline := time.Now().Add(30 * time.Second)
+	for !processCommandWriteInFlight(process) {
+		select {
+		case result := <-done:
+			t.Fatalf("command returned before its write started: %d bytes, %v", result.n, result.err)
+		default:
+		}
+		if time.Now().After(startDeadline) {
+			t.Fatal("the pipe write did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := writer.SetWriteDeadline(time.Now()); err != nil {
+		t.Fatalf("expire the pipe write deadline: %v", err)
+	}
+
+	select {
+	case result := <-done:
+		if !errors.Is(result.err, os.ErrDeadlineExceeded) {
+			t.Fatalf("command error=%v, want the pipe's own os.ErrDeadlineExceeded", result.err)
+		}
+		if !errors.Is(result.err, ErrProcessCommandTimeout) || !errors.Is(result.err, ErrProcessCommandOutcomeUnknown) {
+			t.Fatalf("command error=%v, want timeout+outcome-unknown", result.err)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("context expired too (%v), so the OS deadline was not what ended the write", ctx.Err())
+		}
+		if !result.closed || !process.transport.isPoisoned() {
+			t.Fatal("a write that hit the pipe deadline left the transport reusable")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the blocked pipe write did not return after its OS deadline")
+	}
+}
+
+// assertProcessCommandLocksReleased proves that a command which has returned
+// no longer holds the process mutation lock or its command lease.
+func assertProcessCommandLocksReleased(t *testing.T, p *Process) {
+	t.Helper()
+	if !p.mu.TryLock() {
+		t.Fatal("returned command still holds the process mutation lock")
+	}
+	p.mu.Unlock()
+	if !p.commandLease.TryLock() {
+		t.Fatal("returned command still holds its command lease")
+	}
+	p.commandLease.Unlock()
+}
+
+// assertProcessCommandNotDelivered requires a known zero-byte failure: nothing
+// reached the transport, so the outcome is not unknown.
+func assertProcessCommandNotDelivered(t *testing.T, label string, err error) {
+	t.Helper()
+	var commandErr *ProcessCommandError
+	if !errors.As(err, &commandErr) {
+		t.Fatalf("%s error=%v, want *ProcessCommandError", label, err)
+	}
+	if commandErr.Written != 0 || errors.Is(err, ErrProcessCommandOutcomeUnknown) {
+		t.Fatalf("%s error=%v (written=%d), want a zero-byte failure with a known outcome", label, err, commandErr.Written)
+	}
+}
 
 func cleanupProcessForLifecycleTest(t *testing.T, roomID int, p *Process) {
 	t.Helper()

@@ -142,7 +142,7 @@
             >
               <span class="block break-words">{{ getServerTypeText(type) }}</span>
               <span v-if="installedServers" class="block break-words text-xs opacity-80">
-                {{ installedServers[type] ? (installedServers.installedVersions?.[type] || t('rooms.serverVersionUnknown')) : t('rooms.serverNotInstalled') }}
+                {{ installedServers[type] ? (installedServers.installedVersions?.[type] || t('rooms.serverVersionUnknown')) : installedServers.checkErrors?.[type] ? t('rooms.serverCheckTimedOut') : t('rooms.serverNotInstalled') }}
               </span>
             </button>
           </div>
@@ -151,6 +151,12 @@
           </p>
           <div v-else-if="serverStatusError" class="flex flex-wrap items-center gap-2">
             <p class="text-sm text-destructive" role="alert">{{ t('rooms.serverStatusError') }}</p>
+            <Button type="button" size="sm" variant="outline" @click="loadInstalledServers">
+              {{ t('common.refresh') }}
+            </Button>
+          </div>
+          <div v-else-if="serverCheckErrors.length" class="space-y-2">
+            <p v-for="text in serverCheckErrors" :key="text" class="text-sm text-amber-600 dark:text-amber-500" role="status">{{ text }}</p>
             <Button type="button" size="sm" variant="outline" @click="loadInstalledServers">
               {{ t('common.refresh') }}
             </Button>
@@ -483,6 +489,21 @@ const canCreateRoom = computed(() => {
   const type = formData.value.serverType
   return !!type && installedServers.value?.[type] === true
 })
+// Why a server type could not be checked (dotnet did not answer in time for
+// TShock). Such a server may well be installed, so the form says so instead
+// of "not installed" and offers a new check. A known checkErrorCodes entry is
+// explained in the UI language; the backend's reason text is Chinese only and
+// is shown only for a code this form does not know.
+const serverCheckErrors = computed(() => roomServerTypes
+  .map(type => {
+    const status = installedServers.value
+    const reason = status?.[type] ? '' : status?.checkErrors?.[type] || ''
+    if (reason && status?.checkErrorCodes?.[type] === 'runtime-check-timeout') {
+      return t('rooms.serverCheckTimedOutHint')
+    }
+    return reason
+  })
+  .filter(Boolean))
 // The world size, difficulty, evil and seed only shape a world the server
 // creates. A room created for an existing world gets that world's own
 // settings, so the new-world settings are disabled with a hint. (While

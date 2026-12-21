@@ -104,7 +104,8 @@ func TestDotNetPackageCommandHelperProcess(t *testing.T) {
 		}
 		os.Exit(0)
 	case "update-other-source-fails", "update-other-source-fails-install-fails", "update-dotnet-source-fails", "update-unknown-failure",
-		"update-microsoft-source-fails", "update-ubuntu-microsoft-source-fails", "update-other-source-fails-dotnet-warnings":
+		"update-microsoft-source-fails", "update-ubuntu-microsoft-source-fails", "update-other-source-fails-dotnet-warnings",
+		"update-other-source-fails-only-in-warnings", "update-unknown-failure-key-warning":
 		// Only the strict refresh (Error-Mode=any) fails; apt's default mode
 		// turns the same transient fetch failure into a warning and exits 0.
 		commandLine := strings.Join(args, " ")
@@ -131,6 +132,16 @@ func TestDotNetPackageCommandHelperProcess(t *testing.T) {
 				fmt.Println("E: Failed to fetch https://download.docker.com/linux/ubuntu/dists/jammy/InRelease  Could not connect to download.docker.com:443 (3.162.38.39), connection timed out")
 			case "update-unknown-failure":
 				// No line names a source, so the cause cannot be told apart.
+			case "update-other-source-fails-only-in-warnings":
+				// apt without APT::Update::Error-Mode=any: the fetch failure
+				// is a warning, only the summary line is an error.
+				fmt.Println("W: Failed to fetch https://download.docker.com/linux/ubuntu/dists/noble/InRelease  Could not connect to download.docker.com:443 (3.162.38.39), connection timed out")
+			case "update-unknown-failure-key-warning":
+				// A failing hook names no source; the warning names one that
+				// was refreshed.
+				fmt.Println("W: https://download.docker.com/linux/ubuntu/dists/noble/InRelease: Key is stored in legacy trusted.gpg keyring (/etc/apt/trusted.gpg), see the DEPRECATION section in apt-key(8) for details.")
+				fmt.Println("E: Problem executing scripts APT::Update::Post-Invoke-Success 'if /usr/bin/test -w /var/lib/command-not-found/ ; then fi'")
+				fmt.Println("E: Sub-process returned an error code")
 			default:
 				fmt.Println("E: Failed to fetch https://download.docker.com/linux/ubuntu/dists/noble/InRelease  Could not connect to download.docker.com:443 (3.162.38.39), connection timed out")
 			}

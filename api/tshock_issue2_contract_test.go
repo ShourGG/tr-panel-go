@@ -15,7 +15,7 @@ import (
 
 func TestIssue2TShockStateMatrix(t *testing.T) {
 	previousRuntime := tshockRuntimeInstalled
-	tshockRuntimeInstalled = func(string) bool { return true }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return true, nil }
 	t.Cleanup(func() { tshockRuntimeInstalled = previousRuntime })
 
 	// The folders the panel itself creates in servers/tshock at startup.
@@ -96,7 +96,7 @@ func TestIssue2TShockStateMatrix(t *testing.T) {
 				}
 			}
 
-			tshockRuntimeInstalled = func(string) bool { return !test.runtimeMissing }
+			tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return !test.runtimeMissing, nil }
 			got := inspectTShockInstallation(tshockDir)
 			wantInstalled := test.state == "installed" || test.state == "legacy-installed"
 			if got.State != test.state || got.Version != test.version || got.Installed != wantInstalled || got.Complete != (test.state == "installed") {
