@@ -217,10 +217,10 @@ func TestParseRoomLineOnlyTreatsRealJoinLeaveLinesAsEvents(t *testing.T) {
 			want:       map[string]string{"Alice Smith": "offline"},
 		},
 		{
-			name:       "TShock join with address",
+			name:       "TShock join of a name ending with an address",
 			serverType: "tshock",
 			line:       "[STDOUT] Bob (198.51.100.7:4123) has joined.",
-			want:       map[string]string{"Bob": "online"},
+			want:       map[string]string{"Bob (198.51.100.7:4123)": "online"},
 		},
 		{
 			name:       "TShock leave",
@@ -244,13 +244,13 @@ func TestParseRoomLineOnlyTreatsRealJoinLeaveLinesAsEvents(t *testing.T) {
 		{
 			name:       "server thread logger prefixes",
 			serverType: "vanilla",
-			line:       "[STDOUT] [12:34:56] [Server thread/INFO] [Terraria]: Player Erin has joined.",
+			line:       "[STDOUT] [12:34:56] [Server thread/INFO] [Terraria]: Erin has joined.",
 			want:       map[string]string{"Erin": "online"},
 		},
 		{
 			name:       "logger tag without a clock",
 			serverType: "vanilla",
-			line:       "[STDOUT] [Terraria]: Player Gina has joined.",
+			line:       "[STDOUT] [Terraria]: Gina has joined.",
 			want:       map[string]string{"Gina": "online"},
 		},
 		{

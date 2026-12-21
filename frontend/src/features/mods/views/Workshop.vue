@@ -143,6 +143,16 @@
             <p>{{ t('workshop.apiKeyInstallByIdHint') }}</p>
           </div>
         </div>
+
+        <!-- Steam 暂时不可用时后端返回的缓存结果：明确标出，避免被当成最新结果 -->
+        <div
+          v-if="!workshopBlocked && !loading && staleResult"
+          role="status"
+          class="relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground bg-amber-50/50 text-amber-800 border-amber-200 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-800/30"
+        >
+          <AlertTriangle class="h-4 w-4 text-amber-500" />
+          <div class="text-sm [&_p]:leading-relaxed">{{ staleResult.cachedAt ? t('workshop.staleResults', { time: formatCachedAt(staleResult.cachedAt) }) : t('workshop.staleResultsUnknownTime') }}</div>
+        </div>
       </div>
     </section>
     
@@ -160,7 +170,7 @@
       <div class="text-center py-12">
         <AlertTriangle class="mx-auto h-12 w-12 text-amber-500 mb-4" />
         <h2 class="text-xl font-bold mb-2">{{ t('workshop.workshopUnavailable') }}</h2>
-        <p class="text-muted-foreground mb-6">{{ t('workshop.workshopUnavailableDesc') }}</p>
+        <p class="text-muted-foreground mb-6">{{ t(dependenciesOnlySetup ? 'workshop.workshopDepsOnlyDesc' : 'workshop.workshopUnavailableDesc') }}</p>
         <p v-if="installingSteamCMD" role="status" class="mb-4 text-sm text-muted-foreground">
           {{ setup?.stepName || t('install.preparing') }}
           <span v-if="setup?.total" class="ml-1 font-mono">{{ setup.step }}/{{ setup.total }}</span>
@@ -174,7 +184,7 @@
           <Button v-if="statusKnown" variant="outline" :disabled="!canStartSteamCMDSetup" @click="startSteamCMDSetup">
             <Loader2 v-if="installingSteamCMD" class="mr-2 h-4 w-4 animate-spin" />
             <Download v-else class="mr-2 h-4 w-4" />
-            {{ installingSteamCMD ? t('install.installingSteamcmd') : t('install.installSteamcmd') }}
+            {{ installingSteamCMD ? t('install.installingSteamcmd') : t(dependenciesOnlySetup ? 'install.installSteamcmdDeps' : 'install.installSteamcmd') }}
           </Button>
           <Button v-if="!statusError" variant="outline" :disabled="statusLoading" @click="loadSteamCMDStatus">
             <RefreshCw class="mr-2 h-4 w-4" />
@@ -228,12 +238,11 @@
                   <!-- 模组类型标签 -->
                   <Badge v-if="mod.mod_type === 'server'" class="bg-cyan-500/10 text-cyan-500 border-cyan-500/20">{{ t('workshop.serverOnly') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'both'" class="bg-[#99CCCC]/15 text-[#6699AA] border-[#99CCCC]/25">{{ t('workshop.bothSides') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'client' && mod.mod_side_guessed === true" :title="t('workshop.clientOnlyGuessedHint')" class="border-dashed bg-orange-500/5 text-orange-500 border-orange-500/40">{{ t('workshop.clientOnlyGuessed') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'client'" class="bg-orange-500/10 text-orange-500 border-orange-500/20">{{ t('workshop.clientOnly') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'nosync'" variant="outline">{{ t('workshop.noSync') }}</Badge>
                   <Badge v-else variant="secondary">{{ t('workshop.unknown') }}</Badge>
-                  
-                  <Badge variant="outline" class="text-primary border-primary/20">{{ mod.tmodloader_version }}</Badge>
-                  
+
                   <Badge variant="outline" class="text-muted-foreground bg-muted/30">
                     <Eye class="w-3 h-3 mr-1 inline" /> {{ formatNumber(mod.views) }} {{ t('workshop.views') }}
                   </Badge>
@@ -325,11 +334,10 @@
                   <!-- 模组类型标签（与桌面端相同：默认的“全部”筛选也会列出仅客户端模组） -->
                   <Badge v-if="mod.mod_type === 'server'" class="bg-cyan-500/10 text-cyan-500 border-cyan-500/20 text-xs">{{ t('workshop.serverOnly') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'both'" class="bg-[#99CCCC]/15 text-[#6699AA] border-[#99CCCC]/25 text-xs">{{ t('workshop.bothSides') }}</Badge>
+                  <Badge v-else-if="mod.mod_type === 'client' && mod.mod_side_guessed === true" :title="t('workshop.clientOnlyGuessedHint')" class="border-dashed bg-orange-500/5 text-orange-500 border-orange-500/40 text-xs">{{ t('workshop.clientOnlyGuessed') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'client'" class="bg-orange-500/10 text-orange-500 border-orange-500/20 text-xs">{{ t('workshop.clientOnly') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'nosync'" variant="outline" class="text-xs">{{ t('workshop.noSync') }}</Badge>
                   <Badge v-else variant="secondary" class="text-xs">{{ t('workshop.unknown') }}</Badge>
-                  <Badge variant="outline" class="text-primary border-primary/20 text-xs">{{ mod.tmodloader_version }}</Badge>
-                  <Badge variant="outline" class="text-xs">{{ mod.version }}</Badge>
                   <span class="text-xs text-muted-foreground">
                     <span class="inline-flex items-center gap-1">
                       <ThumbsUp class="w-3 h-3" />
@@ -433,13 +441,16 @@ import { downloadMod, getModsLibrary } from '@/api/modConfig'
 import { useSteamCMDSetup } from '@/shared/composables/useSteamCMDSetup'
 import {
   classifyWorkshopSearchError,
+  createLatestRequestTracker,
   filterWorkshopModsByType,
   parseWorkshopIdInput,
   resolveDirectInstallStatus,
   showWorkshopPagination,
   STEAM_API_KEY_DOC_URL,
   workshopFailureToast,
-  type SteamApiKeyNotice
+  workshopStaleResult,
+  type SteamApiKeyNotice,
+  type WorkshopStaleResult
 } from '@/features/mods/workshopSearch'
 
 interface ModDownloadState {
@@ -451,7 +462,7 @@ interface ModDownloadState {
   startTime?: string
 }
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 
 const lang = ref('zh')
@@ -474,6 +485,9 @@ const installedMods = ref(new Set<string>())
 const downloadStates = ref<Record<string, ModDownloadState>>({})
 const showFilterInfo = ref(true)
 const apiKeyNotice = ref<SteamApiKeyNotice | null>(null)
+// Set when the shown results are cached ones served while Steam is unreachable.
+const staleResult = ref<WorkshopStaleResult | null>(null)
+const searchRequests = createLatestRequestTracker()
 const workshopIdInput = ref('')
 const workshopIdError = ref('')
 const directInstallId = ref('')
@@ -482,7 +496,7 @@ let installedModsRequestInFlight = false
 let downloadingModsRequestInFlight = false
 
 const { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
-  installingSteamCMD, canStartSteamCMDSetup, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
+  installingSteamCMD, canStartSteamCMDSetup, dependenciesOnlySetup, loadSteamCMDStatus, startSteamCMDSetup } = useSteamCMDSetup()
 const workshopBlocked = computed(() => !steamcmdReady.value)
 
 const workshopRequirementMessage = computed(() => {
@@ -503,9 +517,13 @@ const handleGoInstallPage = () => {
 }
 
 const loadMods = async () => {
+  // Every search replaces the one still in flight: only the latest request
+  // may set the results, the error UI or the loading state.
+  const request = searchRequests.begin()
   if (workshopBlocked.value) {
     mods.value = []
     totalMods.value = 0
+    staleResult.value = null
     loading.value = false
     return
   }
@@ -516,16 +534,20 @@ const loadMods = async () => {
       page: currentPage.value,
       pageSize: pageSize.value,
       searchText: searchKeyword.value,
-      sortBy: sortBy.value
+      sortBy: sortBy.value,
+      signal: request.signal
     })
+    if (!request.isLatest()) return
     if (res.data) {
       const allMods = filterWorkshopModsByType<any>(res.data.items || res.data, selectedType.value)
       mods.value = allMods
       totalMods.value = res.data.total || allMods.length
       modTypeFilter.value = selectedType.value
     }
+    staleResult.value = workshopStaleResult(res.data)
     apiKeyNotice.value = null
   } catch (error: unknown) {
+    if (!request.isLatest()) return
     const failure = classifyWorkshopSearchError(error, {
       fallback: t('workshop.loadModsFailed'),
       network: t('workshop.networkError')
@@ -536,8 +558,11 @@ const loadMods = async () => {
     }
     mods.value = []
     totalMods.value = 0
+    staleResult.value = null
   } finally {
-    loading.value = false
+    if (request.isLatest()) {
+      loading.value = false
+    }
   }
 }
 
@@ -763,6 +788,8 @@ const formatScore = (score: number) => {
   return Math.round(score * 100)
 }
 
+const formatCachedAt = (date: Date) => date.toLocaleString(locale.value, { hour12: false })
+
 const getModTypeFilterMessage = () => {
   const messages = {
     server: t('workshop.filterServerMsg'),
@@ -874,6 +901,7 @@ watch(steamcmdReady, async (ready) => {
 
 onUnmounted(() => {
   stopRefreshTimer()
+  searchRequests.cancel()
 })
 </script>
 

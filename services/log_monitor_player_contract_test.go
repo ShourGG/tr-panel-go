@@ -103,7 +103,7 @@ func TestParseLineRecognizesTerrariaJoinLeaveLogVariantsAndRecordsPlayTime(t *te
 		storage.NewSQLitePlayerDailyStatsStorage(testDB),
 	)
 
-	monitor.parseLine("[STDOUT] [12:34:56] [Server thread/INFO] [Terraria]: Player Alice has joined.", room.ID)
+	monitor.parseLine("[STDOUT] [12:34:56] [Server thread/INFO] [Terraria]: Alice has joined.", room.ID)
 	var playerID int
 	if err := testDB.QueryRow(`SELECT id FROM players WHERE name = ?`, "Alice").Scan(&playerID); err != nil {
 		t.Fatalf("join log did not create Alice: %v", err)

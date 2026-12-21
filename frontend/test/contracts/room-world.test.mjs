@@ -69,6 +69,7 @@ function loadRoomForm({
   useSharedWorldGeneration = idleSharedWorldGeneration,
   worlds = () => [],
   createRoom = () => Promise.resolve({ success: true }),
+  updateRoom = () => Promise.resolve({ success: true }),
   startRoom = () => Promise.resolve({ success: true }),
   restartRoom = () => Promise.resolve({ success: true }),
   toasts = [],
@@ -90,7 +91,7 @@ function loadRoomForm({
     createRoom: (payload, options) => { created.push(payload); requestOptions.push(['create', options]); return createRoom(payload, options) },
     startRoom: (id, options) => { requestOptions.push(['start', options]); return startRoom(id, options) },
     restartRoom: (id, options) => { requestOptions.push(['restart', options]); return restartRoom(id, options) },
-    updateRoom: (id, payload, options) => { updated.push([id, payload]); requestOptions.push(['update', options]); return Promise.resolve({ success: true }) },
+    updateRoom: (id, payload, options) => { updated.push([id, payload]); requestOptions.push(['update', options]); return updateRoom(id, payload, options) },
     getRooms: () => Promise.resolve({ success: true, data: [] }),
     getAvailableWorlds: () => Promise.resolve({ success: true, data: worlds() }),
     getModProfiles: () => Promise.resolve({ success: true, data: [] }),
@@ -495,10 +496,122 @@ test('a generated shared world is saved as an existing world, never as a new one
 test('the evil select offers random and is disabled with a hint outside TShock', () => {
   const template = between(roomListSource, "{{ t('rooms.evilType') }}", "{{ t('rooms.seed') }}")
   assert.match(template, /v-model="formData\.evilType"/)
-  assert.match(template, /:disabled="isEditMode \|\| !canChooseRoomEvilType\(formData\.serverType\)"/)
+  // It is also disabled for an existing world (see the existing-world test);
+  // the existing-world hint then replaces the random-evil one.
+  assert.match(template, /:disabled="isEditMode \|\| usesExistingWorldSettings \|\| !canChooseRoomEvilType\(formData\.serverType\)"/)
   assert.match(template, /<option value="random">\{\{ t\('rooms\.evilRandom'\) \}\}<\/option>/)
-  assert.match(template, /<p v-if="formData\.serverType && !canChooseRoomEvilType\(formData\.serverType\)"[^>]*>\s*\{\{ t\('rooms\.evilTypeRandomHint'\) \}\}/)
+  assert.match(template, /<p v-if="formData\.serverType && !usesExistingWorldSettings && !canChooseRoomEvilType\(formData\.serverType\)"[^>]*>\s*\{\{ t\('rooms\.evilTypeRandomHint'\) \}\}/)
   assert.doesNotMatch(roomListSource, /evilType: 'corruption'|\|\| 'corruption'/)
+})
+
+test('choosing an existing world disables the new-world settings with a hint', async () => {
+  // Size, difficulty, evil and seed only shape a world the server creates.
+  const worldSettings = between(roomListSource, '<p v-if="roomFormError"', "<div v-if=\"formData.serverType === 'tmodloader'\"")
+  for (const field of ['worldSize', 'difficulty', 'seed']) {
+    assert.match(worldSettings,
+      new RegExp(`v-model="formData\\.${field}"\\s*(?:type="text"\\s*)?:disabled="isEditMode \\|\\| usesExistingWorldSettings"`), field)
+  }
+  assert.match(worldSettings, /v-model="formData\.evilType"\s*:disabled="isEditMode \|\| usesExistingWorldSettings \|\|/)
+  assert.match(worldSettings, /<p v-if="usesExistingWorldSettings"[^>]*>\s*\{\{ t\('rooms\.existingWorldSettingsHint'\) \}\}\s*<\/p>/)
+  assert.ok(worldSettings.indexOf('existingWorldSettingsHint') < worldSettings.indexOf('v-model="formData.worldSize"'),
+    'the hint is shown above the settings it explains')
+
+  const room = loadRoomForm()
+  await room.openCreate()
+  assert.equal(room.form().worldMode, 'new')
+  assert.equal(room.evaluate('usesExistingWorldSettings').value, false, 'a new world takes the settings')
+  room.form().worldMode = 'existing'
+  assert.equal(room.evaluate('usesExistingWorldSettings').value, true)
+  room.form().worldMode = 'new'
+  assert.equal(room.evaluate('usesExistingWorldSettings').value, false)
+
+  // Editing keeps its own rule (every world setting is fixed) without the hint.
+  room.evaluate('showEditModal')({ id: 7, name: 'Old', port: 7777, maxPlayers: 8, serverType: 'vanilla', worldFile: 'Old.wld' })
+  assert.equal(room.form().worldMode, 'existing')
+  assert.equal(room.evaluate('isEditMode').value, true)
+  assert.equal(room.evaluate('usesExistingWorldSettings').value, false)
+})
+
+// A seed typed for a new world stayed in the form after switching to an
+// existing world and was still sent; when the backend refused it the message
+// named an input the user could not edit any more.
+test('a room on an existing world is created without the disabled seed', async () => {
+  const room = loadRoomForm()
+  await room.openCreate()
+  Object.assign(room.form(), { name: 'Seeded', worldMode: 'new', worldName: 'Theta', seed: 'a\tb' })
+  room.form().worldMode = 'existing'
+  room.form().worldFile = 'Shared.wld'
+  await room.evaluate('handleSave()')
+  assert.equal(room.created.at(-1).worldSource, 'existing')
+  assert.equal(room.created.at(-1).seed, '')
+
+  Object.assign(room.form(), { name: 'Fresh seed', worldMode: 'new', worldName: 'Iota', seed: 'not the bees' })
+  await room.evaluate('handleSave()')
+  assert.equal(room.created.at(-1).worldSource, 'new')
+  assert.equal(room.created.at(-1).seed, 'not the bees')
+})
+
+const invalidParameterResponse = (field, message, config) => ({
+  code: 'ERR_BAD_REQUEST', message: 'Request failed with status code 400', config, request: {},
+  response: { status: 400, data: { success: false, code: 'INVALID_ROOM_PARAMETER', field, message } },
+})
+
+test('a field the backend rejects is shown once, inline, until the form changes', async () => {
+  const seedMessage = '世界种子不能包含换行符或其他控制字符'
+  const portMessage = '端口必须是 1024–65535 之间的整数'
+  const client = loadApiClient()
+  const handlerToasts = []
+  const room = loadRoomForm({
+    toasts: handlerToasts,
+    createRoom: (_payload, options) => client.reject(invalidParameterResponse('seed', seedMessage, options)),
+    updateRoom: (_id, _payload, options) => client.reject(invalidParameterResponse('port', portMessage, options)),
+  })
+  await room.openCreate()
+  Object.assign(room.form(), { name: 'Bad seed', worldMode: 'new', worldName: 'Zeta', seed: 'a\tb' })
+  room.flushWatchers()
+  await room.evaluate('handleSave()')
+  assert.deepEqual(client.toasts, [], 'the client toast is skipped')
+  assert.deepEqual(handlerToasts, [], 'the message is not toasted as well')
+  assert.equal(room.evaluate('roomFormError').value, seedMessage)
+  assert.equal(room.evaluate('createModalVisible').value, true, 'the form stays open to fix the field')
+
+  // Changing any field, not only the world, clears the stale explanation.
+  room.form().seed = 'ab'
+  room.flushWatchers()
+  assert.equal(room.evaluate('roomFormError').value, '')
+
+  room.evaluate('showEditModal')({ id: 7, name: 'Old', port: 80, maxPlayers: 8, serverType: 'vanilla', worldFile: 'Old.wld' })
+  room.flushWatchers()
+  room.form().port = 70000
+  room.flushWatchers()
+  await room.evaluate('handleSave()')
+  assert.deepEqual(client.toasts, [])
+  assert.deepEqual(handlerToasts, [])
+  assert.equal(room.evaluate('roomFormError').value, portMessage)
+  room.form().port = 7777
+  room.flushWatchers()
+  assert.equal(room.evaluate('roomFormError').value, '')
+  assert.deepEqual(plain(room.requestOptions), [['create', { suppressErrorToast: true }], ['update', { suppressErrorToast: true }]])
+
+  // Only the backend's 400 INVALID_ROOM_PARAMETER reply is a field error.
+  assert.equal(roomWorld.ROOM_INVALID_PARAMETER_CODE, 'INVALID_ROOM_PARAMETER')
+  assert.equal(roomWorld.isRoomParameterError({ code: 'INVALID_ROOM_PARAMETER', status: 400 }), true)
+  assert.equal(roomWorld.isRoomParameterError({ code: 'INVALID_ROOM_PARAMETER', status: 409 }), false)
+  assert.equal(roomWorld.isRoomParameterError({ code: 'ERR_BAD_REQUEST', status: 400 }), false)
+  assert.equal(roomWorld.isRoomParameterError(undefined), false)
+
+  // Any other refusal of the form is still toasted once.
+  const other = loadRoomForm({ toasts: handlerToasts, createRoom: () => Promise.reject(Object.assign(new Error('参数错误'), { status: 400, code: 'ERR_BAD_REQUEST' })) })
+  await other.openCreate()
+  Object.assign(other.form(), { name: 'Other', worldMode: 'new', worldName: 'Eta' })
+  await other.evaluate('handleSave()')
+  assert.deepEqual(handlerToasts, ['参数错误'])
+  assert.equal(other.evaluate('roomFormError').value, '')
+})
+
+test('the difficulty select explains world and character modes', () => {
+  const template = between(roomListSource, "{{ t('rooms.difficulty') }}", "{{ t('rooms.evilType') }}")
+  assert.match(template, /<p class="text-xs text-muted-foreground">\{\{ t\('rooms\.difficultyHint'\) \}\}<\/p>/)
 })
 
 const loadLocale = name => loadModule(`locales/${name}.ts`).default
@@ -521,6 +634,32 @@ test('room world locale strings are in parity and explain the random evil', () =
     const messages = locale === 'zh-CN' ? zh : en
     for (const key of ['evilRandom', 'evilTypeRandomHint']) {
       assert.equal(i18n.global.t(`rooms.${key}`), messages.rooms[key], `${locale} ${key}`)
+    }
+  }
+})
+
+test('the room form hints for existing worlds and character modes exist in both locales', () => {
+  for (const word of ['已有世界', '世界大小', '难度', '邪恶类型', '种子', '不会生效']) {
+    assert.ok(zh.rooms.existingWorldSettingsHint.includes(word), `zh existing-world hint mentions ${word}`)
+  }
+  for (const word of ['existing world', 'size', 'difficulty', 'evil', 'seed', 'do not apply']) {
+    assert.ok(en.rooms.existingWorldSettingsHint.includes(word), `en existing-world hint mentions ${word}`)
+  }
+  // World difficulty and character difficulty are different things: a
+  // Journey world admits only Journey characters, and softcore, mediumcore
+  // or hardcore is chosen in the game client, not by the server.
+  for (const word of ['旅程', '软核', '中核', '硬核', '客户端', '服务器无法指定']) {
+    assert.ok(zh.rooms.difficultyHint.includes(word), `zh difficulty hint mentions ${word}`)
+  }
+  for (const word of ['Journey', 'softcore', 'mediumcore', 'hardcore', 'game client', 'cannot be set by the server']) {
+    assert.ok(en.rooms.difficultyHint.includes(word), `en difficulty hint mentions ${word}`)
+  }
+  const i18n = createI18n({ legacy: false, locale: 'zh-CN', missingWarn: false, fallbackWarn: false, messages: { 'zh-CN': zh, 'en-US': en } })
+  for (const locale of ['zh-CN', 'en-US']) {
+    i18n.global.locale.value = locale
+    const messages = locale === 'zh-CN' ? zh : en
+    for (const key of ['existingWorldSettingsHint', 'difficultyHint']) {
+      assert.equal(i18n.global.t(`rooms.${key}`), messages.rooms[key], `${locale} ${key} renders verbatim`)
     }
   }
 })

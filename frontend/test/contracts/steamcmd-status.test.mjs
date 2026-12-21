@@ -157,3 +157,122 @@ test('unmount discards an in-flight status response and refreshes share one acti
   assert.equal(flow.state.setup.value.step, 1)
   assert.deepEqual(flow.delays(), [])
 });
+
+// Issue #2 recheck: SteamCMD with a ready marker on a server without the 32-bit
+// libraries. The setup button must install them instead of doing nothing.
+test('a ready SteamCMD without its 32-bit libraries offers and runs the dependency-only setup', async () => {
+  const depsMissing = {
+    success: true,
+    data: {
+      os: 'linux', installed: true, ready: true, launcher_exists: true, deps_installed: false,
+      deps_commands: ['sudo apt-get install -y lib32gcc-s1 lib32stdc++6'], setup_action: 'dependencies',
+      downloaded_mods: 0, path: '/test/steamcmd',
+    },
+  }
+  const installing = { success: true, data: { ...depsMissing.data, setup: setupStatus(2, { total: 4 }) } }
+  const finished = {
+    success: true,
+    data: {
+      ...depsMissing.data, deps_installed: true, deps_commands: undefined, setup_action: 'none',
+      setup: setupStatus(4, { total: 4, running: false, done: true, success: true }),
+    },
+  }
+  const flow = mountSetup([depsMissing, installing, finished], { success: true, data: setupStatus(1, { total: 4 }) })
+  await flow.mount()
+  assert.equal(flow.state.steamcmdStatus.value.installed, true)
+  assert.equal(flow.state.steamcmdReady.value, false)
+  assert.equal(flow.state.dependenciesOnlySetup.value, true)
+  assert.equal(flow.state.canStartSteamCMDSetup.value, true)
+
+  await flow.state.startSteamCMDSetup()
+  assert.equal(flow.calls.install, 1)
+  assert.equal(flow.state.installingSteamCMD.value, true)
+  assert.equal(flow.state.setup.value.total, 4)
+  await flow.tick()
+  assert.equal(flow.state.steamcmdReady.value, true)
+  assert.equal(flow.state.dependenciesOnlySetup.value, false)
+  assert.deepEqual(flow.delays(), [])
+  flow.unmount()
+})
+
+test('the full setup is not labelled as a dependency-only setup', async () => {
+  const flow = mountSetup([response(undefined)])
+  await flow.mount()
+  assert.equal(flow.state.dependenciesOnlySetup.value, false)
+  assert.equal(flow.state.canStartSteamCMDSetup.value, true)
+  flow.unmount()
+})
+
+test('the install page names the dependency-only setup in zh-CN and en-US', () => {
+  const view = readFileSync(new URL('../../src/features/system/views/Install.vue', import.meta.url), 'utf8')
+  assert.match(view, /t\(dependenciesOnlySetup \? 'install\.installSteamcmdDeps' : 'install\.installSteamcmd'\)/)
+  for (const locale of ['zh-CN', 'en-US']) {
+    const messages = readFileSync(new URL(`../../src/locales/${locale}.ts`, import.meta.url), 'utf8')
+    assert.match(messages, /\n {4}installSteamcmdDeps: '[^']+',/, locale)
+  }
+})
+
+// While the dependency-only setup ran, the summary said SteamCMD itself was
+// being prepared, next to the button that had just promised it would not be.
+test('the install page summary of a running dependency-only setup does not mention downloading SteamCMD', () => {
+  const view = readFileSync(new URL('../../src/features/system/views/Install.vue', import.meta.url), 'utf8')
+  const stateText = view.match(/const workshopStateText = computed\(\(\) => \{([\s\S]*?)\n\}\)/)
+  assert.ok(stateText, 'Install.vue has no workshopStateText')
+  assert.match(stateText[1],
+    /if \(installingSteamCMD\.value\) return t\(dependenciesOnlySetup\.value \? 'install\.steamcmdDepsSetupDesc' : 'install\.steamcmdSetupDesc'\)/)
+  const loadLocale = locale => {
+    const { outputText: localeOutput } = ts.transpileModule(
+      readFileSync(new URL(`../../src/locales/${locale}.ts`, import.meta.url), 'utf8'),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+    const exports = {}
+    runInNewContext(localeOutput, { exports })
+    return exports.default.install
+  }
+  const zh = loadLocale('zh-CN')
+  const en = loadLocale('en-US')
+  assert.match(zh.steamcmdDepsSetupDesc, /32 位运行库/)
+  assert.match(zh.steamcmdDepsSetupDesc, /不会重新下载 SteamCMD/)
+  assert.match(en.steamcmdDepsSetupDesc, /32-bit libraries/)
+  assert.match(en.steamcmdDepsSetupDesc, /not downloaded again/)
+})
+
+// The Workshop page offers the same setup button when SteamCMD blocks it; in
+// the dependency-only state it must not promise to set SteamCMD up again.
+test('the workshop page names the dependency-only setup like the install page', () => {
+  const view = readFileSync(new URL('../../src/features/mods/views/Workshop.vue', import.meta.url), 'utf8')
+  assert.match(view, /\bdependenciesOnlySetup\b[^}]*\}\s*=\s*useSteamCMDSetup\(\)/)
+  const setupButton = view.match(/<Button[^>]*@click="startSteamCMDSetup"[^>]*>([\s\S]*?)<\/Button>/)
+  assert.ok(setupButton, 'Workshop.vue has no SteamCMD setup button')
+  assert.match(setupButton[1], /t\(dependenciesOnlySetup \? 'install\.installSteamcmdDeps' : 'install\.installSteamcmd'\)/)
+})
+
+// v1.5.6 QA: with only the 32-bit libraries missing, the blocked Workshop page
+// still said tModLoader or the prerequisites were not installed.
+test('the blocked workshop page explains a dependency-only setup in zh-CN and en-US', () => {
+  const view = readFileSync(new URL('../../src/features/mods/views/Workshop.vue', import.meta.url), 'utf8')
+  const blocked = view.slice(view.indexOf('<div v-if="workshopBlocked" class="surface-panel'))
+  const description = blocked.match(/<h2[^>]*>\{\{ t\('workshop\.workshopUnavailable'\) \}\}<\/h2>\s*<p[^>]*>\{\{ (.*?) \}\}<\/p>/)
+  assert.ok(description, 'Workshop.vue has no blocked description')
+  const shown = dependenciesOnly => runInNewContext(description[1], { dependenciesOnlySetup: dependenciesOnly, t: key => key })
+  assert.equal(shown(true), 'workshop.workshopDepsOnlyDesc')
+  assert.equal(shown(false), 'workshop.workshopUnavailableDesc')
+
+  const loadLocale = locale => {
+    const { outputText: localeOutput } = ts.transpileModule(
+      readFileSync(new URL(`../../src/locales/${locale}.ts`, import.meta.url), 'utf8'),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+    const exports = {}
+    runInNewContext(localeOutput, { exports })
+    return exports.default.workshop
+  }
+  const zh = loadLocale('zh-CN')
+  const en = loadLocale('en-US')
+  assert.match(zh.workshopDepsOnlyDesc, /SteamCMD 已安装/)
+  assert.match(zh.workshopDepsOnlyDesc, /32 位运行库/)
+  assert.match(zh.workshopDepsOnlyDesc, /不会重新下载 SteamCMD/)
+  assert.doesNotMatch(zh.workshopDepsOnlyDesc, /tModLoader/)
+  assert.match(en.workshopDepsOnlyDesc, /SteamCMD is installed/)
+  assert.match(en.workshopDepsOnlyDesc, /32-bit libraries/)
+  assert.match(en.workshopDepsOnlyDesc, /not downloaded again/)
+  assert.doesNotMatch(en.workshopDepsOnlyDesc, /tModLoader/)
+})

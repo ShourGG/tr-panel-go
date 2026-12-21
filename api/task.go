@@ -78,6 +78,9 @@ func CreateTask(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("Cron 表达式无效: "+err.Error()))
 		return
 	}
+	if !validateTaskRoomSelection(c, req.Type, req.Params) {
+		return
+	}
 	paramsJSON, err := json.Marshal(req.Params)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("参数格式错误"))
@@ -152,6 +155,17 @@ func UpdateTask(c *gin.Context) {
 			return
 		}
 		task.CronExpression = req.CronExpression
+	}
+	if req.Type != "" || req.Params != nil {
+		// Validate the combination that will be stored: a type change alone
+		// can make the stored room selection invalid (e.g. backup -> restart).
+		params := req.Params
+		if params == nil {
+			params, _ = scheduler.ParseTaskParams(task.Params)
+		}
+		if !validateTaskRoomSelection(c, task.Type, params) {
+			return
+		}
 	}
 	if req.Params != nil {
 		paramsJSON, err := json.Marshal(req.Params)
@@ -252,6 +266,31 @@ func ExecuteTask(c *gin.Context) {
 	}
 	log.Printf("[Task API] Task execution triggered: %d", id)
 	c.JSON(http.StatusOK, models.MessageResponse("任务已触发执行"))
+}
+
+// validateTaskRoomSelection rejects room selections the scheduler would refuse
+// to run (invalid IDs, a missing room, rooms that do not exist), so they are
+// reported when the task is saved instead of failing at every run.
+func validateTaskRoomSelection(c *gin.Context, taskType string, params map[string]interface{}) bool {
+	selection, err := scheduler.ParseTaskRoomSelection(taskType, params)
+	if err == nil && !selection.All {
+		err = scheduler.CheckTaskRoomsExist(roomStorage, selection.RoomIDs)
+	}
+	if err == nil {
+		return true
+	}
+	var selectionErr *scheduler.TaskRoomSelectionError
+	if errors.As(err, &selectionErr) {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"code":    selectionErr.Code,
+			"error":   selectionErr.Message,
+		})
+		return false
+	}
+	log.Printf("[Task API] Failed to check task rooms: %v", err)
+	c.JSON(http.StatusInternalServerError, models.ErrorResponse("校验目标房间失败: "+err.Error()))
+	return false
 }
 
 func taskExecutionErrorStatus(err error) int {

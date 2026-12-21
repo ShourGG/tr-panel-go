@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -163,7 +164,7 @@ func TestSearchWorkshopModsReturnsMarkedStaleCacheAfterNetworkFailure(t *testing
 		workshopCacheMu.Unlock()
 	})
 
-	cacheKey := workshopSearchCacheKey("3", "", "1", "20")
+	cacheKey := workshopSearchCacheKey("3", "", 1, 20)
 	cachedPayload, err := json.Marshal(map[string]any{
 		"success": true,
 		"data": map[string]any{
@@ -256,7 +257,101 @@ func TestSearchWorkshopStopsUpstreamWhenClientCancels(t *testing.T) {
 	}
 }
 
-func TestSearchWorkshopSharesRequestDeadlineAcrossPages(t *testing.T) {
+// workshopIdleCountingTransport counts how often the Workshop client closes
+// its idle connections.
+type workshopIdleCountingTransport struct {
+	roundTrip func(*http.Request) (*http.Response, error)
+	closed    atomic.Int32
+}
+
+func (transport *workshopIdleCountingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport.roundTrip(request)
+}
+
+func (transport *workshopIdleCountingTransport) CloseIdleConnections() {
+	transport.closed.Add(1)
+}
+
+// The browser aborts a search when a newer one starts. That says nothing about
+// Steam's connections, so the idle pool must survive for the newer search.
+func TestSearchWorkshopKeepsIdleConnectionsWhenClientCancels(t *testing.T) {
+	t.Setenv("STEAM_API_KEY", workshopFakeSteamAPIKey)
+	router := newWorkshopSearchTestRouter(t)
+	upstreamStarted := make(chan struct{})
+	var attempts atomic.Int32
+	transport := &workshopIdleCountingTransport{roundTrip: func(request *http.Request) (*http.Response, error) {
+		if attempts.Add(1) == 1 {
+			close(upstreamStarted)
+		}
+		<-request.Context().Done()
+		return nil, request.Context().Err()
+	}}
+	useWorkshopHTTPTestClient(t, transport)
+	steamWorkshopRequestTTL = 5 * time.Second
+
+	requestContext, cancelRequest := context.WithCancel(t.Context())
+	defer cancelRequest()
+	request := httptest.NewRequestWithContext(requestContext, http.MethodGet, "/mods/workshop?query=superseded-fixture", nil)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		router.ServeHTTP(httptest.NewRecorder(), request)
+	}()
+	select {
+	case <-upstreamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request did not start")
+	}
+	cancelRequest()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("search did not stop after client cancellation")
+	}
+	if got := transport.closed.Load(); got != 0 {
+		t.Fatalf("idle Steam connections closed %d times after the client cancelled, want 0", got)
+	}
+}
+
+// A timed-out or failed attempt may have run on a dead connection, so the
+// retry must not reuse the pool.
+func TestSearchWorkshopDropsIdleConnectionsAfterFailedAttempt(t *testing.T) {
+	for name, fail := range map[string]func(*http.Request) (*http.Response, error){
+		"transport error": func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection reset by peer")
+		},
+		"attempt timeout": func(request *http.Request) (*http.Response, error) {
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("STEAM_API_KEY", workshopFakeSteamAPIKey)
+			router := newWorkshopSearchTestRouter(t)
+			var attempts atomic.Int32
+			transport := &workshopIdleCountingTransport{roundTrip: func(request *http.Request) (*http.Response, error) {
+				if attempts.Add(1) == 1 {
+					return fail(request)
+				}
+				return workshopHTTPResponse(http.StatusOK, `{"response":{"total":1,"publishedfiledetails":[{"publishedfileid":"2619954303","title":"Recipe Browser"}]}}`), nil
+			}}
+			useWorkshopHTTPTestClient(t, transport)
+
+			result, _ := getWorkshopSearchPage(t, router, "query=retry-fixture")
+			if strings.Join(result.IDs, ",") != "2619954303" {
+				t.Fatalf("retried search = %v, want the second attempt's result", result.IDs)
+			}
+			if got := transport.closed.Load(); got != 1 {
+				t.Fatalf("idle Steam connections closed %d times, want once after the failed attempt", got)
+			}
+		})
+	}
+}
+
+// A keyword's candidate window is one Steam request bounded by the caller's
+// deadline; when Steam does not answer in time, only that keyword's own stale
+// window may stand in for it.
+func TestSearchWorkshopKeywordWindowUsesCallerDeadline(t *testing.T) {
 	for _, withStaleCache := range []bool{false, true} {
 		name := "cold search returns 503"
 		if withStaleCache {
@@ -267,12 +362,12 @@ func TestSearchWorkshopSharesRequestDeadlineAcrossPages(t *testing.T) {
 			router := newWorkshopSearchTestRouter(t)
 			const cachedResponse = `{"success":true,"data":{"total":1,"items":[{"publishedfileid":"42","title":"Cached result"}]}}`
 			workshopCacheMu.Lock()
-			// A stale response for another keyword must never be reused.
-			workshopCache[workshopSearchCacheKey("12", "other-query", "2", "20")] = &workshopCacheEntry{
+			// A stale window of another keyword must never be reused.
+			workshopCache[workshopKeywordWindowCacheKey("12", "other-query")] = &workshopCacheEntry{
 				data: []byte(cachedResponse), cachedAt: time.Now().Add(-workshopCacheTTL - time.Minute),
 			}
 			if withStaleCache {
-				workshopCache[workshopSearchCacheKey("12", "deadline-fixture", "2", "20")] = &workshopCacheEntry{
+				workshopCache[workshopKeywordWindowCacheKey("12", "deadline-fixture")] = &workshopCacheEntry{
 					data: []byte(cachedResponse), cachedAt: time.Now().Add(-workshopCacheTTL - time.Minute),
 				}
 			}
@@ -281,15 +376,9 @@ func TestSearchWorkshopSharesRequestDeadlineAcrossPages(t *testing.T) {
 			var pages []string
 			var deadlines []time.Time
 			useWorkshopHTTPTestClient(t, workshopRoundTripper(func(request *http.Request) (*http.Response, error) {
-				page := request.URL.Query().Get("page")
-				pages = append(pages, page)
+				pages = append(pages, request.URL.Query().Get("page"))
 				deadline, _ := request.Context().Deadline()
 				deadlines = append(deadlines, deadline)
-				if page == "1" {
-					item := `{"publishedfileid":"100","title":"Partial result"}`
-					items := strings.TrimSuffix(strings.Repeat(item+",", 100), ",")
-					return workshopHTTPResponse(http.StatusOK, `{"response":{"total":200,"publishedfiledetails":[`+items+`]}}`), nil
-				}
 				<-request.Context().Done()
 				return nil, request.Context().Err()
 			}))
@@ -298,16 +387,16 @@ func TestSearchWorkshopSharesRequestDeadlineAcrossPages(t *testing.T) {
 			deadline := time.Now().Add(400 * time.Millisecond)
 			requestContext, cancelRequest := context.WithDeadline(t.Context(), deadline)
 			defer cancelRequest()
-			request := httptest.NewRequestWithContext(requestContext, http.MethodGet, "/mods/workshop?query=deadline-fixture&page=2&pageSize=20", nil)
+			request := httptest.NewRequestWithContext(requestContext, http.MethodGet, "/mods/workshop?query=deadline-fixture&page=1&pageSize=20", nil)
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, request)
 
-			if strings.Join(pages, ",") != "1,2" {
-				t.Fatalf("called upstream pages %v, want [1 2] within one request deadline", pages)
+			if strings.Join(pages, ",") != "1" {
+				t.Fatalf("called upstream pages %v, want only Steam page 1 (the whole window) within one request deadline", pages)
 			}
 			for _, upstreamDeadline := range deadlines {
 				if !upstreamDeadline.Equal(deadline) {
-					t.Fatalf("upstream deadline = %v, want shared caller deadline %v", upstreamDeadline, deadline)
+					t.Fatalf("upstream deadline = %v, want the caller deadline %v", upstreamDeadline, deadline)
 				}
 			}
 			if withStaleCache {
@@ -316,9 +405,6 @@ func TestSearchWorkshopSharesRequestDeadlineAcrossPages(t *testing.T) {
 				}
 			} else if response.Code != http.StatusServiceUnavailable || response.Header().Get("X-Workshop-Cache") != "" || !strings.Contains(response.Body.String(), "请求超时") {
 				t.Fatalf("expected a classified cold search timeout, got code=%d headers=%v body=%s", response.Code, response.Header(), response.Body)
-			}
-			if strings.Contains(response.Body.String(), "Partial result") {
-				t.Fatalf("search response contains incomplete upstream results: %s", response.Body)
 			}
 		})
 	}

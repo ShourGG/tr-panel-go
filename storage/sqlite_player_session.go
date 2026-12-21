@@ -109,7 +109,7 @@ func (s *SQLitePlayerSessionStorage) GetByPlayerID(playerID int, limit, offset i
 		LEFT JOIN players p ON ps.player_id = p.id
 		LEFT JOIN rooms r ON ps.room_id = r.id
 		WHERE ps.player_id = ?
-		ORDER BY ps.join_time DESC
+		ORDER BY julianday(ps.join_time) DESC, ps.id DESC
 		LIMIT ? OFFSET ?
 	`
 	rows, err := s.db.Query(query, playerID, limit, offset)
@@ -148,7 +148,7 @@ func (s *SQLitePlayerSessionStorage) GetActiveSession(playerID, roomID int) (*mo
 		LEFT JOIN players p ON ps.player_id = p.id
 		LEFT JOIN rooms r ON ps.room_id = r.id
 		WHERE ps.player_id = ? AND ps.room_id = ? AND ps.leave_time IS NULL
-		ORDER BY ps.join_time DESC
+		ORDER BY julianday(ps.join_time) DESC, ps.id DESC
 		LIMIT 1
 	`
 	session := &models.PlayerSession{}
@@ -217,7 +217,7 @@ func (s *SQLitePlayerSessionStorage) GetAll(limit, offset int) ([]*models.Player
 		FROM player_sessions ps
 		LEFT JOIN players p ON ps.player_id = p.id
 		LEFT JOIN rooms r ON ps.room_id = r.id
-		ORDER BY ps.join_time DESC
+		ORDER BY julianday(ps.join_time) DESC, ps.id DESC
 		LIMIT ? OFFSET ?
 	`
 	rows, err := s.db.Query(query, limit, offset)

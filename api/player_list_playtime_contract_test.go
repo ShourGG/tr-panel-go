@@ -55,6 +55,8 @@ func playTimeOf(t *testing.T, row map[string]interface{}) float64 {
 func TestGetPlayersPlayTimeIncludesInProgressSession(t *testing.T) {
 	setupLivePlayerStatsContractDB(t)
 	room := createLivePlayerStatsRoom(t, "player-list-room")
+	// Players are online only in a running (or preparing) room.
+	setOnlineCountRoomStatus(t, room.ID, "running")
 	now := time.Now()
 
 	active := insertOnlineCountPlayer(t, "Active", "online", room.ID)

@@ -41,9 +41,14 @@ var (
 	panelStartedAt        = time.Now().UTC()
 	cachedPublicIP        string
 	lastPublicIPLookupAt  time.Time
-	publicIPMutex         sync.RWMutex
+	publicIPLookupRunning bool
+	publicIPMutex         sync.Mutex
 	publicIPSuccessTTL    = 10 * time.Minute
 	publicIPFailureTTL    = 1 * time.Minute
+	// The lookups are replaceable in tests, which must not depend on the
+	// host's interfaces or reach the external endpoints.
+	publicIPInterfaceLookup = getPublicIPFromInterfaces
+	publicIPExternalLookup  = detectPublicIP
 )
 
 const (
@@ -449,12 +454,16 @@ func getHostnameAndIPs() (string, []string) {
 	return hostname, localIPs
 }
 
-func getConfiguredPublicIP() string {
+// getConfiguredPublicIPStatus returns the public IP and whether the external
+// lookup is still running. It never waits for the network: SERVER_IP and the
+// interface addresses are local, and the external lookup only fills a cache
+// in the background (see getPublicIPFromCache).
+func getConfiguredPublicIPStatus() (string, bool) {
 	if ip := strings.TrimSpace(os.Getenv("SERVER_IP")); ip != "" {
-		return ip
+		return ip, false
 	}
-	if ip := getPublicIPFromInterfaces(); ip != "" {
-		return ip
+	if ip := publicIPInterfaceLookup(); ip != "" {
+		return ip, false
 	}
 	return getPublicIPFromCache()
 }
@@ -508,59 +517,80 @@ func getPublicIPFromInterfaces() string {
 	return ipv6Fallback
 }
 
-func getPublicIPFromCache() string {
-	publicIPMutex.RLock()
-	cached := cachedPublicIP
-	lastLookup := lastPublicIPLookupAt
-	publicIPMutex.RUnlock()
-
-	age := time.Since(lastLookup)
-	if cached != "" && !lastLookup.IsZero() && age < publicIPSuccessTTL {
-		return cached
-	}
-	if cached == "" && !lastLookup.IsZero() && age < publicIPFailureTTL {
-		return "-"
-	}
-
+// getPublicIPFromCache answers from the result of the last external lookup and
+// reports whether a lookup is running. When that result has expired (success
+// and failure have their own TTL) it starts one lookup in the background and
+// answers with the previous result at once: with outbound traffic blocked the
+// lookup tries every endpoint until it times out (16s), and no request may
+// wait for that. Before the first lookup has finished the IP is "" and the
+// lookup is reported as running; after a lookup without any result it is "-".
+func getPublicIPFromCache() (string, bool) {
 	publicIPMutex.Lock()
 	defer publicIPMutex.Unlock()
 
-	age = time.Since(lastPublicIPLookupAt)
-	if cachedPublicIP != "" && !lastPublicIPLookupAt.IsZero() && age < publicIPSuccessTTL {
-		return cachedPublicIP
-	}
-	if cachedPublicIP == "" && !lastPublicIPLookupAt.IsZero() && age < publicIPFailureTTL {
-		return "-"
-	}
-
-	if detected := detectPublicIP(); detected != "" {
-		cachedPublicIP = detected
-		lastPublicIPLookupAt = time.Now()
-		return detected
+	age := time.Since(lastPublicIPLookupAt)
+	fresh := !lastPublicIPLookupAt.IsZero() &&
+		((cachedPublicIP != "" && age < publicIPSuccessTTL) || (cachedPublicIP == "" && age < publicIPFailureTTL))
+	if !fresh && !publicIPLookupRunning {
+		publicIPLookupRunning = true
+		go refreshPublicIPCache()
 	}
 
+	switch {
+	case cachedPublicIP != "":
+		return cachedPublicIP, publicIPLookupRunning
+	case lastPublicIPLookupAt.IsZero():
+		return "", publicIPLookupRunning
+	default:
+		return "-", publicIPLookupRunning
+	}
+}
+
+// refreshPublicIPCache runs one external lookup. A failed lookup keeps the
+// previous address, as the synchronous lookup did.
+func refreshPublicIPCache() {
+	detected := publicIPExternalLookup()
+
+	publicIPMutex.Lock()
+	defer publicIPMutex.Unlock()
+	publicIPLookupRunning = false
 	lastPublicIPLookupAt = time.Now()
-	if cachedPublicIP != "" {
-		return cachedPublicIP
+	if detected != "" {
+		cachedPublicIP = detected
 	}
+}
 
-	return "-"
+// publicIPLookupEndpoints answer with the caller's address as plain text.
+var publicIPLookupEndpoints = []string{
+	"https://api.ipify.org",
+	"https://api64.ipify.org",
+	"https://ifconfig.me/ip",
+	"https://ifconfig.io/ip",
+	"https://ip.sb",
+	"https://ipinfo.io/ip",
+	"https://checkip.amazonaws.com",
+	"https://ipv4.icanhazip.com",
+}
+
+// publicIPLookupTimeout bounds the request to one endpoint.
+const publicIPLookupTimeout = 2 * time.Second
+
+// publicIPLookupHTTPClient sends the lookups directly, never through
+// HTTP_PROXY/HTTPS_PROXY. README and .env.example offer those variables for
+// reaching Steam, and an endpoint asked through the proxy answers with the
+// proxy's exit address, which would then be shown as this server's IP (for
+// example on the plugin server page).
+var publicIPLookupHTTPClient = newPublicIPLookupHTTPClient()
+
+func newPublicIPLookupHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	return &http.Client{Timeout: publicIPLookupTimeout, Transport: transport}
 }
 
 func detectPublicIP() string {
-	endpoints := []string{
-		"https://api.ipify.org",
-		"https://api64.ipify.org",
-		"https://ifconfig.me/ip",
-		"https://ifconfig.io/ip",
-		"https://ip.sb",
-		"https://ipinfo.io/ip",
-		"https://checkip.amazonaws.com",
-		"https://ipv4.icanhazip.com",
-	}
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	for _, endpoint := range endpoints {
+	client := publicIPLookupHTTPClient
+	for _, endpoint := range publicIPLookupEndpoints {
 		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 		if err != nil {
 			continue
@@ -1223,6 +1253,8 @@ func GetSystemInfo(c *gin.Context) {
 	serverInfo := getServerRuntimeInfo()
 	cfg := config.Load()
 
+	publicIP, publicIPDetecting := getConfiguredPublicIPStatus()
+
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 
@@ -1240,7 +1272,7 @@ func GetSystemInfo(c *gin.Context) {
 		"systemUptime":     systemUptime,
 		"hostname":         hostname,
 		"localIPs":         localIPs,
-		"publicIP":         getConfiguredPublicIP(),
+		"publicIP":         publicIP,
 		"uploadSpeed":      uploadSpeed,
 		"downloadSpeed":    downloadSpeed,
 		"disks":            disks,
@@ -1266,6 +1298,9 @@ func GetSystemInfo(c *gin.Context) {
 			"numGC":        m.NumGC,
 			"numGoroutine": runtime.NumGoroutine(),
 		},
+		// The external public IP lookup is still running in the background;
+		// a later request returns its result in publicIP.
+		"publicIPDetecting": publicIPDetecting,
 	}))
 }
 

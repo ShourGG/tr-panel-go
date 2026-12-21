@@ -243,6 +243,95 @@ func TestDebianDotNetInstallScopesTheRefreshFailureToTheMicrosoftSource(t *testi
 	})
 }
 
+// v1.5.5 QA: a third-party source that answers 404 Not Found fails apt's
+// default mode too. The panel reported it as "已忽略并继续" after the strict
+// update and then stopped the install because the lenient update exited 100.
+// apt still refreshed the lists of every other source, so only a failure of
+// the .NET source (or one that names no source) may stop the install.
+func TestUbuntuDotNetInstallContinuesWhenAnUnrelatedSourceFailsPersistently(t *testing.T) {
+	for _, mode := range []string{"update-other-source-404", "update-other-source-no-release-file"} {
+		t.Run(mode, func(t *testing.T) {
+			runner, dir, progress := newHelperPackageCommandRunner(t, mode)
+			if err := runUbuntuDotNetInstallSteps(runner, "ubuntu 24.04", "ppa:dotnet/backports", "9.0"); err != nil {
+				t.Fatalf("install stopped at an unrelated source after reporting it as ignored: %v", err)
+			}
+			requireHelperCalls(t, dir,
+				"apt-get install -y --no-install-recommends software-properties-common | https_proxy=",
+				"add-apt-repository -y --no-update ppa:dotnet/backports | https_proxy=",
+				strictAptUpdateCall,
+				lenientAptUpdateCall,
+				"apt-get install -y dotnet-runtime-9.0 | https_proxy=",
+			)
+			all := progress.all()
+			if !strings.Contains(all, "已忽略并继续") || !strings.Contains(all, "trqa-nonexistent.invalid") {
+				t.Fatalf("progress does not report the ignored sources:\n%s", all)
+			}
+		})
+	}
+}
+
+func TestUbuntuDotNetRepairContinuesWhenAnUnrelatedSourceFailsPersistently(t *testing.T) {
+	runner, dir, _ := newHelperPackageCommandRunner(t, "update-other-source-404")
+	useFakeDotNetRepairAptConfig(t)
+	if err := runUbuntuDotNetRepairSteps(runner, "ppa:dotnet/backports"); err != nil {
+		t.Fatalf("repair stopped at an unrelated source: %v", err)
+	}
+	requireHelperCalls(t, dir, strings.Split(repairSetupCalls+"\n"+strictAptUpdateCall+"\n"+lenientAptUpdateCall+"\n"+repairRuntimeCalls, "\n")...)
+}
+
+func TestDebianDotNetInstallContinuesWhenAnUnrelatedSourceFailsPersistently(t *testing.T) {
+	oldDownload := downloadDebianDotNetRepoPackageFile
+	t.Cleanup(func() { downloadDebianDotNetRepoPackageFile = oldDownload })
+	downloadDebianDotNetRepoPackageFile = func(string) (string, error) {
+		path := filepath.Join(t.TempDir(), "packages-microsoft-prod.deb")
+		return path, os.WriteFile(path, []byte("fake repository package"), 0600)
+	}
+	runner, dir, _ := newHelperPackageCommandRunner(t, "update-other-source-404")
+	err := installDebianDotNetRuntime(runner, "install", "9.0")
+	// The final check runs the host's dotnet; only the package steps matter here.
+	if err != nil && strings.Contains(err.Error(), "更新 Debian 软件包列表失败") {
+		t.Fatalf("install stopped at an unrelated source: %v", err)
+	}
+	calls := readHelperCalls(t, dir)
+	if len(calls) == 0 || !strings.HasPrefix(calls[0], "dpkg --force-confmiss -i ") {
+		t.Fatalf("first command = %v, want the repository package install", calls)
+	}
+	requireHelperCalls(t, dir, calls[0], strictAptUpdateCall, lenientAptUpdateCall,
+		"apt-get install -y --no-remove dotnet-runtime-9.0 | https_proxy=")
+}
+
+// The second update still decides for the .NET source: if it fails now, or
+// fails without naming any source, the install stops with apt's output.
+func TestDotNetInstallStopsWhenTheSecondUpdateFailsForDotNetOrAnUnknownReason(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{mode: "update-other-source-404-dotnet-fails-lenient", want: "ppa.launchpadcontent.net/dotnet/backports"},
+		{mode: "update-other-source-404-unnamed-lenient-failure", want: "Post-Invoke-Success"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			runner, dir, _ := newHelperPackageCommandRunner(t, tc.mode)
+			err := runUbuntuDotNetInstallSteps(runner, "ubuntu 24.04", "ppa:dotnet/backports", "9.0")
+			if err == nil || !strings.Contains(err.Error(), "apt-get update 失败") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want the refresh failure with %q from apt's output", err, tc.want)
+			}
+			requireHelperCalls(t, dir,
+				"apt-get install -y --no-install-recommends software-properties-common | https_proxy=",
+				"add-apt-repository -y --no-update ppa:dotnet/backports | https_proxy=",
+				strictAptUpdateCall,
+				lenientAptUpdateCall,
+			)
+		})
+	}
+
+	// The Ubuntu PPA is an unrelated source for the Debian install.
+	runner, _, _ := newHelperPackageCommandRunner(t, "update-other-source-404-dotnet-fails-lenient")
+	if _, _, err := runner.refreshDotNetPackageLists(92, "更新 Debian 软件包列表", dotNetAptSourcesForRepo(debianDotNetRepo)); err != nil {
+		t.Fatalf("Debian refresh stopped at the Ubuntu .NET PPA: %v", err)
+	}
+}
+
 func TestAptUpdateSourceFailureLines(t *testing.T) {
 	output := strings.Join([]string{
 		"Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease",

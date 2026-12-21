@@ -565,25 +565,41 @@ func (h *CleanupBackupHandlerImpl) CleanupOldBackups(roomID int, daysToKeep int)
 }
 
 type CleanupLogHandlerImpl struct {
-	roomStorage storage.RoomStorage
-	now         func() time.Time
-	statFile    func(string) (os.FileInfo, error)
-	removeFile  func(string) error
+	roomStorage       storage.RoomStorage
+	now               func() time.Time
+	statFile          func(string) (os.FileInfo, error)
+	removeFile        func(string) error
+	roomProcessActive func(roomID int) bool
 }
 
 func NewCleanupLogHandler(roomStorage storage.RoomStorage) CleanupLogHandler {
 	return &CleanupLogHandlerImpl{
-		roomStorage: roomStorage,
-		now:         time.Now,
-		statFile:    os.Stat,
-		removeFile:  os.Remove,
+		roomStorage:       roomStorage,
+		now:               time.Now,
+		statFile:          os.Stat,
+		removeFile:        os.Remove,
+		roomProcessActive: scheduledRoomProcessActive,
 	}
 }
+
+// scheduledRoomProcessActive reports whether the room has a live server
+// process registered in this panel.
+func scheduledRoomProcessActive(roomID int) bool {
+	process, exists := utils.GetProcess(roomID)
+	return exists && process != nil && process.IsRunning()
+}
+
+// isScheduledRoomStatusActive mirrors the API's active room statuses.
+func isScheduledRoomStatusActive(status string) bool {
+	return status == "running" || status == "preparing"
+}
+
 func (h *CleanupLogHandlerImpl) CleanupOldLogs(roomID int, daysToKeep int) error {
 	log.Printf("[CleanupLogHandler] Cleaning up logs older than %d days for room %d...", daysToKeep, roomID)
 	now := time.Now
 	statFile := os.Stat
 	removeFile := os.Remove
+	roomProcessActive := scheduledRoomProcessActive
 	if h != nil {
 		if h.now != nil {
 			now = h.now
@@ -593,6 +609,9 @@ func (h *CleanupLogHandlerImpl) CleanupOldLogs(roomID int, daysToKeep int) error
 		}
 		if h.removeFile != nil {
 			removeFile = h.removeFile
+		}
+		if h.roomProcessActive != nil {
+			roomProcessActive = h.roomProcessActive
 		}
 	}
 	cutoffTime := now().AddDate(0, 0, -daysToKeep)
@@ -613,6 +632,16 @@ func (h *CleanupLogHandlerImpl) CleanupOldLogs(roomID int, daysToKeep int) error
 		}
 		if room == nil {
 			return fmt.Errorf("room %d not found", roomID)
+		}
+		// A running server writes to its room log through an open handle
+		// (StartRoom creates the file, the process writer keeps it), so an old
+		// mtime only means a quiet server. Unlinking that file would blind the
+		// log monitor, console history and exit evidence until the next start,
+		// which recreates the file anyway. Start and stop take the lifecycle
+		// lock, so the mutation lock held here keeps this answer current.
+		if isScheduledRoomStatusActive(room.Status) || roomProcessActive(roomID) {
+			log.Printf("[CleanupLogHandler] Skipping room %d log: the room is running (status: %s)", roomID, room.Status)
+			return nil
 		}
 	}
 
@@ -645,6 +674,41 @@ func (h *CleanupLogHandlerImpl) CleanupOldLogs(roomID int, daysToKeep int) error
 	return nil
 }
 
+// ErrRoomNotRunning marks a broadcast or command a room refused because it is
+// not running (it is stopped, starting or in an error state). A task for all
+// rooms skips such a room instead of failing.
+var ErrRoomNotRunning = errors.New("room is not running")
+
+type roomNotRunningError struct {
+	roomID int
+	status string
+}
+
+func (e *roomNotRunningError) Error() string {
+	return fmt.Sprintf("room %d is not running (status: %s)", e.roomID, e.status)
+}
+
+func (e *roomNotRunningError) Unwrap() error {
+	return ErrRoomNotRunning
+}
+
+// ErrRoomNotFound marks a broadcast or command for a room that no longer
+// exists, e.g. one deleted after a task for all rooms listed it. Such a task
+// skips the room; an explicitly selected room still fails the run.
+var ErrRoomNotFound = errors.New("room not found")
+
+type roomNotFoundError struct {
+	roomID int
+}
+
+func (e *roomNotFoundError) Error() string {
+	return fmt.Sprintf("room %d not found", e.roomID)
+}
+
+func (e *roomNotFoundError) Unwrap() error {
+	return ErrRoomNotFound
+}
+
 type BroadcastHandlerImpl struct {
 	roomStorage storage.RoomStorage
 }
@@ -675,10 +739,10 @@ func (h *BroadcastHandlerImpl) SendBroadcast(roomID int, message string) error {
 		return fmt.Errorf("failed to get room info: %w", err)
 	}
 	if room == nil {
-		return fmt.Errorf("room %d not found", roomID)
+		return &roomNotFoundError{roomID: roomID}
 	}
 	if room.Status != "running" {
-		return fmt.Errorf("room %d is not running (status: %s)", roomID, room.Status)
+		return &roomNotRunningError{roomID: roomID, status: room.Status}
 	}
 	process, exists := utils.GetProcess(roomID)
 	if err := validateScheduledRoomProcessIdentity(room, process, exists); err != nil {
@@ -730,10 +794,10 @@ func (h *CustomCommandHandlerImpl) ExecuteCommand(roomID int, command string) er
 		return fmt.Errorf("failed to get room info: %w", err)
 	}
 	if room == nil {
-		return fmt.Errorf("room %d not found", roomID)
+		return &roomNotFoundError{roomID: roomID}
 	}
 	if room.Status != "running" {
-		return fmt.Errorf("room %d is not running (status: %s)", roomID, room.Status)
+		return &roomNotRunningError{roomID: roomID, status: room.Status}
 	}
 	process, exists := utils.GetProcess(roomID)
 	if err := validateScheduledRoomProcessIdentity(room, process, exists); err != nil {

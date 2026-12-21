@@ -9,6 +9,7 @@ import (
 
 	"terraria-panel/db"
 	"terraria-panel/roomcoord"
+	"terraria-panel/services"
 )
 
 // finalizeRoomPlayerActivityOnce joins the runtime watcher and explicit room
@@ -89,6 +90,8 @@ func finalizeRoomPlayerActivity(roomID int) error {
 // closeRoomPlayerSessions closes every open session of the room at the time
 // endTime reports (never before a session's own join), adds the durations to
 // the player stats and re-derives the presence of players shown in this room.
+// A player whose last line in the tail of the room log is a leave the log
+// monitor never applied closes at that leave instead, if it is earlier.
 func closeRoomPlayerSessions(roomID int, endTime func(tx *sql.Tx) time.Time) error {
 	if roomID <= 0 {
 		return nil
@@ -96,6 +99,7 @@ func closeRoomPlayerSessions(roomID int, endTime func(tx *sql.Tx) time.Time) err
 	if db.DB == nil {
 		return fmt.Errorf("玩家数据库不可用")
 	}
+	logLeaves := roomLogTailPlayerLeaves(roomID)
 
 	tx, err := db.DB.Begin()
 	if err != nil {
@@ -105,24 +109,26 @@ func closeRoomPlayerSessions(roomID int, endTime func(tx *sql.Tx) time.Time) err
 
 	endedAt := endTime(tx)
 	rows, err := tx.Query(`
-		SELECT id, player_id, join_time
-		FROM player_sessions
-		WHERE room_id = ? AND leave_time IS NULL
+		SELECT s.id, s.player_id, s.join_time, COALESCE(p.name, '')
+		FROM player_sessions s
+		LEFT JOIN players p ON p.id = s.player_id
+		WHERE s.room_id = ? AND s.leave_time IS NULL
 	`, roomID)
 	if err != nil {
 		return fmt.Errorf("查询房间 %d 活跃会话失败: %w", roomID, err)
 	}
 
 	type activeSession struct {
-		id       int
-		playerID int
-		joinTime time.Time
+		id         int
+		playerID   int
+		joinTime   time.Time
+		playerName string
 	}
 
 	sessions := make([]activeSession, 0)
 	for rows.Next() {
 		var session activeSession
-		if err := rows.Scan(&session.id, &session.playerID, &session.joinTime); err != nil {
+		if err := rows.Scan(&session.id, &session.playerID, &session.joinTime, &session.playerName); err != nil {
 			_ = rows.Close()
 			return fmt.Errorf("读取房间 %d 活跃会话失败: %w", roomID, err)
 		}
@@ -138,9 +144,14 @@ func closeRoomPlayerSessions(roomID int, endTime func(tx *sql.Tx) time.Time) err
 	}
 
 	for _, session := range sessions {
+		leaveTime := endedAt
+		// Evidence order: a leave line in the log, then the room's exit
+		// evidence (exit record, last heartbeat, now) that endTime reports.
+		if leftAt, ok := logLeaves[session.playerName]; ok && leftAt.Before(leaveTime) {
+			leaveTime = leftAt
+		}
 		// A join parsed just after the exit evidence (the monitor reads the log
 		// a few seconds late) must not produce a negative session.
-		leaveTime := endedAt
 		if leaveTime.Before(session.joinTime) {
 			leaveTime = session.joinTime
 		}
@@ -219,6 +230,25 @@ func closeRoomPlayerSessions(roomID int, endTime func(tx *sql.Tx) time.Time) err
 		return fmt.Errorf("提交房间 %d 玩家会话清理事务失败: %w", roomID, err)
 	}
 	return nil
+}
+
+// roomLogTailPlayerLeaves re-reads the end of the room's log for leave lines
+// the log monitor had not applied when the room stopped: it polls every few
+// seconds and stops reading once the process is gone, and a panel crash or
+// restart loses whatever it had not polled yet. A failure only costs that
+// evidence, so it is logged and the exit evidence is used alone.
+func roomLogTailPlayerLeaves(roomID int) map[string]time.Time {
+	var serverType string
+	err := db.DB.QueryRow(`SELECT COALESCE(server_type, '') FROM rooms WHERE id = ?`, roomID).Scan(&serverType)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("[WARN] 读取房间 %d 服务端类型失败，日志尾部按通用格式解析: %v", roomID, err)
+	}
+	leaves, err := services.PlayerLeavesInRoomLogTail(roomID, serverType)
+	if err != nil {
+		log.Printf("[WARN] 读取房间 %d 日志尾部失败，玩家会话按运行证据收尾: %v", roomID, err)
+		return nil
+	}
+	return leaves
 }
 
 // closeStalePlayerSessions runs once at panel startup and closes the open

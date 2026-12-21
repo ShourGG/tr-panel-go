@@ -33,6 +33,10 @@ export const getTasks = () => {
 export const getTask = (id: number) => {
   return api.get(`/tasks/${id}`)
 }
+// The schedule page shows the error of these calls itself (for example the
+// TASK_ROOM_* 400s of create and update), so the API client must not toast
+// the same text a second time.
+const reportedByCaller = { suppressErrorToast: true }
 export const createTask = (data: {
   name: string
   type: string
@@ -41,7 +45,7 @@ export const createTask = (data: {
   description?: string
   enabled?: boolean
 }) => {
-  return api.post('/tasks', data)
+  return api.post('/tasks', data, reportedByCaller)
 }
 export const updateTask = (id: number, data: {
   name?: string
@@ -51,16 +55,16 @@ export const updateTask = (id: number, data: {
   description?: string
   enabled?: boolean
 }) => {
-  return api.put(`/tasks/${id}`, data)
+  return api.put(`/tasks/${id}`, data, reportedByCaller)
 }
 export const deleteTask = (id: number) => {
-  return api.delete(`/tasks/${id}`)
+  return api.delete(`/tasks/${id}`, reportedByCaller)
 }
 export const toggleTask = (id: number, enabled: boolean) => {
-  return api.post(`/tasks/${id}/toggle`, { enabled })
+  return api.post(`/tasks/${id}/toggle`, { enabled }, reportedByCaller)
 }
 export const executeTask = (id: number) => {
-  return api.post(`/tasks/${id}/execute`)
+  return api.post(`/tasks/${id}/execute`, undefined, reportedByCaller)
 }
 export const getTaskLogs = (id: number, limit?: number) => {
   return api.get(`/tasks/${id}/logs`, {

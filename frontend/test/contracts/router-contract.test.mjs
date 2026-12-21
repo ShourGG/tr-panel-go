@@ -344,3 +344,13 @@ test('contract test covers at least one frontend HTTP route and websocket litera
     )
   }
 })
+
+// An /api path without a route answers the JSON 404 the client reports as
+// API_NOT_FOUND (workshop-api-key.test.mjs) instead of the app's index.html.
+test('unknown /api paths get a JSON 404 instead of the single-page app', () => {
+  const content = readFileSync(backendRouterPath, 'utf8')
+  const noRoute = content.slice(content.indexOf('r.NoRoute('))
+  assert.match(noRoute, /^r\.NoRoute\(func\(c \*gin\.Context\) \{\s+requestPath := c\.Request\.URL\.Path\s+if isAPIRequestPath\(requestPath\) \{[\s\S]*?respondAPINotFound\(c\)\s+return\s+\}/)
+  assert.match(content, /const apiNotFoundCode = "API_NOT_FOUND"/)
+  assert.match(content, /c\.AbortWithStatusJSON\(http\.StatusNotFound, gin\.H\{\s+"success": false,\s+"code":\s+apiNotFoundCode,\s+"message": "接口不存在",\s+\}\)/)
+})

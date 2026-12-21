@@ -12,8 +12,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// downloadTicketPathPrefixes are the ticket routes below: the path segment is a
+// signed download credential and must not reach the access log.
+var downloadTicketPathPrefixes = []string{"/api/downloads/backups/", "/api/downloads/files/"}
+
 func SetupRouter(webFS fs.FS) *gin.Engine {
-	r := gin.Default()
+	// gin.Default() minus its stock logger, which wrote ?token= (the admin JWT
+	// on WebSocket and download URLs) and download tickets into the journal.
+	// gin's debug-mode trailing-slash redirect line bypasses middleware, so its
+	// writer is redacted too.
+	middleware.RedactGinDebugOutput(downloadTicketPathPrefixes...)
+	r := gin.New()
+	r.Use(
+		middleware.AccessLogger(nil, downloadTicketPathPrefixes...),
+		middleware.Recovery(nil, downloadTicketPathPrefixes...),
+	)
 	if err := configureTrustedProxies(r); err != nil {
 		panic(err)
 	}
@@ -212,6 +225,13 @@ func SetupRouter(webFS fs.FS) *gin.Engine {
 	})
 	r.NoRoute(func(c *gin.Context) {
 		requestPath := c.Request.URL.Path
+		if isAPIRequestPath(requestPath) {
+			// The SPA fallback below answers 200 with index.html, which made
+			// a mistyped endpoint or a refused path such as
+			// DELETE /api/worlds/..%2Fx.wld look like a success.
+			respondAPINotFound(c)
+			return
+		}
 		if requestPath != "/" && requestPath != "" {
 			cleanPath := requestPath
 			if len(cleanPath) > 0 && cleanPath[0] == '/' {
@@ -236,6 +256,31 @@ func SetupRouter(webFS fs.FS) *gin.Engine {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 	return r
+}
+
+const apiNotFoundCode = "API_NOT_FOUND"
+
+// isAPIRequestPath reports whether an unmatched path belongs to the API, as
+// requested or once "." and ".." segments are resolved, so the API namespace
+// never falls through to the single-page app.
+func isAPIRequestPath(requestPath string) bool {
+	for _, candidate := range []string{requestPath, path.Clean("/" + requestPath)} {
+		if candidate == "/api" || strings.HasPrefix(candidate, "/api/") {
+			return true
+		}
+	}
+	return false
+}
+
+// respondAPINotFound answers a request for an API path that has no handler
+// (for any method) with the JSON error the API uses everywhere else.
+func respondAPINotFound(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+		"success": false,
+		"code":    apiNotFoundCode,
+		"message": "接口不存在",
+	})
 }
 
 // Gin trusts all proxies by default. That makes a client-supplied

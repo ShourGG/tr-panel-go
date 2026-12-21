@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createContext, runInContext, runInNewContext } from 'node:vm'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 
 const require = createRequire(import.meta.url)
@@ -20,7 +22,7 @@ function loadModule(path, context = {}) {
   return exports
 }
 
-const helpers = loadModule('../../src/features/mods/workshopSearch.ts', { URL })
+const helpers = loadModule('../../src/features/mods/workshopSearch.ts', { URL, AbortController })
 const zhCN = loadModule('../../src/locales/zh-CN.ts').default
 const enUS = loadModule('../../src/locales/en-US.ts').default
 const workshopView = read('../../src/features/mods/views/Workshop.vue')
@@ -62,10 +64,12 @@ function mountLoadMods(selectedType, response) {
   const context = createContext({
     workshopBlocked: ref(false), loading: ref(false), mods: ref([]), totalMods: ref(0),
     currentPage: ref(2), pageSize: ref(10), searchKeyword: ref(''), sortBy: ref('trend_days'),
-    selectedType: ref(selectedType), modTypeFilter: ref('all'), apiKeyNotice: ref(null),
+    selectedType: ref(selectedType), modTypeFilter: ref('all'), apiKeyNotice: ref(null), staleResult: ref(null),
+    searchRequests: helpers.createLatestRequestTracker(),
     queryMods: async () => response,
     classifyWorkshopSearchError: helpers.classifyWorkshopSearchError,
     filterWorkshopModsByType: helpers.filterWorkshopModsByType,
+    workshopStaleResult: helpers.workshopStaleResult,
     message: { error() {} },
     t: key => key,
   })
@@ -115,7 +119,9 @@ test('Workshop filter defaults to "all" and shows a badge for every side', () =>
 test('mobile Workshop cards show the mod-side badge', () => {
   const mobile = workshopTemplate.slice(workshopTemplate.indexOf('<div class="md:hidden space-y-4">'))
   assert.ok(mobile.length < workshopTemplate.length, 'mobile card list not found')
-  const badges = mobile.slice(0, mobile.indexOf('mod.tmodloader_version'))
+  const end = "{{ t('workshop.unknown') }}</Badge>"
+  assert.ok(mobile.includes(end), 'mobile side badges not found')
+  const badges = mobile.slice(0, mobile.indexOf(end) + end.length)
   for (const [side, label] of [['server', 'serverOnly'], ['both', 'bothSides'], ['client', 'clientOnly'], ['nosync', 'noSync']]) {
     assert.match(badges, new RegExp(`v-(?:else-)?if="mod\\.mod_type === '${side}'"[^>]*>\\{\\{ t\\('workshop\\.${label}'\\) \\}\\}</Badge>`), side)
   }
@@ -189,6 +195,33 @@ test('a guessed client-only side is confirmed as a possibility', async () => {
   assert.doesNotMatch(zhCN.workshop.confirmGuessedClientOnlyMod, /标记为仅客户端/)
   assert.match(enUS.workshop.confirmGuessedClientOnlyMod, /may be client-only/)
   assert.doesNotMatch(enUS.workshop.confirmGuessedClientOnlyMod, /is client-only/)
+})
+
+// v1.5.6 QA: the cards showed empty outlined badges for mod.tmodloader_version
+// (and, on phones, mod.version), which the search API never sent. Every field
+// a card reads must come from api/mod.go workshopSearchItem, unless it is only
+// the fallback of such a field ("mod.votes_up || mod.votesUp").
+test('Workshop cards only read fields the search API sends', () => {
+  const backendRoot = process.env.TR_PANEL_BACKEND_ROOT
+    ? pathToFileURL(`${resolve(process.env.TR_PANEL_BACKEND_ROOT)}/`)
+    : new URL('../../../', import.meta.url)
+  const modGo = readFileSync(new URL('api/mod.go', backendRoot), 'utf8')
+  const start = modGo.indexOf('func workshopSearchItem(')
+  assert.ok(start >= 0, 'api/mod.go has no workshopSearchItem')
+  const body = modGo.slice(start, modGo.indexOf('\n}', start))
+  const sent = new Set([...body.matchAll(/(?:^\s*|item\[)"(\w+)"(?:\]|:)/gm)].map(match => match[1]))
+  for (const field of ['publishedfileid', 'title', 'preview_url', 'views', 'mod_type', 'mod_side_guessed', 'votes_up', 'score']) {
+    assert.ok(sent.has(field), `workshopSearchItem field ${field} not found (parsed ${[...sent]})`)
+  }
+
+  const cardFields = [...workshopTemplate.matchAll(/\bmod\.(\w+)/g)]
+  assert.ok(cardFields.length > 20, 'no card fields found in the Workshop template')
+  const unsent = cardFields.filter(match => {
+    if (sent.has(match[1])) return false
+    const fallbackOf = workshopTemplate.slice(Math.max(0, match.index - 60), match.index).match(/\bmod\.(\w+) (?:\|\| |&& !)$/)
+    return !(fallbackOf && sent.has(fallbackOf[1]))
+  }).map(match => match[0])
+  assert.deepEqual(unsent, [])
 })
 
 test('new Workshop strings exist in both locales', () => {

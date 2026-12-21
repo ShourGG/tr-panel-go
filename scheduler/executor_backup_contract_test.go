@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"sort"
+	"strings"
 	"testing"
 
 	"terraria-panel/models"
@@ -38,14 +39,17 @@ func (h *backupContractHandler) CreateBackup(roomID int, _, _ string) error {
 	return nil
 }
 
-func TestExecuteBackupTreatsZeroOrEmptyAsAllRooms(t *testing.T) {
+// Only the explicit [0] sentinel and the legacy "no room field" form mean all
+// rooms. [0, 3] and [] used to be widened to all rooms as well; they are now
+// rejected (see TestScheduledInvalidRoomSelectionFailsWithoutTouchingAnyRoom).
+func TestExecuteBackupTreatsAllSentinelOrMissingSelectionAsAllRooms(t *testing.T) {
 	store := &backupContractRoomStorage{rooms: []models.Room{{ID: 3}, {ID: 8}}}
 	testCases := []struct {
 		name string
 		raw  interface{}
 	}{
-		{"explicit zero sentinel", []interface{}{float64(0), float64(3)}},
-		{"empty selection", []interface{}{}},
+		{"explicit zero sentinel", []interface{}{float64(0)}},
+		{"programmatic zero sentinel", []int{0}},
 		{"missing selection", nil},
 	}
 
@@ -69,11 +73,23 @@ func TestExecuteBackupUsesOnlyRequestedPositiveUniqueRooms(t *testing.T) {
 	handler := &backupContractHandler{}
 	executor := &TaskExecutor{roomStorage: store, backupHandler: handler}
 	if err := executor.executeBackup(map[string]interface{}{
-		"roomIds": []int{8, 8, -4},
+		"roomIds": []int{8, 8},
 	}); err != nil {
 		t.Fatalf("execute backup: %v", err)
 	}
 	if len(handler.roomIDs) != 1 || handler.roomIDs[0] != 8 {
 		t.Fatalf("backup room IDs=%v, want [8]", handler.roomIDs)
+	}
+
+	// A negative ID used to be dropped silently; it now fails the run before
+	// any backup is written.
+	handler.roomIDs = nil
+	if err := executor.executeBackup(map[string]interface{}{
+		"roomIds": []int{8, -4},
+	}); err == nil || !strings.Contains(err.Error(), "-4") {
+		t.Fatalf("negative room ID error=%v, want a rejection naming -4", err)
+	}
+	if len(handler.roomIDs) != 0 {
+		t.Fatalf("rejected selection still backed up rooms %v", handler.roomIDs)
 	}
 }

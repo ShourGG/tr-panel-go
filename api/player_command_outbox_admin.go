@@ -485,7 +485,9 @@ func RetryPlayerCommandOutbox(c *gin.Context) {
 		writePlayerCommandOutboxRetryError(c, fmt.Errorf("%w: outbox target IDs changed", errPlayerCommandOutboxRetryIdentityChanged))
 		return
 	}
-	player, err := getPlayerActionTargetByID(playerID)
+	// The player as the original action resolved them: in the outbox row's
+	// room, while they are online in it or it is still their default room.
+	player, err := getPlayerActionTargetInRoom(playerID, roomID)
 	if err != nil {
 		writePlayerCommandOutboxRetryError(c, err)
 		return
@@ -762,7 +764,8 @@ func createPlayerCommandOutboxRetry(parent playerCommandOutboxRetryParent, playe
 	if desiredBanned != nil {
 		desired = *desiredBanned
 	}
-	playerStatusPredicate := "AND LOWER(TRIM(COALESCE(current_player.status, ''))) = 'online'"
+	// Online in the room the player is acted on in (getPlayerActionTargetInRoom).
+	playerStatusPredicate := "AND " + playerPresentInRoomSQL("p.id", strconv.Itoa(player.RoomID))
 	if parent.Action.String == "unban" {
 		// TShock ban enforcement kicks the target, so an unban retry is valid
 		// against the durable player row even after it has gone offline.
@@ -811,10 +814,10 @@ func createPlayerCommandOutboxRetry(parent playerCommandOutboxRetryParent, playe
 		  )
 		  AND EXISTS (
 			  SELECT 1
-			  FROM players current_player
-			  WHERE current_player.id = ?
-				AND current_player.room_id = ?
-				AND current_player.name = ?
+			  FROM players p
+			  WHERE p.id = ?
+				AND `+playerActionRoomForSQL(player.RoomID)+` = ?
+				AND p.name = ?
 				%s
 		  )
 		  AND NOT EXISTS (

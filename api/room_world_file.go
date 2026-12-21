@@ -104,6 +104,29 @@ func findWorldFileInDir(dir string, worldFileName string) (string, bool) {
 	return "", false
 }
 
+// worldFileNameTaken reports whether dir already holds worldFileName: an
+// entry with exactly that name (Lstat, so a dangling symlink counts too) or a
+// world file whose name differs only in the extension's case, which rooms
+// treat as the same world (findWorldFileInDir).
+func worldFileNameTaken(dir string, worldFileName string) (bool, error) {
+	if _, err := os.Lstat(filepath.Join(dir, worldFileName)); err == nil {
+		return true, nil
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	_, found := findWorldFileInDir(dir, worldFileName)
+	return found, nil
+}
+
+// resolveWorldFilePath returns path, or the path of the file next to it whose
+// name differs only in the extension's case (see findWorldFileInDir).
+func resolveWorldFilePath(path string) string {
+	if found, ok := findWorldFileInDir(filepath.Dir(path), filepath.Base(path)); ok {
+		return found
+	}
+	return path
+}
+
 // trimWorldExtension removes worldExt from a world file name, ignoring case.
 func trimWorldExtension(worldFileName string, worldExt string) string {
 	if len(worldFileName) >= len(worldExt) && strings.EqualFold(worldFileName[len(worldFileName)-len(worldExt):], worldExt) {

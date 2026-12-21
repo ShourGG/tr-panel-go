@@ -1,12 +1,12 @@
 {
   "name": "terraria-panel-v2",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "type": "module",
   "private": true,
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "test:contracts": "node --test ./test/contracts/router-contract.test.mjs ./test/contracts/dashboard-resource.test.mjs ./test/contracts/steamcmd-status.test.mjs ./test/contracts/install-version.test.mjs ./test/contracts/workshop-api-key.test.mjs ./test/contracts/mod-upload.test.mjs ./test/contracts/install-tshock-leftovers.test.mjs ./test/contracts/workshop-mod-side.test.mjs ./test/contracts/player-list.test.mjs ./test/contracts/room-world.test.mjs ./test/contracts/world-generation.test.mjs ./test/contracts/dialog-layers.test.mjs",
+    "test:contracts": "node --test ./test/contracts/router-contract.test.mjs ./test/contracts/dashboard-resource.test.mjs ./test/contracts/steamcmd-status.test.mjs ./test/contracts/install-version.test.mjs ./test/contracts/workshop-api-key.test.mjs ./test/contracts/mod-upload.test.mjs ./test/contracts/install-tshock-leftovers.test.mjs ./test/contracts/workshop-mod-side.test.mjs ./test/contracts/player-list.test.mjs ./test/contracts/room-world.test.mjs ./test/contracts/world-generation.test.mjs ./test/contracts/dialog-layers.test.mjs ./test/contracts/stats-timezone.test.mjs ./test/contracts/workshop-search-results.test.mjs ./test/contracts/schedule-task.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

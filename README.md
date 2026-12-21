@@ -132,7 +132,7 @@ curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh &
 直接指定版本并自动下载、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机健康检查后返回成功：
 
 ```bash
-rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.5
+rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --port 8800 --version v1.5.6
 ```
 
 > [!TIP]
@@ -147,7 +147,7 @@ bash ./tr.sh --init --check --port 8800 --steamcmd-deps
 bash ./tr.sh --init --port 8800 --steamcmd-deps
 ```
 
-`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.5`。
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.6`。
 
 ### Debian 12
 
@@ -214,6 +214,33 @@ TShock 5、tModLoader、TShock 6 分别需要 .NET 6、8、9。面板用 apt 安
 - **优先级**：面板从工作目录 `/opt/tr-panel` 读取 `.env`，但不会覆盖进程环境中已有的变量。如果 systemd service 或 drop-in 中设置了 `Environment="STEAM_API_KEY=..."`，以 service 中的值为准。`[0]` 下载并启动、`[5]` 强制更新和 `--install` 会把 service 中的 `STEAM_API_KEY` 迁移到 `.env`；`[14]` 保存或清除密钥时会移除 service 中的该行，并在 drop-in 等外部来源仍覆盖 `.env` 时给出警告。
 - **更新与卸载**：`[4] 更新面板` 不会改动 `.env` 和 service；重装（`[0]`、`[5]`、`--install`）除上述迁移外不会改动 `.env`，更新失败回滚时 `.env` 中的密钥同样保留。`[10] 卸载面板` 会删除整个安装目录，包括 `.env`。
 - **安全**：不要把密钥提交到仓库、贴到聊天或截图里。密钥泄露后，请在上述 Steam 页面撤销并重新申请，再用 `[14]` 更新。
+
+#### 搜索结果、缓存与翻页
+
+- **关键词搜索**：面板只向 Steam 发 1 次请求，取按相关度返回的前 100 个结果，在本地重新排序（标题匹配优先）后分页。同一关键词的所有页都来自这同一批结果，翻页、改每页数量都不会重复或遗漏。每个关键词最多能翻到 100 个结果，之后的结果翻不到，请换用更具体的关键词。不带关键词浏览时由 Steam 直接分页，总数最多显示 10000。
+- **缓存**：查询结果缓存 30 分钟，保存在 `/opt/tr-panel/data/cache/workshop`，面板重启后仍按 Steam 返回结果的时间计算。Steam 暂时连不上或出错（超时、网络错误、限流、Steam 5xx 或返回的数据无效）时，如果有 7 天内的缓存，页面显示缓存结果并标注“结果可能不是最新（缓存于 …）”，没有缓存时提示查询失败。未配置密钥、密钥被拒绝（HTTP 401/403），或 Steam 以其他 4xx 拒绝请求（错误码 `STEAM_WORKSHOP_REQUEST_REJECTED`）属于配置问题，总是直接提示，不会改用缓存结果。
+- **分页参数**：`GET /api/mods/search` 的 `page` 必须是 1–10000 的整数，`pageSize` 必须是 1–100 的整数（省略时分别为 1 和 20），否则返回 HTTP 400（错误码 `WORKSHOP_SEARCH_INVALID_PAGINATION`）。
+
+#### 通过代理访问 Steam Web API
+
+创意工坊搜索直接请求 `https://api.steampowered.com`，面板没有备用 API 端点或镜像设置。服务器访问 Steam 不稳定（例如国内线路经常超时）时，可以让面板通过代理访问：
+
+1. 在 `/opt/tr-panel/.env` 中加入代理设置（下面是示例）：
+
+   ```bash
+   HTTPS_PROXY=http://127.0.0.1:7890
+   NO_PROXY=192.168.0.0/16,10.0.0.0/8
+   ```
+
+   Steam Web API 使用 HTTPS，起作用的是 `HTTPS_PROXY`（`HTTP_PROXY` 只用于 `http://` 地址）。代理地址可以是 `http://`、`https://` 或 `socks5://`，省略协议时按 `http://` 处理，可以带用户名和密码（`http://user:pass@host:port`）。小写的 `https_proxy`、`no_proxy` 同样有效，大小写同时设置时以大写为准。
+2. 执行 `systemctl restart tr-panel`。新增、修改或删除代理设置后都要重启面板：Go 只在面板发出第一个 HTTP(S) 请求时读取一次这些变量，之后不再重新读取，即使面板已经从 `.env` 读到了新值。重启会停止所有运行中的房间，请在房间空闲时操作。
+
+注意：
+
+- 代理对面板自身发出的 HTTP(S) 请求生效（检测公网 IP 的请求除外，见下一条），不只是创意工坊搜索，也包括服务端、插件等下载和版本检查。`localhost` 和回环地址（如 `127.0.0.1`）始终直连；其他不需要走代理的主机（如内网地址、云服务器的内网镜像）写进 `NO_PROXY`，用逗号分隔，可以是主机名、域名（同时匹配子域名）、IP 或 CIDR 网段。
+- 面板检测服务器公网 IP 的请求不走代理，总是直连。服务器网卡上没有公网 IP 时（云服务器通常如此），面板通过外部网站（如 `api.ipify.org`）检测公网 IP，直连得到的是服务器自己的出口 IP，不会是代理的出口 IP。如果服务器只能通过代理访问外网，检测会失败，插件服页面显示“未配置公网IP”；服务器的出口 IP 与玩家连接用的 IP 不同时（例如经过 NAT 或端口转发），检测到的地址也不对。这两种情况请在 `.env` 中设置 `SERVER_IP=服务器公网IP`（修改后重启面板），面板会直接使用这个地址，不再检测。
+- 面板启动的程序（SteamCMD、游戏服务端、.NET 安装用的 apt-get 等）也会继承这些变量，是否使用由程序自己决定。只想给 .NET 安装设置代理时，用前面的 `TR_PANEL_DOTNET_PROXY`。
+- systemd service 或 drop-in 中的 `Environment="HTTPS_PROXY=..."` 优先于 `.env`。`[4] 更新面板` 不会改动 `.env`，代理设置会保留。
 
 ---
 
@@ -363,7 +390,7 @@ location /__downloads/data/ {
 先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本，再执行：
 
 ```powershell
-$version = 'v1.5.5'
+$version = 'v1.5.6'
 .\tools\build-release.ps1 -Version $version -PrepareFrontend
 git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
 git commit -m "release: $version"

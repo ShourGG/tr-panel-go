@@ -557,7 +557,7 @@ func sharedWorldRoomConflict(filename string) string {
 			continue
 		}
 		for _, worldDir := range roomWorldDirectories(filepath.Join(roomsDir, entry.Name()), "vanilla") {
-			if _, err := os.Lstat(filepath.Join(worldDir, filename)); err == nil {
+			if taken, _ := worldFileNameTaken(worldDir, filename); taken {
 				return entry.Name()
 			}
 		}
@@ -745,10 +745,10 @@ func startWorldGeneration(request worldGenerationRequest) (*worldGenerationJob, 
 
 	// The checks run after the reservation so two concurrent requests for the
 	// same name cannot both pass them.
-	if _, err := os.Lstat(job.targetPath); err == nil {
-		return nil, newWorldGenerationRequestError(http.StatusConflict, worldAlreadyExistsCode, "世界文件已存在")
-	} else if !os.IsNotExist(err) {
+	if taken, err := worldFileNameTaken(getManagedWorldsDir(), request.Filename); err != nil {
 		return nil, fmt.Errorf("检查世界文件失败: %v", err)
+	} else if taken {
+		return nil, newWorldGenerationRequestError(http.StatusConflict, worldAlreadyExistsCode, "世界文件已存在")
 	}
 	if roomName := sharedWorldRoomConflict(request.Filename); roomName != "" {
 		return nil, newWorldGenerationRequestError(http.StatusConflict, worldAlreadyExistsCode,
@@ -889,10 +889,10 @@ func (job *worldGenerationJob) exitFailure(waitErr error) error {
 // would hide the shared world in the world list and be copied in its place,
 // so the generated world is not published then either.
 func (job *worldGenerationJob) publish() error {
-	if _, err := os.Lstat(job.targetPath); err == nil {
-		return fmt.Errorf("共享世界目录中已出现同名文件 %s，本次生成结果已丢弃", job.task.Filename)
-	} else if !os.IsNotExist(err) {
+	if taken, err := worldFileNameTaken(filepath.Dir(job.targetPath), filepath.Base(job.targetPath)); err != nil {
 		return fmt.Errorf("检查世界文件失败: %v", err)
+	} else if taken {
+		return fmt.Errorf("共享世界目录中已出现同名文件 %s，本次生成结果已丢弃", job.task.Filename)
 	}
 	if roomName := sharedWorldRoomConflict(job.task.Filename); roomName != "" {
 		return fmt.Errorf("生成期间房间 %s 中出现了同名世界文件 %s，共享世界会被它遮住而无法选择，本次生成结果已丢弃；请换一个文件名重新生成",

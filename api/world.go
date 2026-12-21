@@ -27,6 +27,13 @@ func getManagedWorldsDir() string {
 	return config.SharedWorldsDir
 }
 
+// isSharedWorldFileName reports whether name is a world file (.wld or
+// .twld), ignoring the extension's case.
+func isSharedWorldFileName(name string) bool {
+	ext := filepath.Ext(name)
+	return strings.EqualFold(ext, ".wld") || strings.EqualFold(ext, ".twld")
+}
+
 func ListWorlds(c *gin.Context) {
 	files, err := os.ReadDir(getManagedWorldsDir())
 	if err != nil {
@@ -35,8 +42,14 @@ func ListWorlds(c *gin.Context) {
 	}
 	var worlds []map[string]interface{}
 	for _, file := range files {
-		if !file.IsDir() && (strings.HasSuffix(file.Name(), ".wld") || strings.HasSuffix(file.Name(), ".twld")) {
-			info, _ := file.Info()
+		// Worlds imported before v1.5.5 kept the uploaded extension's case
+		// (Foo.WLD); rooms can use them (findWorldFileInDir), so list them too.
+		if !file.IsDir() && isSharedWorldFileName(file.Name()) {
+			info, err := file.Info()
+			if err != nil {
+				// Removed after the directory was read.
+				continue
+			}
 			worlds = append(worlds, map[string]interface{}{
 				"name":   file.Name(),
 				"size":   info.Size(),
@@ -79,25 +92,137 @@ func CreateWorld(c *gin.Context) {
 	})
 }
 
+// sharedWorldCompanionSuffixes lists, per world file extension, the files
+// beside a world Foo that belong to it and go with it when it is deleted:
+// the tModLoader sidecar Foo.twld of Foo.wld, the backups Terraria and
+// tModLoader keep when they save (Foo.wld.bak, Foo.twld.bak, and the
+// .backup names copyTModLoaderWorldSet also carries) and the .bad copy
+// Terraria leaves when it falls back to a backup. A Foo.twld left behind
+// would be paired with the next Foo.wld imported or generated under that
+// name (prepareTModLoaderRoomWorld copies the set), or block tModLoader rooms
+// as an orphaned sidecar. Deleting Foo.twld removes only the sidecar and its
+// backups; the world Foo.wld stays.
+var sharedWorldCompanionSuffixes = map[string][]string{
+	".wld":  {".wld.bak", ".wld.backup", ".wld.bad", ".twld", ".twld.bak", ".twld.backup", ".twld.bad"},
+	".twld": {".twld.bak", ".twld.backup", ".twld.bad"},
+}
+
+// sharedWorldDeleteName checks the name DELETE /api/worlds/:filename got: a
+// plain file name (no directory part, so nothing outside the shared worlds
+// directory) of a .wld or .twld world, extension case ignored. It returns
+// the lower-case extension.
+func sharedWorldDeleteName(filename string) (string, bool) {
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) ||
+		filepath.Base(filename) != filename || filepath.VolumeName(filename) != "" ||
+		worldFileNameHasControlCharacters(filename) {
+		return "", false
+	}
+	ext := strings.ToLower(filepath.Ext(filename))
+	if (ext != ".wld" && ext != ".twld") || strings.TrimSpace(strings.TrimSuffix(filename, filepath.Ext(filename))) == "" {
+		return "", false
+	}
+	return ext, true
+}
+
+// sharedWorldCompanionPaths returns the existing companions of the world
+// whose name without extension is stem: the exact names (which a
+// case-insensitive file system matches in any case) and, on a case-sensitive
+// file system, names whose suffix differs in case (Foo.WLD.bak, Foo.TWLD).
+// Each file is returned once.
+func sharedWorldCompanionPaths(worldsDir string, stem string, suffixes []string) ([]string, error) {
+	var paths []string
+	var infos []os.FileInfo
+	add := func(path string) error {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		for _, known := range infos {
+			if os.SameFile(known, info) {
+				return nil
+			}
+		}
+		paths = append(paths, path)
+		infos = append(infos, info)
+		return nil
+	}
+	for _, suffix := range suffixes {
+		if err := add(filepath.Join(worldsDir, stem+suffix)); err != nil {
+			return nil, err
+		}
+	}
+	entries, err := os.ReadDir(worldsDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, stem) {
+			continue
+		}
+		for _, suffix := range suffixes {
+			if strings.EqualFold(name[len(stem):], suffix) {
+				if err := add(filepath.Join(worldsDir, name)); err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+	}
+	return paths, nil
+}
+
 func DeleteWorld(c *gin.Context) {
 	filename := c.Param("filename")
 	if filename == "" {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("文件名不能为空"))
 		return
 	}
-	worldPath := filepath.Join(getManagedWorldsDir(), filename)
-	if _, err := os.Stat(worldPath); os.IsNotExist(err) {
+	ext, ok := sharedWorldDeleteName(filename)
+	if !ok {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("只能删除共享世界目录中的 .wld 或 .twld 世界文件"))
+		return
+	}
+	worldsDir := getManagedWorldsDir()
+	// Rooms store a world as "Name.wld"; the shared file may still carry an
+	// upper-case extension from an import before v1.5.5 (Name.WLD).
+	worldPath, found := findWorldFileInDir(worldsDir, filename)
+	if !found {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("世界文件不存在"))
 		return
 	}
-	if err := os.Remove(worldPath); err != nil {
-		log.Printf("[ERROR] 删除世界文件失败: %v", err)
+	if info, err := os.Lstat(worldPath); err != nil || info.IsDir() || filepath.Dir(worldPath) != filepath.Clean(worldsDir) {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("世界文件不存在"))
+		return
+	}
+	stem := strings.TrimSuffix(filename, filepath.Ext(filename))
+	companions, err := sharedWorldCompanionPaths(worldsDir, stem, sharedWorldCompanionSuffixes[ext])
+	if err != nil {
+		log.Printf("[ERROR] 查找世界附属文件失败: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除失败: "+err.Error()))
 		return
 	}
-	log.Printf("[INFO] 删除世界文件: %s", filename)
+	// The world file goes last: if a companion cannot be removed, the world
+	// is still listed and the deletion can be retried.
+	removed := make([]string, 0, len(companions)+1)
+	for _, path := range append(companions, worldPath) {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Printf("[ERROR] 删除世界文件失败: %v", err)
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除失败: "+err.Error()))
+			return
+		}
+		removed = append(removed, filepath.Base(path))
+	}
+	log.Printf("[INFO] 删除世界文件: %s", strings.Join(removed, ", "))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "共享世界删除成功",
+		"data":    gin.H{"removed": removed},
 	})
 }

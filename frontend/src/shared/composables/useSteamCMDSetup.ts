@@ -9,6 +9,7 @@ export function useSteamCMDSetup() {
     os: '',
     installed: false,
     needsRepair: false,
+    setupAction: '',
     depsInstalled: false,
     depsCommands: [] as string[],
     downloadedMods: 0,
@@ -24,6 +25,9 @@ export function useSteamCMDSetup() {
   const submitting = ref(false)
   const steamcmdReady = computed(() => statusKnown.value && steamcmdStatus.value.installed &&
     steamcmdStatus.value.depsInstalled && !setup.value?.running)
+  // SteamCMD is ready but the 32-bit runtime libraries are missing: the setup
+  // installs only them and does not download SteamCMD again.
+  const dependenciesOnlySetup = computed(() => statusKnown.value && steamcmdStatus.value.setupAction === 'dependencies')
   const installingSteamCMD = computed(() => submitting.value || !!setup.value?.running)
   const canStartSteamCMDSetup = computed(() => statusKnown.value && !statusError.value &&
     !statusLoading.value && !installingSteamCMD.value && !steamcmdReady.value)
@@ -49,6 +53,7 @@ export function useSteamCMDSetup() {
         os: data.os,
         installed: data.ready ?? data.installed,
         needsRepair: !!data.needs_repair,
+        setupAction: data.setup_action ?? '',
         depsInstalled: data.deps_installed,
         depsCommands: data.deps_commands ?? [],
         downloadedMods: data.downloaded_mods,
@@ -103,5 +108,5 @@ export function useSteamCMDSetup() {
   })
 
   return { steamcmdStatus, statusLoading, statusKnown, statusError, statusRetrying, steamcmdReady, setup, setupError,
-    installingSteamCMD, canStartSteamCMDSetup, loadSteamCMDStatus, startSteamCMDSetup }
+    installingSteamCMD, canStartSteamCMDSetup, dependenciesOnlySetup, loadSteamCMDStatus, startSteamCMDSetup }
 }
