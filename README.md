@@ -132,14 +132,14 @@ curl -o tr.sh https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh &
 直接指定版本并自动下载、保留已有 `data` / 世界 / 备份、创建或更新 systemd 服务，并通过本机健康检查后返回成功：
 
 ```bash
-rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --version v1.5.6
+rm -f /tmp/tr.sh && (curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://gh-proxy.org/https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh || curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/ShourGG/tr-panel-go/main/tr.sh -o /tmp/tr.sh) && chmod +x /tmp/tr.sh && /tmp/tr.sh --install --version v1.5.7
 ```
 
 > [!TIP]
 > 安装命令优先从 `gh-proxy.org` 获取脚本，获取失败时使用 GitHub 直连。安装脚本在查询版本、下载发布包或校验失败时会尝试其他镜像（校验规则见[面板更新的下载来源与校验](#面板更新的下载来源与校验)）。`--version` 可指定 [Releases](https://github.com/ShourGG/tr-panel-go/releases) 中的版本，省略时查询最新正式版。
 
 > [!NOTE]
-> 端口：新安装默认使用 8800；重装已安装的面板时（`--install`、`[0]`、`[5]`；`[4]` 不改动 service）沿用现有 service 中的端口。要指定或更换端口，在命令中加上 `--port`，例如 `--install --port 9000 --version v1.5.6`。脚本会在输出中注明所用的端口。以下情况脚本不做任何修改，并给出可以直接运行的 `--install --port` 命令：现有 service 中的端口无法识别（例如手动改成了其他写法，或有多行设置 `PORT`）；面板实际使用的端口被 drop-in（例如 `systemctl edit` 生成的 override.conf）或 `EnvironmentFile=` 覆盖，与 service 文件中的不同。
+> 端口：新安装默认使用 8800；重装已安装的面板时（`--install`、`[0]`、`[5]`；`[4]` 不改动 service）沿用现有 service 中的端口。要指定或更换端口，在命令中加上 `--port`，例如 `--install --port 9000 --version v1.5.7`。脚本会在输出中注明所用的端口。以下情况脚本不做任何修改，并给出可以直接运行的 `--install --port` 命令：现有 service 中的端口无法识别（例如手动改成了其他写法，或有多行设置 `PORT`）；面板实际使用的端口被 drop-in（例如 `systemctl edit` 生成的 override.conf）或 `EnvironmentFile=` 覆盖，与 service 文件中的不同。
 
 ### 新机一键初始化
 
@@ -150,7 +150,7 @@ bash ./tr.sh --init --check --port 8800 --steamcmd-deps
 bash ./tr.sh --init --port 8800 --steamcmd-deps
 ```
 
-`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。这些依赖都来自系统自带的 Ubuntu/Debian 软件源（或其镜像），更新软件包列表时按下文“SteamCMD 的 32 位运行库与软件源”的规则处理：安装要用到的系统软件源文件报错、或 apt 没有指明出错的软件源时，初始化停止；其他情况下脚本列出出错的软件源并继续，其中系统软件源会注明这次没有更新成功、沿用已有的软件包列表。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.6`。
+`--check` 只检查系统、systemd、端口和所需的软件包。正式初始化会补齐缺失的依赖、安装面板并通过本机健康检查。`--steamcmd-deps` 会一起准备 SteamCMD 的 32 位运行库，SteamCMD 程序可在面板的「游戏安装」页准备。这些依赖都来自系统自带的 Ubuntu/Debian 软件源（或其镜像），更新软件包列表时按下文“SteamCMD 的 32 位运行库与软件源”的规则处理：安装要用到的系统软件源文件报错、或 apt 没有指明出错的软件源时，初始化停止；其他情况下脚本列出出错的软件源并继续，其中系统软件源会注明这次没有更新成功、沿用已有的软件包列表。再次执行初始化时，检测到健康的现有面板就会保留该实例。需要指定发行版时可追加 `--version v1.5.7`。
 
 ### Debian 12
 
@@ -433,7 +433,7 @@ location /__downloads/data/ {
 先将 `frontend/package.json`、`frontend/package-lock.json`、`buildinfo/version.go` 和界面版本号统一为新版本，再执行：
 
 ```powershell
-$version = 'v1.5.6'
+$version = 'v1.5.7'
 .\tools\build-release.ps1 -Version $version -PrepareFrontend
 git add -- buildinfo/version.go frontend/package.json frontend/package-lock.json frontend/src/views/layout/MainLayoutNew.vue frontend/dist web/dist
 git commit -m "release: $version"

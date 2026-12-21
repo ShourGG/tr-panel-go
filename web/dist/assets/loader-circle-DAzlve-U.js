@@ -1,0 +1,1 @@
+import{D as a}from"./index-Dn2hqrG3.js";var r=a("LoaderCircleIcon",[["path",{d:"M21 12a9 9 0 1 1-6.219-8.56",key:"13zald"}]]);export{r as t};

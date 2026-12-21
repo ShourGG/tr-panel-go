@@ -479,7 +479,7 @@ const toggleLang = () => {
 const userInfo = ref(getUserInfo())
 const showMobileMenu = ref(false)
 
-const CURRENT_VERSION = '1.5.6'
+const CURRENT_VERSION = '1.5.7'
 const GITHUB_REPO = 'https://github.com/ShourGG/tr-panel-go'
 const latestVersion = ref('')
 const hasUpdate = ref(false)
