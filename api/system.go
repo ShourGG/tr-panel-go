@@ -157,6 +157,11 @@ var (
 	// 30 MB binary) enough time; tr.sh gives curl 180 seconds.
 	panelChecksumsDownloadDeadline = 60 * time.Second
 	panelBinaryDownloadDeadline    = 10 * time.Minute
+	// syncPanelUpgradeFile and syncPanelUpgradeDirectory flush the verified
+	// binary before it replaces the running one, and the program directory
+	// after both renames (installVerifiedPanelRelease).
+	syncPanelUpgradeFile      = syncRoomDeletionRegularFile
+	syncPanelUpgradeDirectory = roomDeletionSyncDirectory
 )
 
 type githubReleaseAsset struct {
@@ -1291,6 +1296,20 @@ func fetchVerifiedPanelBinary(cfg *config.Config, sourceURL, binaryPath, expecte
 	return actual, false, nil
 }
 
+// githubSaysReleaseAssetMissing reports whether a download from github.com
+// itself failed with a definite "no such asset" answer (404 or 410), as
+// opposed to a network failure, a timeout or a server error. GitHub serves
+// every asset of every release of this repository, so such an answer proves
+// that the announced release, or its asset, does not exist: a mirror must not
+// then be asked for a copy of it (see installVerifiedPanelRelease).
+func githubSaysReleaseAssetMissing(err error) bool {
+	var statusErr *utils.HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusGone
+}
+
 // finalPanelUpgradeError makes tryPanelUpgradeSources stop at once and return
 // the error it wraps: no other source and no further round could change the
 // outcome.
@@ -1419,7 +1438,10 @@ func (a *panelBinaryAttempts) install(expected string) error {
 //     panelChecksumsGitHubTimeout; only if that fails from the download
 //     mirrors, and never from the host that served the release JSON
 //     (panelChecksumsSources). A proxy that announced a forged release thus
-//     cannot vouch for its own binary.
+//     cannot vouch for its own binary. Only a failure to reach GitHub counts:
+//     a definite 404 or 410 from github.com (githubSaysReleaseAssetMissing)
+//     proves that the tag has no SHA256SUMS there and ends the upgrade, so
+//     no mirror can supply one for a made-up tag.
 //  3. The binary may come from any source (configured mirror, default
 //     mirrors, then GitHub), but has to match that SHA256SUMS entry; a source
 //     whose download or verification fails is passed over for the next one.
@@ -1482,6 +1504,9 @@ func installVerifiedPanelRelease(cfg *config.Config, release *githubRelease, rel
 			limits.IdleTimeout = panelChecksumsGitHubTimeout
 		}
 		if err := downloadPanelReleaseAsset(source+checksumsURL, checksumsPath, limits); err != nil {
+			if source == panelUpgradeGitHubSource && githubSaysReleaseAssetMissing(err) {
+				return false, finalPanelUpgradeError{fmt.Errorf("GitHub 上没有版本 %s 的 SHA256SUMS（%v）：本仓库没有这个版本或它没有发布校验文件，版本信息可能来自被篡改的代理，已拒绝安装，也不会改用镜像提供的 SHA256SUMS", release.TagName, err)}
+			}
 			return true, fmt.Errorf("下载 SHA256SUMS 校验文件失败: %v", err)
 		}
 		expected, err := readPanelReleaseChecksum(checksumsPath, digest)
@@ -1525,6 +1550,14 @@ func installVerifiedPanelRelease(cfg *config.Config, release *githubRelease, rel
 	if err := os.Chmod(binaryPath, 0755); err != nil {
 		return verification, fmt.Errorf("设置新版本可执行权限失败: %v", err)
 	}
+	// The new binary's data must be on disk before it takes execPath: the
+	// first rename below moves execPath away, so the second one does not
+	// replace an existing name and ext4's auto_da_alloc does not flush it.
+	// A crash right after the upgrade would otherwise leave an empty or
+	// truncated binary that systemd restarts in a loop.
+	if err := syncPanelUpgradeFile(binaryPath); err != nil {
+		return verification, fmt.Errorf("写入新版本到磁盘失败: %v", err)
+	}
 	log.Printf("[升级] 版本 %s %s，开始替换", release.TagName, verification.summary())
 
 	backupPath := execPath + ".bak"
@@ -1536,6 +1569,11 @@ func installVerifiedPanelRelease(cfg *config.Config, release *githubRelease, rel
 		// Rollback
 		os.Rename(backupPath, execPath)
 		return verification, fmt.Errorf("替换二进制失败: %v", err)
+	}
+	// Both renames are durable once their directory is synced. The new binary
+	// is in place either way, so a failure here is only logged.
+	if err := syncPanelUpgradeDirectory(dir); err != nil {
+		log.Printf("[升级] 同步程序目录 %s 失败（替换已完成）: %v", dir, err)
 	}
 	return verification, nil
 }
@@ -1636,8 +1674,16 @@ func GetUpdateInfo(c *gin.Context) {
 	response["latestVersion"] = latestVersion
 	response["latestTag"] = release.TagName
 	response["updateUrl"] = panelReleasePageURL(release.TagName)
-	response["downloadUrl"] = findReleaseAssetDownloadURL(release, panelReleaseBinaryAsset)
-	response["checksumsUrl"] = findReleaseAssetDownloadURL(release, panelReleaseChecksumsAsset)
+	// The update dialog builds its manual upgrade command from these URLs
+	// when the in-panel upgrade fails, for instance because SelfUpgrade
+	// refused a release whose assets are not this repository's assets of the
+	// announced tag. So they pass the same check (panelReleaseAssetURLs):
+	// a proxy that served the release JSON must not get to point the command
+	// at another release, such as an older genuine one.
+	if binaryURL, checksumsURL, err := panelReleaseAssetURLs(release); err == nil {
+		response["downloadUrl"] = binaryURL
+		response["checksumsUrl"] = checksumsURL
+	}
 	response["releaseNotes"] = strings.TrimSpace(strings.ReplaceAll(release.Body, "\r\n", "\n"))
 	response["hasUpdate"] = compareVersionTags(latestVersion, currentVersion) > 0
 	c.JSON(http.StatusOK, models.SuccessResponse(response))
@@ -1715,6 +1761,8 @@ func SelfUpgrade(c *gin.Context) {
 		"newVersion":       latestVersion,
 		"verification":     verification.summary(),
 		"verifiedByGitHub": verification.fromGitHub(),
+		// The update dialog names the mirror when verifiedByGitHub is false.
+		"checksumsSource": verification.ChecksumsSource,
 	})
 
 	// Schedule restart after response is sent

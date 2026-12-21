@@ -276,6 +276,52 @@ func TestFramerTripwireDegradesTheStream(t *testing.T) {
 	}
 }
 
+// A writer that writes per character fails the self-test (the room is then
+// read in legacy mode), and its prompt never arrives as one 2-byte write. As
+// after the tripwire, and like the legacy byte-stream reader, every later
+// line loses one leading prompt; otherwise a leave printed right after a
+// console command would read as chat (": "). A prompt-like name in a line
+// of its own write is still content while the self-test has not failed.
+func TestFramerDropsThePromptOnceTheSelfTestFailed(t *testing.T) {
+	var packets []string
+	perCharacter := func(text string) {
+		for _, r := range text {
+			packets = append(packets, string(r))
+		}
+	}
+	perCharacter("正在侦听端口7777\n")
+	perCharacter(": alice已离开。\n")
+	perCharacter(": : x\n")
+	perCharacter("a: b\n")
+	lines, framer := frameTestPackets(vanillaStdoutPolicy(), packets...)
+	assertFramedLines(t, lines, whole("正在侦听端口7777"), whole("alice已离开。"), whole(": x"), whole("a: b"))
+	if framer.selfTest != outputSelfTestFailed || framer.trust() != CaptureTrustUntrusted {
+		t.Fatalf("self-test=%d trust=%s, want a failed self-test", framer.selfTest, framer.trust())
+	}
+
+	// Before the self-test failed, and with a passed one, the text is kept.
+	lines, _ = frameTestPackets(vanillaStdoutPolicy(), ": alice已加入。\n", "正在侦听端口", "7777\n", ": bob已加入。\n")
+	assertFramedLines(t, lines, whole(": alice已加入。"), whole("正在侦听端口7777"), whole("bob已加入。"))
+	lines, _ = frameTestPackets(vanillaStdoutPolicy(), "正在侦听端口7777\n", ": alice已加入。\n")
+	assertFramedLines(t, lines, whole("正在侦听端口7777"), whole(": alice已加入。"))
+
+	// A pipe without O_DIRECT is read in legacy mode from the start.
+	unframed := newOutputFramer(vanillaStdoutPolicy(), nil)
+	unframed.unframedReads = true
+	var got []framedTestLine
+	unframed.emit = func(line framedOutputLine) {
+		got = append(got, framedTestLine{line.class, string(line.content)})
+	}
+	unframed.packet([]byte(": alice已离开。\n"), time.Now())
+	assertFramedLines(t, got, whole("alice已离开。"))
+
+	// Server types without a prompt keep the text.
+	noPrompt := vanillaStdoutPolicy()
+	noPrompt.dropPrompt = false
+	lines, _ = frameTestPackets(noPrompt, "正在侦听端口", "7777\n", ": alice已离开。\n")
+	assertFramedLines(t, lines, whole("正在侦听端口7777"), whole(": alice已离开。"))
+}
+
 // F13: an over-long line is written in Part pieces and capture continues.
 func TestFramerSplitsOverLongLinesAndKeepsCapturing(t *testing.T) {
 	var packets []string

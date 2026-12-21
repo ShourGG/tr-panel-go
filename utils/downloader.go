@@ -48,6 +48,18 @@ func DownloadWithRetry(opts DownloadOptions) error {
 	return fmt.Errorf("download failed after %d retries: %v", opts.Retries, lastErr)
 }
 
+// HTTPStatusError is the error of a download whose (final, after redirects)
+// response was not 200 OK, so that a caller can tell a definite answer such
+// as 404 Not Found from a network failure.
+type HTTPStatusError struct {
+	StatusCode int
+	Status     string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return "bad status: " + e.Status
+}
+
 // DownloadLimits bounds one DownloadOnce call.
 type DownloadLimits struct {
 	// IdleTimeout is the downloader's usual timeout: for connecting, for the
@@ -195,7 +207,7 @@ func downloadFileContext(ctx context.Context, url string, filepath string, onPro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bad status: %s", resp.Status)
+		return &HTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	totalSize := resp.ContentLength

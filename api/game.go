@@ -263,7 +263,10 @@ func CheckGameInstalled(c *gin.Context) {
 	// checkErrors names the server types whose installation could not be
 	// determined, with the reason (a TShock whose .NET runtime check timed
 	// out), so the room form does not call them "not installed".
+	// checkErrorCodes gives each of them a stable code the room form shows a
+	// localized explanation for (the reason text is Chinese only).
 	checkErrors := gin.H{}
+	checkErrorCodes := gin.H{}
 	anyInstalled := false
 	for _, serverType := range []string{"vanilla", "tmodloader", "tshock"} {
 		installed, version, unknown := inspectRoomServerInstallation(serverType)
@@ -271,14 +274,22 @@ func CheckGameInstalled(c *gin.Context) {
 		versions[serverType] = version
 		if unknown != "" {
 			checkErrors[serverType] = unknown
+			checkErrorCodes[serverType] = roomServerCheckRuntimeTimeout
 		}
 		anyInstalled = anyInstalled || installed
 	}
 	data["anyInstalled"] = anyInstalled
 	data["installedVersions"] = versions
 	data["checkErrors"] = checkErrors
+	data["checkErrorCodes"] = checkErrorCodes
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
 }
+
+// roomServerCheckRuntimeTimeout is the checkErrorCodes entry of a server type
+// whose installation could not be determined because its runtime check timed
+// out (inspectRoomServerInstallation's only "unknown" case: TShock's
+// dotnet --list-runtimes did not answer in time).
+const roomServerCheckRuntimeTimeout = "runtime-check-timeout"
 
 // inspectRoomServerInstallation checks the package usable by a room and reads
 // its local version metadata. The version can be unknown even if installed.

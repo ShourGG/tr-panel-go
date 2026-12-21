@@ -310,7 +310,8 @@ func TestInstallVerifiedPanelReleaseRefusesUnverifiedBinary(t *testing.T) {
 	tests := []struct {
 		name          string
 		withChecksums bool
-		sums          []byte // nil: SHA256SUMS answers 404
+		sums          []byte // nil: SHA256SUMS answers sumsStatus
+		sumsStatus    int
 		serveBinary   func(http.ResponseWriter)
 		wantError     string
 		// A missing checksum is detected before the binary is downloaded at all.
@@ -348,8 +349,18 @@ func TestInstallVerifiedPanelReleaseRefusesUnverifiedBinary(t *testing.T) {
 			name:          "SHA256SUMS download fails",
 			withChecksums: true,
 			sums:          nil,
+			sumsStatus:    http.StatusServiceUnavailable,
 			serveBinary:   func(writer http.ResponseWriter) { serveBytes(writer, binary) },
 			wantError:     "下载 SHA256SUMS 校验文件失败",
+		},
+		{
+			// github.com itself answers that the tag has no SHA256SUMS.
+			name:          "GitHub has no SHA256SUMS for the tag",
+			withChecksums: true,
+			sums:          nil,
+			sumsStatus:    http.StatusNotFound,
+			serveBinary:   func(writer http.ResponseWriter) { serveBytes(writer, binary) },
+			wantError:     "GitHub 上没有版本 v9.9.9 的 SHA256SUMS",
 		},
 		{
 			name:          "truncated binary with a consistent length",
@@ -392,6 +403,8 @@ func TestInstallVerifiedPanelReleaseRefusesUnverifiedBinary(t *testing.T) {
 				switch {
 				case strings.HasSuffix(request.URL.Path, "/SHA256SUMS") && tt.sums != nil:
 					serveBytes(writer, tt.sums)
+				case strings.HasSuffix(request.URL.Path, "/SHA256SUMS") && tt.sumsStatus != 0:
+					http.Error(writer, http.StatusText(tt.sumsStatus), tt.sumsStatus)
 				case strings.HasSuffix(request.URL.Path, "/terraria-panel"):
 					tt.serveBinary(writer)
 				default:
@@ -1283,13 +1296,20 @@ func TestInstallVerifiedPanelReleaseRefusesAssetsOutsideTheRepository(t *testing
 	}
 }
 
+// unreachableSource answers like a source the host cannot reach through a
+// gateway: 503. Not 404: a 404 from github.com itself is a definite "this
+// release has no such asset" and ends the upgrade (githubSaysReleaseAssetMissing).
+func unreachableSource(writer http.ResponseWriter) {
+	http.Error(writer, "unreachable", http.StatusServiceUnavailable)
+}
+
 // assetServer serves a release asset (the last path segment) with handle, or
-// answers 404 without one.
+// is unreachable (unreachableSource) without one.
 func assetServer(t *testing.T, handle func(writer http.ResponseWriter, asset string)) *selfUpgradeServer {
 	t.Helper()
 	return newSelfUpgradeServer(t, func(writer http.ResponseWriter, request *http.Request) {
 		if handle == nil {
-			http.NotFound(writer, request)
+			unreachableSource(writer)
 			return
 		}
 		handle(writer, request.URL.Path[strings.LastIndex(request.URL.Path, "/")+1:])
@@ -1473,7 +1493,8 @@ func TestInstallVerifiedPanelReleaseChecksTheProxysBinaryAgainstGitHub(t *testin
 }
 
 // prefixServer serves each source, the first path segment, with its handler
-// for the asset (the last path segment); a source without one answers 404.
+// for the asset (the last path segment); a source without one is unreachable
+// (unreachableSource).
 func prefixServer(t *testing.T, sources map[string]func(http.ResponseWriter, string)) *selfUpgradeServer {
 	t.Helper()
 	return newSelfUpgradeServer(t, func(writer http.ResponseWriter, request *http.Request) {
@@ -1481,7 +1502,7 @@ func prefixServer(t *testing.T, sources map[string]func(http.ResponseWriter, str
 		source, _, _ := strings.Cut(path, "/")
 		handle := sources[source]
 		if handle == nil {
-			http.NotFound(writer, request)
+			unreachableSource(writer)
 			return
 		}
 		handle(writer, path[strings.LastIndex(path, "/")+1:])
@@ -1759,6 +1780,10 @@ func TestSelfUpgradeSaysWhenOnlyAMirrorCopyOfSHA256SUMSWasChecked(t *testing.T) 
 		t.Fatalf("verifiedByGitHub = %v, want false", body["verifiedByGitHub"])
 	}
 	mirror := onLocalhost(t, scenario.mirror) + "/"
+	// The update dialog names the mirror in its own language from this field.
+	if body["checksumsSource"] != mirror {
+		t.Fatalf("checksumsSource = %v, want %s", body["checksumsSource"], mirror)
+	}
 	message, _ := body["message"].(string)
 	verification, _ := body["verification"].(string)
 	for _, text := range []string{message, verification} {
@@ -1823,4 +1848,94 @@ func TestFetchChannelReleaseReportsTheSourceOfTheReleaseJSON(t *testing.T) {
 	if githubReleaseAPISources[0] != releaseSourceGitHubAPI {
 		t.Fatalf("githubReleaseAPISources = %q, want api.github.com itself first", githubReleaseAPISources)
 	}
+}
+
+// A proxy that served the release JSON announces a tag that github.com
+// itself answers 404 (or 410) for: the release, or its SHA256SUMS, does not
+// exist in this repository. That definite answer is final, unlike a failure
+// to reach GitHub: no mirror is asked for a SHA256SUMS of the made-up tag, so
+// a mirror that colludes with the proxy cannot vouch for its binary.
+func TestInstallVerifiedPanelReleaseStopsWhenGitHubHasNoSHA256SUMSForTheTag(t *testing.T) {
+	forged := forgedPanelBinary()
+	for _, status := range []int{http.StatusNotFound, http.StatusGone} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			github := func(writer http.ResponseWriter, asset string) {
+				http.Error(writer, http.StatusText(status), status)
+			}
+			// The other mirror colludes: it serves the forged binary and a
+			// SHA256SUMS that lists it.
+			scenario := newProxyReleaseScenario(t, serveRelease(forged, forged), serveRelease(forged, forged), github)
+			execPath := writeCurrentPanelBinary(t)
+
+			_, err := installVerifiedPanelRelease(selfUpgradeTestConfig(), panelTestRelease(true), scenario.releaseSource, execPath)
+			if err == nil || !strings.Contains(err.Error(), "GitHub 上没有版本 v9.9.9 的 SHA256SUMS") {
+				t.Fatalf("error = %v, want the made-up tag refused on GitHub's answer", err)
+			}
+			for name, server := range map[string]*selfUpgradeServer{"proxy": scenario.proxy, "mirror": scenario.mirror} {
+				if got := server.requestLog(); len(got) != 0 {
+					t.Fatalf("the %s was asked for %q after GitHub said the tag has no SHA256SUMS", name, got)
+				}
+			}
+			if got := scenario.github.requestLog(); !slices.Equal(got, []string{"/" + testReleaseAssets + "/SHA256SUMS"}) {
+				t.Fatalf("GitHub requests = %q, want its SHA256SUMS once", got)
+			}
+			assertCurrentPanelBinaryUntouched(t, execPath)
+		})
+	}
+	// A server error is no such answer: the mirrors are still asked.
+	t.Run("503", func(t *testing.T) {
+		genuine := newPanelReleaseBinary()
+		scenario := newProxyReleaseScenario(t, serveRelease(forged, forged), serveRelease(genuine, genuine), nil)
+		execPath := writeCurrentPanelBinary(t)
+		if _, err := installVerifiedPanelRelease(selfUpgradeTestConfig(), panelTestRelease(true), scenario.releaseSource, execPath); err != nil {
+			t.Fatalf("installVerifiedPanelRelease: %v", err)
+		}
+		assertPanelBinaryInstalled(t, execPath, genuine)
+	})
+}
+
+// The verified binary is flushed to disk before it replaces the running one,
+// and the program directory after both renames: the first rename moves the
+// running binary away, so ext4 would not flush the new one on the second. A
+// binary that cannot be flushed is not installed.
+func TestInstallVerifiedPanelReleaseSyncsTheNewBinaryBeforeTheSwap(t *testing.T) {
+	binary := newPanelReleaseBinary()
+	server := newVerifyingReleaseServer(t)
+	servePanelReleaseFrom(t, server)
+	var calls []string
+	previousFile, previousDir := syncPanelUpgradeFile, syncPanelUpgradeDirectory
+	t.Cleanup(func() { syncPanelUpgradeFile, syncPanelUpgradeDirectory = previousFile, previousDir })
+	execPath := writeCurrentPanelBinary(t)
+	syncPanelUpgradeFile = func(path string) error {
+		current, _ := os.ReadFile(execPath)
+		synced, _ := os.ReadFile(path)
+		if filepath.Dir(path) != filepath.Dir(execPath) || !bytes.Equal(current, oldPanelBinary) || len(synced) != len(binary) {
+			t.Errorf("file sync of %s: the swap already ran or the file is not the download", path)
+		}
+		calls = append(calls, "file")
+		return previousFile(path)
+	}
+	syncPanelUpgradeDirectory = func(dir string) error {
+		installed, _ := os.ReadFile(execPath)
+		if dir != filepath.Dir(execPath) || bytes.Equal(installed, oldPanelBinary) {
+			t.Errorf("directory sync of %s before the swap", dir)
+		}
+		calls = append(calls, "dir")
+		return previousDir(dir)
+	}
+
+	if err := installGitHubRelease(selfUpgradeTestConfig(), panelTestRelease(true), execPath); err != nil {
+		t.Fatalf("installVerifiedPanelRelease: %v", err)
+	}
+	if !slices.Equal(calls, []string{"file", "dir"}) {
+		t.Fatalf("sync calls = %q, want the binary, then the directory", calls)
+	}
+
+	execPath = writeCurrentPanelBinary(t)
+	syncPanelUpgradeFile = func(string) error { return errors.New("input/output error") }
+	err := installGitHubRelease(selfUpgradeTestConfig(), panelTestRelease(true), execPath)
+	if err == nil || !strings.Contains(err.Error(), "写入新版本到磁盘失败") {
+		t.Fatalf("error = %v, want the install refused", err)
+	}
+	assertCurrentPanelBinaryUntouched(t, execPath)
 }

@@ -43,6 +43,9 @@ SCRIPT_VERSION="1.5.6"
 INSTALL_DIR="/opt/tr-panel"
 SERVICE_NAME="tr-panel"
 PORT=8800
+# --port 明确指定端口时为 1。否则安装和重装（[0]、[5]、--install）沿用现有 service 中的 PORT，
+# 不会把非默认端口上的面板悄悄移到上面的默认端口（见 resolve_install_port）。
+PORT_FROM_CLI=0
 UPDATE_CHANNEL="stable"
 CHANNEL_OVERRIDE=""
 CHANNEL_FILE="${INSTALL_DIR}/update-channel"
@@ -74,8 +77,18 @@ CHECKSUM_DIRECT_RETRIES=1
 GITHUB_DIRECT_RAW="https://raw.githubusercontent.com"
 SCRIPT_DIRECT_TIMEOUT=30
 SCRIPT_DIRECT_RETRIES=1
-# get_latest_version 查询版本时实际应答的镜像索引；--version 指定版本时为空（没有查询）。
+# get_latest_version 先直接查询 api.github.com（不经镜像，时限 LOOKUP_DIRECT_TIMEOUT 秒），GitHub 不可用时才查询镜像。
+GITHUB_DIRECT_API="https://api.github.com"
+LOOKUP_DIRECT_TIMEOUT=10
+# get_latest_version 查询版本时实际应答的来源：github（api.github.com 直接应答）或镜像索引；
+# --version 指定版本时为空（没有查询）。
 RELEASE_LOOKUP_MIRROR_IDX=""
+# 下载大小上限（与面板内升级相同）：无尽的响应不能写满存放世界和备份的磁盘。见 download_file。
+RELEASE_BINARY_MAX_BYTES=$((256 * 1024 * 1024))
+RELEASE_CHECKSUMS_MAX_BYTES=$((64 * 1024))
+SCRIPT_MAX_BYTES=$((4 * 1024 * 1024))
+# download_file 最近一次下载的 HTTP 状态码（只有 curl 提供；没有收到响应时为空或 000）。
+DOWNLOAD_HTTP_STATUS=""
 RELEASE_CHECKSUM=""
 RELEASE_CHECKSUM_SOURCE=""
 # download_release_binary 期间各下载源交付的二进制：RELEASE_BINARY_DELIVERED[镜像索引] 是其 SHA-256，
@@ -93,7 +106,6 @@ validate_mirror_index() {
     [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -ge 0 ] && [ "$1" -lt "${#MIRRORS[@]}" ]
 }
 
-get_mirror_api()      { echo "${MIRRORS[$MIRROR_IDX]}" | cut -d'|' -f2; }
 get_mirror_raw()      { echo "${MIRRORS[$MIRROR_IDX]}" | cut -d'|' -f4; }
 
 # mirror_field IDX FIELD：镜像 IDX 的第 FIELD 列（1 名称、2 API 前缀、3 下载前缀、4 Raw 前缀）。
@@ -363,20 +375,35 @@ select_release_tag_awk() {
     '
 }
 
+# query_release_tag API_BASE [MAX_TIME]：从 API_BASE（api.github.com 或镜像的 API 前缀）查询当前通道的版本号。
 query_release_tag() {
     local api_base="$1"
+    local max_time="${2:-15}"
     local endpoint="releases/latest"
     local response
     if [ "$UPDATE_CHANNEL" = "dev" ]; then
         endpoint="releases?per_page=20"
     fi
-    response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+    response=$(curl -fsSL --connect-timeout 5 --max-time "$max_time" \
         "${api_base}/repos/ShourGG/tr-panel-go/${endpoint}" 2>/dev/null) || return 1
     printf '%s' "$response" | select_release_tag "$UPDATE_CHANNEL"
 }
 
+# release_tag_fits_channel TAG：TAG 是合法的 release tag 且属于当前通道时返回 0。
+# stable 只接受正式版；dev 接受预发布与正式版中较新的那个（select_release_tag 已选出）。
+release_tag_fits_channel() {
+    validate_version_tag "$1" || return 1
+    if [ "$UPDATE_CHANNEL" = "stable" ] && version_is_prerelease "$1"; then
+        return 1
+    fi
+    return 0
+}
+
+# 查询当前通道的最新版本，放进 VERSION。先直接查询 api.github.com（时限 LOOKUP_DIRECT_TIMEOUT 秒）：GitHub 给出的
+# 版本号不排除任何镜像提供校验值。GitHub 不可用时才依次查询镜像（当前所选的优先）。镜像可以宣布任意版本号，所以
+# 记下是谁应答的（RELEASE_LOOKUP_MIRROR_IDX），download_release_binary 不会再向它要校验值。
+# 不改变 MIRROR_IDX：它只表示用户所选的镜像（[12]、--mirror），菜单 [6] 据此决定哪个镜像无需确认。
 get_latest_version() {
-    local original_idx="$MIRROR_IDX"
     local idx
     local candidate
     VERSION=""
@@ -392,21 +419,24 @@ get_latest_version() {
         return 0
     fi
 
+    if candidate=$(query_release_tag "$GITHUB_DIRECT_API" "$LOOKUP_DIRECT_TIMEOUT") && release_tag_fits_channel "$candidate"; then
+        VERSION="$candidate"
+        RELEASE_LOOKUP_MIRROR_IDX="github"
+        return 0
+    fi
+
     while IFS= read -r idx; do
-        MIRROR_IDX="$idx"
-        if candidate=$(query_release_tag "$(get_mirror_api)") && validate_version_tag "$candidate"; then
-            # stable 只接受正式版；dev 接受预发布与正式版中较新的那个。
-            if [ "$UPDATE_CHANNEL" = "stable" ] && version_is_prerelease "$candidate"; then
-                continue
-            fi
+        # api.github.com 已经直接查询过。
+        if [ "$(mirror_field "$idx" 2)" = "$GITHUB_DIRECT_API" ]; then
+            continue
+        fi
+        if candidate=$(query_release_tag "$(mirror_field "$idx" 2)") && release_tag_fits_channel "$candidate"; then
             VERSION="$candidate"
-            # 镜像可以宣布任意版本号：记下是谁应答的，fetch_release_checksum 不会再向它要校验值。
             RELEASE_LOOKUP_MIRROR_IDX="$idx"
             return 0
         fi
-    done < <(mirror_attempt_order "$original_idx")
+    done < <(mirror_attempt_order "$MIRROR_IDX")
 
-    MIRROR_IDX="$original_idx"
     return 1
 }
 
@@ -449,37 +479,92 @@ get_raw_url() {
 }
 
 # 下载文件时统一设置超时和重试，避免网络异常让一键安装永久卡住。
-# download_file URL OUTPUT [MAX_TIME [RETRIES]]：MAX_TIME 是每次传输的时限（秒，默认 DOWNLOAD_TIMEOUT），
-# RETRIES 是重试次数（默认 DOWNLOAD_RETRIES）。
+# download_file URL OUTPUT [MAX_TIME [RETRIES [MAX_BYTES]]]：MAX_TIME 是每次传输的时限（秒，默认 DOWNLOAD_TIMEOUT），
+# RETRIES 是重试次数（默认 DOWNLOAD_RETRIES），MAX_BYTES 是文件大小上限（字节，默认不限）。
+# 有上限时，下载在子 shell 中以 ulimit -f 运行：写到上限的 curl/wget 被内核终止，文件不会超过上限（curl 低于 8.4 时
+# --max-filesize 只检查 Content-Length，挡不住没有长度的无尽响应）；下载后再按 MAX_BYTES 检查，超过则删除并返回 1。
+# ulimit -f 限制进程写入的每一个普通文件，所以下载器的 stdout 和 stderr 都接到管道上（-w 的状态码进命令替换，
+# 进度和错误信息由不受限的 relay_download_output 转到 stderr）：tr.sh 的输出重定向到已超过上限的日志文件时，
+# 下载器写进度不会被 SIGXFSZ 终止。
+# 最终响应的 HTTP 状态码放进 DOWNLOAD_HTTP_STATUS（只有 curl 提供）。
 download_file() {
     local url="$1"
     local output="$2"
     local max_time="${3:-$DOWNLOAD_TIMEOUT}"
     local retries="${4:-$DOWNLOAD_RETRIES}"
+    local max_bytes="${5:-}"
     local connect_timeout=10
     local read_timeout="$DOWNLOAD_SPEED_TIME"
     local wget_timeout=30
+    local file_limit=""
+    local status=""
+    local rc=0
+    local -a size_args=()
+    local -a wget_progress=()
     [ "$max_time" -lt "$connect_timeout" ] && connect_timeout="$max_time"
     [ "$max_time" -lt "$read_timeout" ] && read_timeout="$max_time"
     [ "$max_time" -lt "$wget_timeout" ] && wget_timeout="$max_time"
+    DOWNLOAD_HTTP_STATUS=""
     rm -f "$output"
+    if [ -n "$max_bytes" ]; then
+        # bash 的 ulimit -f 以 1024 字节为单位；上限比 MAX_BYTES 至少多一个字节，超出与否由下面的大小检查判断。
+        file_limit=$((max_bytes / 1024 + 1))
+        size_args=(--max-filesize "$max_bytes")
+    fi
 
     if command -v curl >/dev/null 2>&1; then
-        curl -fL --retry "$retries" --retry-delay 2 --retry-all-errors \
-            --connect-timeout "$connect_timeout" --max-time "$max_time" \
-            --speed-limit "$DOWNLOAD_SPEED_LIMIT" --speed-time "$DOWNLOAD_SPEED_TIME" \
-            -o "$output" "$url" || return 1
+        status=$(
+            exec 4>&1
+            (
+                if [ -n "$file_limit" ]; then
+                    ulimit -c 0 2>/dev/null || true
+                    ulimit -f "$file_limit" 2>/dev/null || true
+                fi
+                curl -fL --retry "$retries" --retry-delay 2 --retry-all-errors \
+                    --connect-timeout "$connect_timeout" --max-time "$max_time" \
+                    --speed-limit "$DOWNLOAD_SPEED_LIMIT" --speed-time "$DOWNLOAD_SPEED_TIME" \
+                    "${size_args[@]}" -w '%{http_code}' -o "$output" "$url"
+            ) 2>&1 >&4 4>&- | relay_download_output 4>&-
+            exit "${PIPESTATUS[0]}"
+        ) || rc=$?
+        # 重试时 curl 只在最后输出一次状态码；只取最后三位，以防万一。
+        [ -n "$status" ] && DOWNLOAD_HTTP_STATUS="${status: -3}"
+        # 63：Content-Length 已超过 --max-filesize。
+        [ "$rc" = 63 ] && rc=0 && file_limit="exceeded"
     elif command -v wget >/dev/null 2>&1; then
         # wget 的 --tries=0 表示无限重试。
         [ "$retries" -ge 1 ] || retries=1
-        wget --tries="$retries" --timeout="$wget_timeout" --dns-timeout="$connect_timeout" \
-            --connect-timeout="$connect_timeout" --read-timeout="$read_timeout" -O "$output" "$url" || return 1
+        # stderr 换成管道后 wget 默认改用逐点进度；在终端上运行时仍显示进度条。
+        [ -t 2 ] && wget_progress=(--progress=bar:force)
+        (
+            if [ -n "$file_limit" ]; then
+                ulimit -c 0 2>/dev/null || true
+                ulimit -f "$file_limit" 2>/dev/null || true
+            fi
+            wget --tries="$retries" --timeout="$wget_timeout" --dns-timeout="$connect_timeout" \
+                --connect-timeout="$connect_timeout" --read-timeout="$read_timeout" "${wget_progress[@]}" -O "$output" "$url"
+        ) 2>&1 | relay_download_output
+        rc="${PIPESTATUS[0]}"
     else
         echo -e "${RED}错误: 需要安装 wget 或 curl${NC}"
         return 1
     fi
 
+    if [ -n "$max_bytes" ] && { [ "$file_limit" = exceeded ] || { [ -f "$output" ] && [ "$(wc -c < "$output")" -gt "$max_bytes" ]; }; }; then
+        rm -f "$output"
+        echo -e "${YELLOW}下载内容超过 ${max_bytes} 字节的上限，已丢弃: ${url%%\?*}${NC}"
+        return 1
+    fi
+    if [ "$rc" != 0 ]; then
+        return 1
+    fi
     [ -s "$output" ]
+}
+
+# relay_download_output：把 download_file 中下载器的进度和错误信息原样转到 stderr。它不在 ulimit -f 之下，
+# 写入已超过上限的日志文件也不受影响；stderr 不可写时丢弃余下的内容，下载器不会因管道断开而失败。
+relay_download_output() {
+    cat >&2 2>/dev/null || cat >/dev/null
 }
 
 # release_checksum_from_file FILE：打印 SHA256SUMS 中 terraria-panel 的 SHA-256（小写）；
@@ -494,7 +579,8 @@ release_checksum_from_file() {
 # fetch_release_checksum SOURCE VERSION FILE：从 SOURCE 下载 release 的 SHA256SUMS 到 FILE。SOURCE 为 github 时
 # 直连 github.com（不经镜像，时限 CHECKSUM_DIRECT_TIMEOUT 秒），否则是镜像索引。成功时把 terraria-panel 的
 # SHA-256 放进 RELEASE_CHECKSUM、来源放进 RELEASE_CHECKSUM_SOURCE（github 或镜像名称）并删除 FILE；
-# 下载失败或没有有效条目（例如镜像返回的错误页）时返回 1。
+# 下载失败或没有有效条目（例如镜像返回的错误页）时返回 1。github.com 明确答复 404/410（本仓库没有这个版本或
+# 它没有 SHA256SUMS）时返回 2：这不是 GitHub 不可用，download_release_binary 不再向镜像要校验值。
 fetch_release_checksum() {
     local source="$1"
     local version="$2"
@@ -515,7 +601,7 @@ fetch_release_checksum() {
         url=$(get_release_download_url "$version" "SHA256SUMS" "$source") || return 1
         echo -e "${BLUE}校验文件: ${url}${NC}"
     fi
-    if download_file "${url}?nocache=$(date +%s%N)" "$checksum_file" "$max_time" "$retries" &&
+    if download_file "${url}?nocache=$(date +%s%N)" "$checksum_file" "$max_time" "$retries" "$RELEASE_CHECKSUMS_MAX_BYTES" &&
         RELEASE_CHECKSUM=$(release_checksum_from_file "$checksum_file"); then
         rm -f "$checksum_file"
         if [ "$source" = github ]; then
@@ -527,13 +613,18 @@ fetch_release_checksum() {
     fi
     rm -f "$checksum_file"
     RELEASE_CHECKSUM=""
+    if [ "$source" = github ]; then
+        case "$DOWNLOAD_HTTP_STATUS" in
+            404 | 410) return 2 ;;
+        esac
+    fi
     return 1
 }
 
-# try_release_binary_sources VERSION OUTPUT ORIGINAL_IDX：按 mirror_attempt_order ORIGINAL_IDX 依次从各下载源
-# 下载二进制到 OUTPUT，直到有一个与 RELEASE_CHECKSUM 一致，MIRROR_IDX 随后留在该源。每个源交付了什么记在
-# RELEASE_BINARY_DELIVERED 中，换用下一份 SHA256SUMS 时，已知交付了其他文件或下载失败的源不再重复下载。
-# 没有一致的二进制时返回 1，不留下 OUTPUT。
+# try_release_binary_sources VERSION OUTPUT START_IDX：按 mirror_attempt_order START_IDX 依次从各下载源
+# 下载二进制到 OUTPUT，直到有一个与 RELEASE_CHECKSUM 一致。每个源交付了什么记在 RELEASE_BINARY_DELIVERED 中，
+# 换用下一份 SHA256SUMS 时，已知交付了其他文件或下载失败的源不再重复下载。没有一致的二进制时返回 1，不留下 OUTPUT。
+# 不改变 MIRROR_IDX（用户所选的镜像）。
 try_release_binary_sources() {
     local version="$1"
     local output="$2"
@@ -557,11 +648,10 @@ try_release_binary_sources() {
         fi
         binary_url=$(get_release_download_url "$version" "terraria-panel" "$idx") || return 1
         echo -e "${BLUE}下载地址: ${binary_url}${NC}"
-        if download_file "${binary_url}?nocache=$(date +%s%N)" "$output"; then
+        if download_file "${binary_url}?nocache=$(date +%s%N)" "$output" "" "" "$RELEASE_BINARY_MAX_BYTES"; then
             actual=$(sha256sum "$output" | awk '{print $1}')
             RELEASE_BINARY_DELIVERED[$idx]="$actual"
             if [ "$RELEASE_CHECKSUM" = "$actual" ]; then
-                MIRROR_IDX="$idx"
                 echo -e "${GREEN}SHA-256 校验通过: ${actual}${NC}"
                 return 0
             fi
@@ -582,16 +672,20 @@ try_release_binary_sources() {
 # 2. GitHub 不可用时才按 mirror_attempt_order 取自镜像，跳过应答版本查询的镜像（RELEASE_LOOKUP_MIRROR_IDX）
 #    以及与它同一主机的镜像：宣布版本的镜像不能再为它的二进制提供校验值。某个镜像的 SHA256SUMS 没有任何下载源的
 #    二进制与之一致时（错误或伪造的副本），改用下一个镜像的 SHA256SUMS 再核对，单个镜像挡不住安装。
-# 3. 二进制可以来自任何下载源（当前镜像优先，失败时依次尝试其他镜像），但必须与所用的 SHA256SUMS 一致。
+#    github.com 明确答复没有这个版本的 SHA256SUMS（404/410）不算 GitHub 不可用：直接拒绝，不再问镜像。
+# 3. 二进制可以来自任何下载源（应答版本查询的镜像优先，否则当前所选的镜像优先，失败时依次尝试其他镜像），
+#    但必须与所用的 SHA256SUMS 一致。
 # SHA256SUMS 只能取自镜像时，校验只能确认下载完整，不能确认来自 GitHub 官方发布，输出中会注明。
+# 不改变 MIRROR_IDX（用户所选的镜像）。
 download_release_binary() {
     local version="$1"
     local output="$2"
-    local original_idx="$MIRROR_IDX"
+    local start_idx="$MIRROR_IDX"
     local checksum_file="$output.sha256"
     local lookup_host=""
     local tried_checksums=" "
     local found_checksum=0
+    local github_rc=0
     local idx
     local -a order
 
@@ -606,23 +700,32 @@ download_release_binary() {
 
     rm -f "$output" "$checksum_file"
     RELEASE_BINARY_DELIVERED=()
+    # 版本号由某个镜像应答时（api.github.com 不可用），二进制先从该镜像下载：它刚应答过，当前所选的镜像可能不可用。
+    if validate_mirror_index "$RELEASE_LOOKUP_MIRROR_IDX" && ! mirror_is_github "$RELEASE_LOOKUP_MIRROR_IDX"; then
+        start_idx="$RELEASE_LOOKUP_MIRROR_IDX"
+    fi
 
-    if fetch_release_checksum github "$version" "$checksum_file"; then
-        if try_release_binary_sources "$version" "$output" "$original_idx"; then
+    fetch_release_checksum github "$version" "$checksum_file" || github_rc=$?
+    if [ "$github_rc" = 0 ]; then
+        if try_release_binary_sources "$version" "$output" "$start_idx"; then
             echo -e "${GREEN}校验所用的 SHA256SUMS 直接来自 GitHub${NC}"
             return 0
         fi
-        MIRROR_IDX="$original_idx"
         rm -f "$output"
         echo -e "${RED}错误: 所有下载源均无法通过 TR Panel ${version} 下载校验${NC}"
         return 1
     fi
+    if [ "$github_rc" = 2 ]; then
+        rm -f "$output" "$checksum_file"
+        echo -e "${RED}错误: GitHub 上没有 TR Panel ${version} 的 SHA256SUMS（HTTP ${DOWNLOAD_HTTP_STATUS}）：本仓库没有这个版本或它没有发布校验文件，版本号可能来自异常或被篡改的镜像。拒绝安装，也不会改用镜像提供的 SHA256SUMS${NC}"
+        return 1
+    fi
     echo -e "${YELLOW}无法直接从 GitHub 获取 SHA256SUMS，改用镜像...${NC}"
 
-    if [ -n "$RELEASE_LOOKUP_MIRROR_IDX" ] && validate_mirror_index "$RELEASE_LOOKUP_MIRROR_IDX"; then
+    if validate_mirror_index "$RELEASE_LOOKUP_MIRROR_IDX"; then
         lookup_host=$(url_host "$(mirror_field "$RELEASE_LOOKUP_MIRROR_IDX" 2)")
     fi
-    mapfile -t order < <(mirror_attempt_order "$original_idx")
+    mapfile -t order < <(mirror_attempt_order "$start_idx")
     for idx in "${order[@]}"; do
         # GitHub 直连已经试过。
         if mirror_is_github "$idx"; then
@@ -642,18 +745,21 @@ download_release_binary() {
                 ;;
         esac
         tried_checksums+="$RELEASE_CHECKSUM "
-        if try_release_binary_sources "$version" "$output" "$original_idx"; then
+        if try_release_binary_sources "$version" "$output" "$start_idx"; then
             echo -e "${YELLOW}注意: 无法直接从 GitHub 获取 SHA256SUMS，校验所用的是镜像 ${RELEASE_CHECKSUM_SOURCE} 提供的副本：只能确认下载完整，不能确认文件来自 GitHub 官方发布${NC}"
             return 0
         fi
         echo -e "${YELLOW}没有下载源的二进制与镜像 ${RELEASE_CHECKSUM_SOURCE} 提供的 SHA256SUMS 一致（可能是该镜像的错误或伪造副本），改用下一个镜像的 SHA256SUMS...${NC}"
     done
 
-    MIRROR_IDX="$original_idx"
     RELEASE_CHECKSUM=""
     rm -f "$output" "$checksum_file"
     if [ "$found_checksum" = 0 ]; then
         echo -e "${RED}错误: 无法从 GitHub 或其他镜像获取 TR Panel ${version} 的有效 SHA256SUMS，拒绝安装未校验的二进制${NC}"
+        if validate_mirror_index "$RELEASE_LOOKUP_MIRROR_IDX"; then
+            echo -e "${YELLOW}版本号是 api.github.com 无法访问时由镜像 $(mirror_field "$RELEASE_LOOKUP_MIRROR_IDX" 1) 提供的，按规则不再由它提供校验值。${NC}"
+            echo -e "${YELLOW}可以稍后重试、用 [12] 换一个镜像，或指定版本重新安装（不查询版本，所有镜像都可以提供校验值，数据和端口保留）: bash tr.sh --install --version ${version}${NC}"
+        fi
     else
         echo -e "${RED}错误: 所有下载源均无法通过 TR Panel ${version} 下载校验${NC}"
     fi
@@ -706,6 +812,158 @@ check_install_requirements() {
 get_service_port() {
     local service_file="$1"
     sed -n 's/^Environment="PORT=\([0-9][0-9]*\)"$/\1/p' "$service_file" | head -n 1
+}
+
+# 匹配 service 文件或 drop-in 中设置 PORT 的 Environment= 行，不论写法（包括与其他变量写在同一行的）；
+# 不匹配 TR_PORT 这类只是以 PORT 结尾的变量。
+SERVICE_PORT_ASSIGNMENT_RE='^[[:space:]]*Environment[[:space:]]*=(.*[^A-Za-z0-9_])?PORT='
+
+# normalize_port_number VALUE：VALUE 是 1-65535 的端口（可带前导零）时打印其十进制值，否则返回 1。
+normalize_port_number() {
+    [[ "${1:-}" =~ ^[0-9]{1,5}$ ]] || return 1
+    [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ] || return 1
+    printf '%s\n' "$((10#$1))"
+}
+
+# service_file_port UNIT_FILE：打印 UNIT_FILE 中面板的 PORT（十进制，1-65535）。UNIT_FILE 不存在或没有设置 PORT 时
+# 返回 1。只有 UNIT_FILE 恰好有一行设置 PORT、且它就是 install_service 写入的 Environment="PORT=N" 时才认得出端口，
+# 其他情况返回 2：手动改成其他写法（例如 Environment=PORT=9000）、不是有效端口，或者有多行设置 PORT
+# （systemd 以最后一个为准，只认第一行会把面板移到别的端口）。
+service_file_port() {
+    local unit_file="$1"
+    local port assignments
+    [ -f "$unit_file" ] || return 1
+    assignments=$(grep -Ec "$SERVICE_PORT_ASSIGNMENT_RE" "$unit_file" || true)
+    [ "${assignments:-0}" != 0 ] || return 1
+    [ "$assignments" = 1 ] || return 2
+    port=$(get_service_port "$unit_file")
+    [ -n "$port" ] || return 2
+    normalize_port_number "$port" || return 2
+}
+
+# service_file_last_port UNIT_FILE：打印 UNIT_FILE 中最后一个 PORT 设置的端口（systemd 以最后一个为准），
+# 认不出有效端口时不输出。只用于提示中建议的命令。
+service_file_last_port() {
+    local value
+    value=$(grep -E "$SERVICE_PORT_ASSIGNMENT_RE" "$1" 2>/dev/null |
+        grep -oE '(^|[^A-Za-z0-9_])PORT=[0-9]+("|[[:space:]]|$)' | tail -n 1 || true)
+    value="${value##*PORT=}"
+    normalize_port_number "${value%%[^0-9]*}" || true
+}
+
+# service_effective_port：打印 systemd 已加载的配置给面板设置的 PORT。EnvironmentFile= 中的设置优先于
+# Environment=，各自都以最后一个为准；Environment= 包括 service 文件和 drop-in（例如 systemctl edit 生成的
+# override.conf）中的设置。有效端口打印十进制值，空值打印面板的默认端口 8800，其他值原样打印；
+# 面板服务没有加载或没有设置 PORT 时不输出。
+service_effective_port() {
+    local port="" found=0 file value
+    value=$(systemctl show -p Environment --value "$SERVICE_NAME" 2>/dev/null |
+        grep -oE '(^|[[:space:]"])PORT=[^[:space:]"]*' | tail -n 1 || true)
+    if [ -n "$value" ]; then
+        found=1
+        port="${value#*PORT=}"
+    fi
+    while IFS= read -r file; do
+        file="${file%% (ignore_errors=*}"
+        file="${file#-}"
+        [ -n "$file" ] && [ -r "$file" ] || continue
+        value=$(LC_ALL=C sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?PORT[[:space:]]*=[[:space:]]*(.*)$/=\2/p' "$file" 2>/dev/null |
+            tail -n 1 || true)
+        [ -n "$value" ] || continue
+        found=1
+        value="${value#=}"
+        value="${value%$'\r'}"
+        value="${value%"${value##*[![:space:]]}"}"
+        case "$value" in
+            \"*\") value="${value#\"}"; value="${value%\"}" ;;
+            \'*\') value="${value#\'}"; value="${value%\'}" ;;
+        esac
+        port="$value"
+    done < <(systemctl show -p EnvironmentFiles --value "$SERVICE_NAME" 2>/dev/null || true)
+    [ "$found" = 1 ] || return 0
+    # 面板把空的 PORT 当作没有设置，使用默认端口 8800（config.Load）。
+    [ -n "$port" ] || port=8800
+    normalize_port_number "$port" || printf '%s\n' "$port"
+}
+
+# print_port_override_error UNIT_FILE FILE_PORT EFFECTIVE_PORT：systemd 实际给面板设置的 PORT 不是来自
+# UNIT_FILE 时的提示，见 resolve_install_port。FILE_PORT 为空表示 UNIT_FILE 不存在或没有设置 PORT。
+print_port_override_error() {
+    local unit_file="$1" file_port="$2" effective_port="$3" suggestion='<端口>' file_state
+    normalize_port_number "$effective_port" >/dev/null && suggestion="$effective_port"
+    if [ -n "$file_port" ]; then
+        file_state="${unit_file} 中的端口是 ${file_port}"
+    elif [ -f "$unit_file" ]; then
+        file_state="${unit_file} 中没有设置 PORT"
+    else
+        file_state="${unit_file} 不存在"
+    fi
+    echo -e "${RED}错误: systemd 实际给面板设置的端口是 ${effective_port}，而 ${file_state}：PORT 被 drop-in 或 EnvironmentFile= 覆盖，或者 service 文件修改后还没有执行 systemctl daemon-reload（查看: systemctl cat ${SERVICE_NAME}）。重写 service 文件改变不了面板实际使用的端口，为免面板换端口或健康检查检查错误的端口，未做任何修改。${NC}"
+    echo -e "${YELLOW}沿用实际端口请运行: bash tr.sh --install --port ${suggestion}；要改用其他端口，请先删除覆盖 PORT 的设置，执行 systemctl daemon-reload 后重试。${NC}"
+}
+
+# resolve_install_port UNIT_FILE：决定 install_service 写入 service 的端口，并打印所用端口及来源。
+# --port 明确指定时用它（PORT_FROM_CLI=1）；否则沿用 UNIT_FILE 中的 PORT，重装、强制更新和
+# --install --version 都不会改变面板的端口；没有现有 service（或它没有设置 PORT）时用默认值 PORT。
+# 以下情况不猜测，什么都不改并返回 1，提示中给出可以直接运行的 --install --port 命令（菜单 [0]、[5] 无法指定 --port）：
+# - 没有 --port，而现有 service 的 PORT 无法识别（见 service_file_port）；
+# - systemd 实际给面板设置的 PORT（见 service_effective_port）不是 UNIT_FILE 中的 PORT（来自 drop-in、
+#   EnvironmentFile=，或者 UNIT_FILE 修改后还没有 daemon-reload），又与要写入的端口不同：重写 UNIT_FILE
+#   改变不了它，健康检查和回滚都会检查错误的端口。
+resolve_install_port() {
+    local unit_file="$1"
+    local existing_port="" effective_port="" suggestion hint
+    local rc=0
+    existing_port=$(service_file_port "$unit_file") || rc=$?
+    effective_port=$(service_effective_port)
+    if [ "$PORT_FROM_CLI" = 1 ]; then
+        validate_port
+        # rc=2 时 systemd 的 PORT 可能正来自 UNIT_FILE 中无法识别的那一行，重写后由 --port 取代，不能算作覆盖。
+        if [ "$rc" != 2 ] && [ -n "$effective_port" ] && [ "$effective_port" != "$existing_port" ] &&
+            [ "$effective_port" != "$PORT" ]; then
+            print_port_override_error "$unit_file" "$existing_port" "$effective_port"
+            return 1
+        fi
+        if [ "$rc" = 0 ] && [ "$existing_port" != "$PORT" ]; then
+            echo -e "${YELLOW}使用 --port 指定的端口 ${PORT}（现有 service 的端口 ${existing_port} 将改为 ${PORT}）${NC}"
+        else
+            echo -e "${BLUE}使用 --port 指定的端口 ${PORT}${NC}"
+        fi
+        return 0
+    fi
+    case "$rc" in
+        0|1)
+            if [ "$rc" = 0 ]; then
+                PORT="$existing_port"
+            else
+                validate_port
+            fi
+            if [ -n "$effective_port" ] && [ "$effective_port" != "$PORT" ]; then
+                print_port_override_error "$unit_file" "$existing_port" "$effective_port"
+                return 1
+            fi
+            if [ "$rc" = 0 ]; then
+                echo -e "${BLUE}沿用现有 service 的端口 ${PORT}（要更换端口请用 bash tr.sh --install --port <端口>）${NC}"
+            else
+                echo -e "${BLUE}使用默认端口 ${PORT}（可用 bash tr.sh --install --port <端口> 指定）${NC}"
+            fi
+            ;;
+        *)
+            suggestion='<端口>'
+            hint='填入面板实际使用的端口'
+            if normalize_port_number "$effective_port" >/dev/null; then
+                suggestion="$effective_port"
+                hint="${effective_port} 是 systemd 当前给面板设置的端口"
+            elif [ -z "$effective_port" ] && suggestion=$(service_file_last_port "$unit_file") && [ -n "$suggestion" ]; then
+                hint="${suggestion} 是该文件中最后一个 PORT 设置，systemd 以它为准"
+            else
+                suggestion='<端口>'
+            fi
+            echo -e "${RED}错误: 无法识别 ${unit_file} 中的 PORT：本脚本只认得一行 Environment=\"PORT=端口\"，手动改过写法、有多行设置 PORT 或不是有效端口时都无法识别。为免改变面板端口，未做任何修改。${NC}"
+            echo -e "${YELLOW}请确认端口后运行: bash tr.sh --install --port ${suggestion}（${hint}；重装会把它写成本脚本认得的格式）${NC}"
+            return 1
+            ;;
+    esac
 }
 
 service_owns_health_port() {
@@ -765,6 +1023,27 @@ panel_health_response() {
     printf '%s' "$response" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' || return 1
     printf '%s' "$response" | grep -Eq '"hasUsers"[[:space:]]*:[[:space:]]*(true|false)' || return 1
     printf '%s' "$response" | grep -Eq '"userCount"[[:space:]]*:[[:space:]]*[0-9]+' || return 1
+}
+
+# panel_running_version [PORT]：正在运行的面板在 /api/health 中报告的版本号（不带 v）。面板没有运行、
+# 不是 TR Panel，或是不报告版本的旧版本（v1.5.6 及以前）时输出为空。
+panel_running_version() {
+    local health_port="${1:-$PORT}"
+    local response
+    local version
+    response=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${health_port}/api/health" 2>/dev/null) || return 0
+    printf '%s' "$response" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"tr-panel"' || return 0
+    version=$(printf '%s' "$response" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | cut -d'"' -f4)
+    if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
+        printf '%s\n' "$version"
+    fi
+}
+
+# release_would_downgrade VERSION RUNNING：要安装的 release VERSION 低于正在运行的版本 RUNNING 时返回 0
+# （按 release_version_gt 比较）。RUNNING 为空（不知道正在运行的版本）时返回 1。
+release_would_downgrade() {
+    [ -n "${2:-}" ] || return 1
+    release_version_gt "$2" "${1#v}"
 }
 
 wait_for_service_health() {
@@ -1058,10 +1337,15 @@ initialize_server() {
     local check_only="$1" steamcmd_deps="$2"
     local ID= VERSION_ID= VERSION_CODENAME= PRETTY_NAME= package package_status existing_port init_lock
     local existing_install=0
-    local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
+    local service_file
     local -a packages=(curl ca-certificates coreutils openssl iproute2) missing=()
 
+    service_file=$(service_unit_file)
     validate_port
+    # 初始化不改动已有的 service（见下文）；计划端口与 install_service 一致：没有 --port 时是现有 service 的端口。
+    if [ "$PORT_FROM_CLI" != 1 ] && existing_port=$(service_file_port "$service_file"); then
+        PORT="$existing_port"
+    fi
     if [ -n "$VERSION_OVERRIDE" ] && ! validate_version_tag "$VERSION_OVERRIDE"; then
         echo "无效的版本标签：$VERSION_OVERRIDE" >&2
         return 2
@@ -1290,7 +1574,8 @@ show_menu() {
 install_service() {
     local unit_file
     check_root
-    validate_port
+    unit_file=$(service_unit_file)
+    resolve_install_port "$unit_file" || return 1
     check_install_requirements || return 1
     load_update_channel
     BACKUP_BINARY=""
@@ -1320,7 +1605,6 @@ install_service() {
 
     # 新 service 不再写入 STEAM_API_KEY：在替换任何文件之前，先把旧 service 中手动添加的
     # 密钥迁移到 .env（面板各版本都会从工作目录读取 .env）。失败时不做任何替换，以免丢失密钥。
-    unit_file=$(service_unit_file)
     if ! migrate_service_steam_api_key "$unit_file" "$(steam_api_key_env_file)"; then
         rm -f tr-panel.new tr-panel.new.sha256
         echo -e "${RED}错误: 无法把 service 中的 STEAM_API_KEY 迁移到 $(steam_api_key_env_file)，当前安装未被修改${NC}"
@@ -1431,6 +1715,7 @@ restart_service() {
 
 # 更新面板
 update_panel() {
+    local running_version
     check_root
     check_install_requirements || return 1
     BACKUP_CHANNEL=""
@@ -1456,6 +1741,14 @@ update_panel() {
         return 1
     fi
     PORT="$service_port"
+    # 与面板内升级一样跳过降级：版本号可能来自镜像（api.github.com 不可用时），镜像可以宣布一个较旧的正式发布，
+    # 而较旧的发布也能通过它自己的 SHA256SUMS 校验。需要装回旧版本时，用 --install --version 明确指定。
+    running_version=$(panel_running_version "$PORT")
+    if release_would_downgrade "$VERSION" "$running_version"; then
+        echo -e "${YELLOW}当前运行的面板版本 ${running_version} 高于 ${UPDATE_CHANNEL} 通道查询到的 ${VERSION}，已跳过降级，面板未改动${NC}"
+        echo -e "${YELLOW}如确需安装 ${VERSION}，请运行（数据和端口保留）: bash tr.sh --install --version ${VERSION}${NC}"
+        return 0
+    fi
     echo -e "${GREEN}开始更新面板 ${VERSION}...${NC}"
 
     cd "$INSTALL_DIR"
@@ -1560,7 +1853,7 @@ fetch_script_update() {
     local url="$1"
     local script_tmp="$2"
     echo -e "${BLUE}下载地址: ${url}${NC}"
-    if download_file "${url}?nocache=$(date +%s%N)" "$script_tmp" "${3:-}" "${4:-}" && validate_script_update "$script_tmp"; then
+    if download_file "${url}?nocache=$(date +%s%N)" "$script_tmp" "${3:-}" "${4:-}" "$SCRIPT_MAX_BYTES" && validate_script_update "$script_tmp"; then
         return 0
     fi
     rm -f "$script_tmp"
@@ -2207,10 +2500,12 @@ if [ "${1:-}" = "--init" ] || [ "${1:-}" = "--install" ] || [ "${TR_PANEL_AUTO_I
                     exit 2
                 fi
                 PORT="$2"
+                PORT_FROM_CLI=1
                 shift 2
                 ;;
             --port=*)
                 PORT="${1#*=}"
+                PORT_FROM_CLI=1
                 shift
                 ;;
             --version)

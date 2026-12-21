@@ -93,6 +93,8 @@ jobs:
         run: bash tools/test-tr-update.sh
       - name: tr.sh release download trust rules
         run: bash tools/test-tr-release-download.sh
+      - name: tr.sh install and reinstall port
+        run: bash tools/test-tr-install-port.sh
       - name: tr.sh init package sources
         run: bash tools/test-tr-init-apt-sources.sh
       - name: Whitespace (git diff --check)

@@ -129,6 +129,8 @@ export default {
     upgradeCmd1: '方式一：通过管理脚本',
     upgradeCmd2: '方式二：手动命令',
     upgradeReconnecting: '正在等待服务重启...',
+    upgradeMirrorChecksumsOnly: '无法直接从 GitHub 获取 SHA256SUMS，新版本校验所用的是镜像 {source} 提供的副本：只能确认下载完整，不能确认文件来自 GitHub 官方发布。',
+    upgradeReloadNow: '刷新页面',
   },
   dashboard: {
     title: '仪表盘',
@@ -176,6 +178,7 @@ export default {
     serverType: '服务器类型',
     serverNotInstalled: '未安装',
     serverCheckTimedOut: '检测超时',
+    serverCheckTimedOutHint: 'TShock 的 .NET 运行时检查超时：dotnet --list-runtimes 没有及时返回，暂时无法确认运行时是否就绪（这不表示缺少运行时）。请稍后重试；如果一直超时，请检查 dotnet 安装，例如是否位于无响应的网络挂载上。',
     serverVersionUnknown: '已安装，版本未知',
     serverStatusLoading: '正在检查已安装的服务端…',
     serverStatusError: '无法读取服务端安装状态，请重试。',

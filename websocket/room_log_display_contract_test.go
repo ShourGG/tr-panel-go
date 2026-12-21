@@ -170,24 +170,64 @@ func assertNoClassMarkers(t *testing.T, path string, logs []string) {
 // tailUntilSeen appends marked lines until one of them arrives through the
 // tail of the stream (the tail seeks to the end asynchronously, so a line
 // appended too early is never sent), and checks every log message on the way.
+//
+// The connection is read by one goroutine with one deadline for the whole
+// wait, while this goroutine keeps appending lines. A gorilla/websocket
+// connection is unusable after a read times out: every later read fails at
+// once, and the 1000th panics. So the wait must never time out a read and
+// then read again.
 func (fixture *websocketLogTestServer) tailUntilSeen(t *testing.T, conn *websocket.Conn, path string) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
-	for attempt := 0; time.Now().Before(deadline); attempt++ {
-		fixture.appendLine(t, fmt.Sprintf("[STDOUT?] tail-%d已加入。", attempt))
-		logs, seen := readLogMessages(t, conn, time.Now().Add(400*time.Millisecond), func(message websocketTestMessage) bool {
-			return message.Type == "log" && strings.Contains(message.Message, "tail-")
-		})
-		assertNoClassMarkers(t, path, logs)
-		if seen {
-			last := logs[len(logs)-1]
-			if !strings.HasPrefix(last, "[STDOUT] tail-") {
-				t.Fatalf("%s tailed %q, want the line shown as [STDOUT]", path, last)
+	_ = conn.SetReadDeadline(deadline)
+	messages := make(chan websocketTestMessage)
+	readErr := make(chan error, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				readErr <- err
+				return
 			}
-			return
+			var message websocketTestMessage
+			if err := json.Unmarshal(data, &message); err != nil {
+				readErr <- fmt.Errorf("message %q: %v", data, err)
+				return
+			}
+			select {
+			case messages <- message:
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	attempt := 0
+	fixture.appendLine(t, fmt.Sprintf("[STDOUT?] tail-%d已加入。", attempt))
+	for {
+		select {
+		case message := <-messages:
+			if message.Type != "log" {
+				continue
+			}
+			assertNoClassMarkers(t, path, []string{message.Message})
+			if strings.Contains(message.Message, "tail-") {
+				if !strings.HasPrefix(message.Message, "[STDOUT] tail-") {
+					t.Fatalf("%s tailed %q, want the line shown as [STDOUT]", path, message.Message)
+				}
+				return
+			}
+		case <-ticker.C:
+			attempt++
+			fixture.appendLine(t, fmt.Sprintf("[STDOUT?] tail-%d已加入。", attempt))
+		case err := <-readErr:
+			t.Fatalf("%s never tailed an appended line (%d appended): %v", path, attempt+1, err)
 		}
 	}
-	t.Fatalf("%s never tailed an appended line", path)
 }
 
 // Every path that sends room log lines to the web UI (history and tail of the

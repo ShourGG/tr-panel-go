@@ -199,10 +199,21 @@ type outputFramer struct {
 	// (CaptureTrustUnverified).
 	selfTestClosed bool
 
+	// unframedReads is set when the pipe is known not to keep write
+	// boundaries from the start (its write end lacks O_DIRECT): the classes
+	// are still written, but the room is read in legacy mode.
+	unframedReads bool
+
 	line        []byte
 	linePackets int
 	// lineStart is the newline in front of line.
 	lineStart newlineKind
+}
+
+// framingUnreliable reports whether this stream's packet boundaries can no
+// longer be relied on; the room's log is then read in legacy mode.
+func (framer *outputFramer) framingUnreliable() bool {
+	return framer.degraded || framer.unframedReads || framer.selfTest == outputSelfTestFailed
 }
 
 func newOutputFramer(policy outputFramerPolicy, emit func(framedOutputLine)) *outputFramer {
@@ -364,17 +375,23 @@ func (framer *outputFramer) endLine(end newlineKind, packets int, at time.Time) 
 	if framer.degraded {
 		// Reads no longer follow writes, so no newline position means
 		// anything: every line is Uncertain (pieces of an over-long line
-		// stay Part). The room is read in legacy mode from here on, and like
-		// the legacy byte-stream reader the framer drops one leading prompt
-		// per line, which a read may have merged with the line behind it.
+		// stay Part).
 		if framer.lineStart == nlEmbedded {
 			class = OutputLinePart
 		} else {
 			class = OutputLineUncertain
-			if framer.policy.dropPrompt {
-				content = bytes.TrimPrefix(content, []byte(": "))
-			}
 		}
+	}
+	// Once the framing is known to be unreliable (a read held more than one
+	// packet, the banner self-test failed, or the pipe does not keep write
+	// boundaries at all) the room is read in legacy mode, and the prompt may
+	// reach a line other than as its own 2-byte packet: merged into a read
+	// with the line behind it, or split by a writer that writes per
+	// character. Like the legacy byte-stream reader the framer then drops one
+	// leading prompt per line, so that a join or leave printed right after a
+	// console command is not taken for chat (": " is the chat separator).
+	if framer.policy.dropPrompt && framer.lineStart != nlEmbedded && framer.framingUnreliable() {
+		content = bytes.TrimPrefix(content, []byte(": "))
 	}
 	framer.emitLine(class, content, packets, at)
 	framer.line = framer.line[:0]

@@ -129,6 +129,8 @@ export default {
     upgradeCmd1: 'Option 1: Via management script',
     upgradeCmd2: 'Option 2: Manual command',
     upgradeReconnecting: 'Waiting for service restart...',
+    upgradeMirrorChecksumsOnly: 'GitHub could not be reached, so the new version was checked against a copy of SHA256SUMS from the mirror {source}. That confirms the download is intact, not that it is the official GitHub release.',
+    upgradeReloadNow: 'Reload page',
   },
   dashboard: {
     title: 'Dashboard',
@@ -176,6 +178,7 @@ export default {
     serverType: 'Server Type',
     serverNotInstalled: 'Not installed',
     serverCheckTimedOut: 'Check timed out',
+    serverCheckTimedOutHint: 'TShock: the .NET runtime check (dotnet --list-runtimes) did not answer in time, so it is not known yet whether the runtime is ready. This does not mean it is missing. Try again later; if it keeps timing out, check the dotnet installation, for example whether it is on an unresponsive network mount.',
     serverVersionUnknown: 'Installed · version unknown',
     serverStatusLoading: 'Checking installed servers…',
     serverStatusError: 'Could not check installed servers. Try again.',

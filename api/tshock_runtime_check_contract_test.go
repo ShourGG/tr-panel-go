@@ -233,9 +233,10 @@ func TestRoomCreationReportsATimedOutTShockRuntimeCheck(t *testing.T) {
 	check := requestRoomInstallContract(router, http.MethodGet, "/game/check", "")
 	var payload struct {
 		Data struct {
-			Vanilla     bool              `json:"vanilla"`
-			TShock      bool              `json:"tshock"`
-			CheckErrors map[string]string `json:"checkErrors"`
+			Vanilla         bool              `json:"vanilla"`
+			TShock          bool              `json:"tshock"`
+			CheckErrors     map[string]string `json:"checkErrors"`
+			CheckErrorCodes map[string]string `json:"checkErrorCodes"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(check.Body.Bytes(), &payload); err != nil {
@@ -243,5 +244,10 @@ func TestRoomCreationReportsATimedOutTShockRuntimeCheck(t *testing.T) {
 	}
 	if !payload.Data.Vanilla || payload.Data.TShock || len(payload.Data.CheckErrors) != 1 || payload.Data.CheckErrors["tshock"] != detection.Message {
 		t.Fatalf("game check = %s, want TShock unusable with the timeout as its check error", check.Body.String())
+	}
+	// The room form explains the timeout in the UI language from this code;
+	// the message above is Chinese only.
+	if len(payload.Data.CheckErrorCodes) != 1 || payload.Data.CheckErrorCodes["tshock"] != "runtime-check-timeout" {
+		t.Fatalf("game check codes = %v, want tshock: runtime-check-timeout", payload.Data.CheckErrorCodes)
 	}
 }

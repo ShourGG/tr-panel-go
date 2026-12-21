@@ -590,6 +590,42 @@ func TestCaptureTrustDropSwitchesToLegacyMode(t *testing.T) {
 	}
 }
 
+// A console writer that splits per character fails the banner self-test, so
+// the room is read in legacy mode, and its prompt never arrives as the one
+// 2-byte write the framer drops. The framer then drops one leading prompt per
+// line, as the legacy reader does and v1.5.6 did: a leave printed right after
+// a console command (save, broadcast, kick) is applied instead of being read
+// as chat because of its ": ".
+func TestLegacyModeAfterAFailedSelfTestAppliesEventsBehindThePrompt(t *testing.T) {
+	fixture, room, roomLog := newArrivalLogMonitorFixture(t, "vanilla")
+	fixture.monitor.roomRuntimeCaptureTrust = func(*models.Room) (utils.CaptureTrustState, bool) {
+		return utils.CaptureTrustState{Trust: utils.CaptureTrustUntrusted}, true
+	}
+	base := testBaseTime()
+	var writes [][]byte
+	var times []time.Time
+	perCharacter := func(text string, at time.Time) {
+		for _, r := range text {
+			writes = append(writes, []byte(string(r)))
+			times = append(times, at)
+		}
+	}
+	perCharacter("正在侦听端口7777\n", base)
+	perCharacter("198.51.100.1:1000正在连接……\n", base.Add(time.Second))
+	perCharacter(": alice已加入。\n", base.Add(2*time.Second))
+	perCharacter(": alice已离开。\n", base.Add(3*time.Second))
+	for _, line := range utils.FrameRoomOutputForTest("vanilla", "STDOUT", 0, writes, times) {
+		if strings.Contains(line.Text, ": alice") {
+			t.Fatalf("the prompt reached the room log: %q", line.Text)
+		}
+		roomLog.writeRaw(t, line.Text, line.At)
+	}
+	fixture.monitor.processRoomLog(room)
+	if rows := fixture.playerRows(t); rows["alice"] != leftAfterOneSession("198.51.100.1") {
+		t.Fatalf("players=%+v, want alice joined and left behind the prompt", rows)
+	}
+}
+
 // A trust drop only changes how the lines written after it are read: lines
 // the trusted framing classified keep their classes even when the monitor
 // reads them in the same poll as the drop. Otherwise a player who could make

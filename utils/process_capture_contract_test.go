@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // TestProcessCaptureHelper is the child process of the capture contracts.
@@ -396,6 +397,71 @@ func TestLegacyOutputReaderDropsPromptAndByteOrderMarks(t *testing.T) {
 	if writer.String() != "[STDOUT] : kept\n" {
 		t.Fatalf("unknown server type log=%q, want the prompt kept", writer.String())
 	}
+}
+
+// A line longer than bufio.Scanner's token limit must not end the legacy
+// reader: nothing would drain the pipe any more, and the server would block
+// in its next console write. Like the framer, the reader writes the line in
+// Part pieces of at most maxCapturedLineBytes, cut in front of a character,
+// and goes on with the next line.
+func TestLegacyOutputReaderKeepsReadingAfterAnOverLongLine(t *testing.T) {
+	var writer bytes.Buffer
+	process := &Process{roomID: 91806, serverType: "vanilla", logWriter: &writer}
+	long := ": " + strings.Repeat("中", 30000) + "x"
+	process.outputWG.Add(1)
+	process.readOutput(strings.NewReader(long+"\r\n: alice已离开。\n"+strings.Repeat("A", maxCapturedLineBytes)+"\nend"), "STDOUT")
+
+	lines := strings.Split(strings.TrimSuffix(writer.String(), "\n"), "\n")
+	var pieces []string
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "[STDOUT+] ") {
+			break
+		}
+		piece := strings.TrimPrefix(line, "[STDOUT+] ")
+		if len(piece) > maxCapturedLineBytes || !utf8.ValidString(piece) {
+			t.Fatalf("piece of %d bytes (valid UTF-8 %v), want at most %d bytes cut between characters", len(piece), utf8.ValidString(piece), maxCapturedLineBytes)
+		}
+		pieces = append(pieces, piece)
+	}
+	if len(pieces) < 2 || strings.Join(pieces, "") != strings.TrimPrefix(long, ": ") {
+		t.Fatalf("the over-long line came out as %d pieces that do not rebuild it", len(pieces))
+	}
+	rest := lines[len(pieces):]
+	want := []string{"[STDOUT] alice已离开。", "[STDOUT] " + strings.Repeat("A", maxCapturedLineBytes), "[STDOUT] end"}
+	if strings.Join(rest, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("lines after the over-long one = %.200q, want %.200q", rest, want)
+	}
+}
+
+// When reading fails, the rest of the pipe is still drained, so the child
+// never blocks on a full pipe.
+func TestLegacyOutputReaderDrainsThePipeAfterAReadError(t *testing.T) {
+	reader := &failingThenDataReader{data: []byte(strings.Repeat("x\n", 1000))}
+	process := &Process{roomID: 91807, logWriter: io.Discard}
+	process.outputWG.Add(1)
+	process.readOutput(reader, "STDOUT")
+	if reader.reads < 2 {
+		t.Fatalf("the reader stopped after the error without draining (reads=%d)", reader.reads)
+	}
+}
+
+// failingThenDataReader fails its first read; later reads return data, once.
+type failingThenDataReader struct {
+	data  []byte
+	reads int
+}
+
+func (r *failingThenDataReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		return 0, errors.New("read |0: input/output error")
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
 }
 
 // The admin-token detection signal only fires for Whole lines.

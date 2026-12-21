@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // CaptureTrust is how far the class markers a room process's output reader
@@ -276,12 +278,16 @@ func (capture *processOutputCapture) started() string {
 	}
 	reason := ""
 	if !fileHasPacketMode(capture.stdoutWrite) || !fileHasPacketMode(capture.stderrWrite) {
-		reason = "o_direct-missing"
+		reason = captureReasonODirectMissing
 	}
 	_ = capture.stdoutWrite.Close()
 	_ = capture.stderrWrite.Close()
 	return reason
 }
+
+// captureReasonODirectMissing is the untrusted reason of a packet capture
+// whose pipe write ends lack O_DIRECT: reads then do not follow writes.
+const captureReasonODirectMissing = "o_direct-missing"
 
 // abort releases every pipe end after a failed start.
 func (capture *processOutputCapture) abort() {
@@ -310,6 +316,9 @@ func (p *Process) readFramedOutput(reader io.ReadCloser, stream string) {
 		p.handleCapturedLine(stream, line.class, line.content, line.at)
 	})
 	framer.observe = func(framer *outputFramer) { p.observeFramer(stream, framer) }
+	p.capture.mu.Lock()
+	framer.unframedReads = p.capture.untrustedReason == captureReasonODirectMissing
+	p.capture.mu.Unlock()
 	buffer := make([]byte, outputReadBufferSize)
 	for {
 		n, err := reader.Read(buffer)
@@ -343,15 +352,28 @@ func (p *Process) handleCapturedLine(stream string, class OutputLineClass, conte
 // packet pipe cannot be created). It cannot see write boundaries, so every
 // line is written as Whole. Like the packet framer it drops the byte order
 // marks the runtimes write first and a BOM-only fragment, and for the server
-// types that print a ": " prompt it drops one leading ": " per line.
+// types that print a ": " prompt it drops one leading ": " per line. Like
+// the framer it never stops on a long line: a line longer than
+// maxCapturedLineBytes is written as Part pieces. Should the pipe fail
+// anyway, the rest of it is drained, so the child never blocks on a full
+// pipe.
 func (p *Process) readOutput(reader io.Reader, stream string) {
 	defer p.outputWG.Done()
 	dropPrompt := outputFramerPolicyFor(p.serverType, stream).dropPrompt
+	// The scanner's default token limit, bufio.MaxScanTokenSize, is above
+	// maxCapturedLineBytes, so the splitter always cuts a piece before the
+	// buffer is full.
 	scanner := bufio.NewScanner(reader)
+	var splitter cappedLineSplitter
+	scanner.Split(splitter.split)
 	first := true
 	for scanner.Scan() {
 		arrivedAt := time.Now()
 		raw := scanner.Text()
+		class := OutputLineWhole
+		if splitter.piece {
+			class = OutputLinePart
+		}
 		if strings.Contains(raw, "\ufeff") && strings.TrimSpace(strings.ReplaceAll(raw, "\ufeff", "")) == "" {
 			continue
 		}
@@ -360,11 +382,58 @@ func (p *Process) readOutput(reader io.Reader, stream string) {
 			line = strings.TrimLeft(line, "\ufeff")
 			first = false
 		}
-		if dropPrompt {
+		if dropPrompt && !splitter.continued {
 			line = strings.TrimPrefix(line, ": ")
 		}
-		p.handleCapturedLine(stream, OutputLineWhole, []byte(line), arrivedAt)
+		p.handleCapturedLine(stream, class, []byte(line), arrivedAt)
 	}
+	if err := scanner.Err(); err != nil {
+		log.Printf("[WARN] 房间 %d 输出读取中断 stream=%s: %v，其余输出将被丢弃", p.roomID, stream, err)
+		_, _ = io.Copy(io.Discard, reader)
+	}
+}
+
+// cappedLineSplitter is readOutput's bufio.SplitFunc: lines like
+// bufio.ScanLines, but a line longer than maxCapturedLineBytes is cut into
+// pieces of at most that many bytes, in front of a character, so the token
+// limit is never reached. After each token, piece reports whether the token
+// belongs to a line that was cut (it is then written as Part, like the
+// framer's pieces), and continued whether it is not the first piece of its
+// line.
+type cappedLineSplitter struct {
+	piece     bool
+	continued bool
+	// open is set while the line being read has already been cut.
+	open bool
+}
+
+func (s *cappedLineSplitter) split(data []byte, atEOF bool) (int, []byte, error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	if index := bytes.IndexByte(data, '\n'); index >= 0 && index <= maxCapturedLineBytes {
+		return index + 1, s.token(bytes.TrimSuffix(data[:index], []byte{'\r'}), false), nil
+	}
+	if len(data) > maxCapturedLineBytes {
+		cut := maxCapturedLineBytes
+		for back := 0; back < utf8.UTFMax-1 && !utf8.RuneStart(data[cut]); back++ {
+			cut--
+		}
+		return cut, s.token(data[:cut], true), nil
+	}
+	if atEOF {
+		return len(data), s.token(bytes.TrimSuffix(data, []byte{'\r'}), false), nil
+	}
+	return 0, nil, nil
+}
+
+// token records where token sits in its line; cut is set for a piece that
+// does not end the line.
+func (s *cappedLineSplitter) token(token []byte, cut bool) []byte {
+	s.continued = s.open
+	s.piece = s.open || cut
+	s.open = cut
+	return token
 }
 
 // dotnetAnsiRedirectionEnv makes .NET write ANSI colour codes even to a

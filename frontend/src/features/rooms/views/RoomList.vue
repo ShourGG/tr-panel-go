@@ -491,9 +491,18 @@ const canCreateRoom = computed(() => {
 })
 // Why a server type could not be checked (dotnet did not answer in time for
 // TShock). Such a server may well be installed, so the form says so instead
-// of "not installed" and offers a new check.
+// of "not installed" and offers a new check. A known checkErrorCodes entry is
+// explained in the UI language; the backend's reason text is Chinese only and
+// is shown only for a code this form does not know.
 const serverCheckErrors = computed(() => roomServerTypes
-  .map(type => installedServers.value?.[type] ? '' : installedServers.value?.checkErrors?.[type] || '')
+  .map(type => {
+    const status = installedServers.value
+    const reason = status?.[type] ? '' : status?.checkErrors?.[type] || ''
+    if (reason && status?.checkErrorCodes?.[type] === 'runtime-check-timeout') {
+      return t('rooms.serverCheckTimedOutHint')
+    }
+    return reason
+  })
   .filter(Boolean))
 // The world size, difficulty, evil and seed only shape a world the server
 // creates. A room created for an existing world gets that world's own

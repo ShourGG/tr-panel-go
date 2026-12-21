@@ -210,3 +210,86 @@ func TestGetUpdateInfoLinksTheGitHubReleasePageOfTheTag(t *testing.T) {
 		})
 	}
 }
+
+// getUpdateInfoFromProxy runs GetUpdateInfo against a release list served by
+// a proxy (the only release JSON source) and returns the response data.
+func getUpdateInfoFromProxy(t *testing.T, releases string) map[string]any {
+	t.Helper()
+	proxy := newSelfUpgradeServer(t, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(releases))
+	})
+	previous := githubReleaseAPISources
+	githubReleaseAPISources = []string{proxy.URL + "/"}
+	t.Cleanup(func() { githubReleaseAPISources = previous })
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/system/update-info", nil)
+	GetUpdateInfo(ctx)
+	var body struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode %q: %v", recorder.Body.String(), err)
+	}
+	return body.Data
+}
+
+// The update dialog offers a manual upgrade command built from downloadUrl
+// and checksumsUrl, exactly when the in-panel upgrade has failed, which it
+// does when SelfUpgrade refuses a release whose assets are not this
+// repository's assets of the announced tag. A proxy that served the release
+// JSON must not get to point that command at another release, such as an
+// older genuine one with its own genuine SHA256SUMS (a downgrade that passes
+// sha256sum -c): the URLs pass the same check as SelfUpgrade's
+// (panelReleaseAssetURLs) and are pinned to the announced tag, or are empty.
+func TestGetUpdateInfoOnlyReturnsTheAssetURLsOfTheAnnouncedTag(t *testing.T) {
+	t.Setenv("UPDATE_CHANNEL", "stable")
+	release := func(tag, binaryURL, sumsURL string) string {
+		assets := `{"name":"terraria-panel","browser_download_url":` + strconv.Quote(binaryURL) + `}`
+		if sumsURL != "" {
+			assets += `,{"name":"SHA256SUMS","browser_download_url":` + strconv.Quote(sumsURL) + `}`
+		}
+		return `[{"tag_name":` + strconv.Quote(tag) + `,"draft":false,"prerelease":false,"assets":[` + assets + `]}]`
+	}
+	const repo = "https://github.com/ShourGG/tr-panel-go/releases/download/"
+	tests := []struct {
+		name       string
+		releases   string
+		wantBinary string
+		wantSums   string
+	}{
+		{
+			name:       "the announced tag's own assets",
+			releases:   release("v9.9.9", repo+"v9.9.9/terraria-panel", repo+"v9.9.9/SHA256SUMS"),
+			wantBinary: repo + "v9.9.9/terraria-panel",
+			wantSums:   repo + "v9.9.9/SHA256SUMS",
+		},
+		{
+			name:     "an older release's assets under a newer tag",
+			releases: release("v9.9.9", repo+"v1.5.3/terraria-panel", repo+"v1.5.3/SHA256SUMS"),
+		},
+		{
+			name:     "assets on another host",
+			releases: release("v9.9.9", "https://example.com/ShourGG/tr-panel-go/releases/download/v9.9.9/terraria-panel", repo+"v9.9.9/SHA256SUMS"),
+		},
+		{
+			name:     "no SHA256SUMS",
+			releases: release("v9.9.9", repo+"v9.9.9/terraria-panel", ""),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := getUpdateInfoFromProxy(t, tt.releases)
+			if data["downloadUrl"] != tt.wantBinary || data["checksumsUrl"] != tt.wantSums {
+				t.Fatalf("downloadUrl = %v, checksumsUrl = %v; want %q and %q", data["downloadUrl"], data["checksumsUrl"], tt.wantBinary, tt.wantSums)
+			}
+			// The dialog compares the URLs' tag with latestTag.
+			if data["latestTag"] == "" {
+				t.Fatalf("latestTag is empty: %v", data)
+			}
+		})
+	}
+}

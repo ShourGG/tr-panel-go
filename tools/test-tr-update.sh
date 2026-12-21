@@ -171,15 +171,20 @@ python3() { return 9; }
 check_selection "falls back to awk when python3 fails" select_release_tag dev "$STRANDED_LIST" v1.5.6
 unset -f python3
 
-# (4) get_latest_version: mirror fallback and the channel rules on top of the selection.
+# (4) get_latest_version: api.github.com first, then the mirror fallback, and the channel rules
+# on top of the selection. GITHUB_API_UP=0 makes api.github.com fail like mirror 0.
 CURL_LOG="$tmp/curl.log"
 API_LIST="$STRANDED_LIST"
 API_LATEST="$LATEST_STABLE"
+GITHUB_API_UP=0
 curl() {
     local url="${!#}"
     printf '%s\n' "$url" >> "$CURL_LOG"
     case "$url" in
         https://api0.invalid/*) return 22 ;;
+        https://api.github.com/*) [ "$GITHUB_API_UP" = 1 ] || return 22 ;;
+    esac
+    case "$url" in
         */releases/latest) printf '%s' "$API_LATEST" ;;
         *"/releases?per_page=20") printf '%s' "$API_LIST" ;;
         *) return 22 ;;
@@ -201,8 +206,15 @@ latest_for() {
 
 got=$(latest_for dev)
 [ "$got" = v1.5.6 ] || fail "dev channel resolved '$got', want v1.5.6"
-grep -q '^https://api1.invalid/repos/ShourGG/tr-panel-go/releases?per_page=20$' "$CURL_LOG" ||
-    fail "dev channel did not fall back to the next mirror's release list: $(cat "$CURL_LOG")"
+[ "$(tr '\n' ' ' < "$CURL_LOG")" = "https://api.github.com/repos/ShourGG/tr-panel-go/releases?per_page=20 https://api0.invalid/repos/ShourGG/tr-panel-go/releases?per_page=20 https://api1.invalid/repos/ShourGG/tr-panel-go/releases?per_page=20 " ] ||
+    fail "dev channel did not ask api.github.com, then fall back to the mirrors' release lists: $(cat "$CURL_LOG")"
+# api.github.com answers: no mirror is asked.
+GITHUB_API_UP=1
+got=$(latest_for dev)
+[ "$got" = v1.5.6 ] || fail "dev channel resolved '$got' from api.github.com, want v1.5.6"
+[ "$(cat "$CURL_LOG")" = "https://api.github.com/repos/ShourGG/tr-panel-go/releases?per_page=20" ] ||
+    fail "mirrors were asked although api.github.com answered: $(cat "$CURL_LOG")"
+GITHUB_API_UP=0
 got=$(latest_for stable)
 [ "$got" = v1.5.6 ] || fail "stable channel resolved '$got', want v1.5.6"
 grep -q '/releases/latest$' "$CURL_LOG" || fail "stable channel did not use /releases/latest"
@@ -312,6 +324,45 @@ for pair in "1.5.7 1.5.7-dev.1" "1.5.7-dev.10 1.5.7-dev.9" "1.5.10 1.5.9" "1.6.0
 done
 release_version_gt 1.5.7 1.5.7 && fail "release_version_gt: 1.5.7 is higher than itself"
 pass "release_version_gt agrees with select_release_tag's order"
+
+# Menu [4] skips a downgrade like the in-panel upgrade: the version may come from a mirror, which
+# can announce an older genuine release that passes its own SHA256SUMS. The running version comes
+# from /api/health (v1.5.7 and later report it); without it the update goes ahead as before.
+# HEALTH_RESPONSE is global: bash scoping would let panel_running_version's own locals hide a
+# local of this function from the curl stub.
+check_running_version() {
+    local want="$2" got
+    HEALTH_RESPONSE="$1"
+    got=$(
+        if [ -n "$HEALTH_RESPONSE" ]; then
+            curl() { printf '%s' "$HEALTH_RESPONSE"; }
+        else
+            curl() { return 7; }
+        fi
+        panel_running_version 8800
+    )
+    [ "$got" = "$want" ] || fail "panel_running_version read '$got' from '$HEALTH_RESPONSE', want '$want'"
+}
+check_running_version '{"success":true,"status":"ok","service":"tr-panel","version":"1.5.7"}' 1.5.7
+check_running_version '{"success":true,"status":"ok","service":"tr-panel","version":"1.5.7-dev.3"}' 1.5.7-dev.3
+check_running_version '{"success":true,"status":"ok","service":"tr-panel"}' ""
+check_running_version '{"success":true,"status":"ok","service":"other","version":"9.9.9"}' ""
+check_running_version '{"service":"tr-panel","version":"1.5.7; rm -rf /"}' ""
+check_running_version "" ""
+for pair in "v1.5.6 1.5.7" "v1.5.7 1.6.0-dev.2" "v1.5.7-dev.3 1.5.7"; do
+    read -r version running <<< "$pair"
+    release_would_downgrade "$version" "$running" || fail "release_would_downgrade: installing $version over $running is not a downgrade"
+done
+for pair in "v1.5.7 1.5.7" "v1.5.8 1.5.7" "v1.5.7 1.5.7-dev.3" "v1.5.7 "; do
+    read -r version running <<< "$pair"
+    release_would_downgrade "$version" "${running:-}" && fail "release_would_downgrade: installing $version over '${running:-}' is a downgrade"
+done
+update_body=$(declare -f update_panel)
+guard_at=$(printf '%s\n' "$update_body" | grep -n 'release_would_downgrade' | head -n 1 | cut -d: -f1)
+download_at=$(printf '%s\n' "$update_body" | grep -n 'download_release_binary' | head -n 1 | cut -d: -f1)
+[ -n "$guard_at" ] && [ -n "$download_at" ] && [ "$guard_at" -lt "$download_at" ] ||
+    fail "update_panel does not check for a downgrade before it downloads"
+pass "menu [4] refuses to replace the running version with a lower one"
 
 # The startup notice compares like the downgrade check, so it never offers a script [6] refuses.
 check_notice() {
@@ -475,6 +526,34 @@ rc=$?
 [ "$(sources_tried)" = "github 0 1 2 " ] || fail "sources tried '$(sources_tried)' with GitHub selected, want 'github 0 1 2 '"
 case "$output" in *"其他镜像（mirror0、mirror1、mirror2）"*) ;; *) fail "with GitHub selected, the prompt does not list the mirrors: $output" ;; esac
 pass "menu [6] tries the unselected mirrors after the user agrees, GitHub only once"
+
+# (6e) A release lookup ([0], [4], [5]) never moves the selected mirror. The selected mirror 0
+# and api.github.com fail the lookup and mirror 1 answers it; [6] afterwards still treats
+# mirror 0 as the selected one, and mirror 1, which the user never selected, needs a yes.
+curl() {
+    case "${!#}" in
+        https://api1.invalid/*/releases/latest) printf '%s' "$LATEST_STABLE" ;;
+        *) return 22 ;;
+    esac
+}
+CHANNEL_OVERRIDE=stable
+VERSION_OVERRIDE=""
+MIRROR_IDX=0
+get_latest_version
+[ "$VERSION" = v1.5.6 ] && [ "$RELEASE_LOOKUP_MIRROR_IDX" = 1 ] ||
+    fail "lookup got '$VERSION' from '$RELEASE_LOOKUP_MIRROR_IDX', want v1.5.6 from mirror 1"
+[ "$MIRROR_IDX" = 0 ] || fail "the release lookup moved the selected mirror to $MIRROR_IDX"
+CHANNEL_OVERRIDE=""
+unset -f curl
+reset_script
+SCRIPT_SOURCE=(fail valid fail fail)
+output=$(install_script_update "$script" 2>&1 </dev/null)
+rc=$?
+[ "$rc" != 0 ] || fail "[6] took the script from the mirror that answered the lookup without asking: $output"
+[ "$(sources_tried)" = "github 0 " ] || fail "sources tried '$(sources_tried)' after the lookup, want GitHub, then the selected mirror 0"
+case "$output" in *"其他镜像（mirror1、mirror2）"*) ;; *) fail "[6] did not ask before mirror 1 after the lookup: $output" ;; esac
+[ "$(cksum < "$script")" = "$before_script" ] || fail "the script changed without an answer"
+pass "a release lookup does not change which mirror [6] treats as selected"
 
 # (7) No source serves a valid script: the current script stays byte-for-byte.
 for sources in "syntax truncated empty fail" "fail fail fail fail" "noversion html fail older" "boundary older midmarker boundary"; do
