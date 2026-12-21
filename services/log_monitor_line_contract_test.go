@@ -10,6 +10,7 @@ import (
 	"terraria-panel/db"
 	"terraria-panel/models"
 	"terraria-panel/storage"
+	"terraria-panel/utils"
 )
 
 type logMonitorLineFixture struct {
@@ -103,7 +104,9 @@ func TestParseRoomLineOnlyTreatsRealJoinLeaveLinesAsEvents(t *testing.T) {
 			want:       map[string]string{},
 		},
 		{
-			name:       "vanilla chat behind the console prompt cannot fake a join",
+			// Capture drops a prompt that is its own write; a ": " that
+			// reaches the log is server text and makes the line chat.
+			name:       "vanilla chat after a prompt-like text cannot fake a join",
 			serverType: "vanilla",
 			line:       "[STDOUT] : <bob> alice has joined.",
 			want:       map[string]string{},
@@ -210,11 +213,20 @@ func TestParseRoomLineOnlyTreatsRealJoinLeaveLinesAsEvents(t *testing.T) {
 			want:       map[string]string{"Alice Smith": "online"},
 		},
 		{
-			name:       "name with spaces leaves behind the console prompt",
+			name:       "name with spaces leaves",
+			serverType: "vanilla",
+			before:     []string{"[STDOUT] Alice Smith has joined."},
+			line:       "[STDOUT] Alice Smith has left.",
+			want:       map[string]string{"Alice Smith": "offline"},
+		},
+		{
+			// A ": " that reaches the log is not the console prompt (capture
+			// drops that when it is its own write) and makes the line chat.
+			name:       "a leave behind prompt-like text is not the player's leave",
 			serverType: "vanilla",
 			before:     []string{"[STDOUT] Alice Smith has joined."},
 			line:       "[STDOUT] : Alice Smith has left.",
-			want:       map[string]string{"Alice Smith": "offline"},
+			want:       map[string]string{"Alice Smith": "online"},
 		},
 		{
 			name:       "TShock join of a name ending with an address",
@@ -230,34 +242,49 @@ func TestParseRoomLineOnlyTreatsRealJoinLeaveLinesAsEvents(t *testing.T) {
 			want:       map[string]string{"Bob": "offline"},
 		},
 		{
-			name:       "vanilla join behind the console prompt",
+			name:       "vanilla join after capture dropped the prompt",
 			serverType: "vanilla",
-			line:       "[STDOUT] : Carol has joined.",
+			line:       "[STDOUT] Carol has joined.",
 			want:       map[string]string{"Carol": "online"},
 		},
 		{
-			name:       "tModLoader logger prefixes",
+			name:       "a join behind prompt-like text is no join of Carol",
+			serverType: "vanilla",
+			line:       "[STDOUT] : Carol has joined.",
+			want:       map[string]string{},
+		},
+		// L6: no server prints a logger tag or a clock on stdout, so such
+		// text is part of the line. A line holding ": " is chat; otherwise
+		// the text belongs to the player's name.
+		{
+			name:       "tModLoader logger prefixes make the line chat",
 			serverType: "tmodloader",
 			line:       "[STDOUT] [12:34:56.789] [Main Thread/INFO] [tML]: Dave has joined.",
-			want:       map[string]string{"Dave": "online"},
+			want:       map[string]string{},
 		},
 		{
-			name:       "server thread logger prefixes",
+			name:       "server thread logger prefixes make the line chat",
 			serverType: "vanilla",
 			line:       "[STDOUT] [12:34:56] [Server thread/INFO] [Terraria]: Erin has joined.",
-			want:       map[string]string{"Erin": "online"},
+			want:       map[string]string{},
 		},
 		{
-			name:       "logger tag without a clock",
+			name:       "logger tag without a clock makes the line chat",
 			serverType: "vanilla",
 			line:       "[STDOUT] [Terraria]: Gina has joined.",
-			want:       map[string]string{"Gina": "online"},
+			want:       map[string]string{},
 		},
 		{
-			name:       "bare clock prefix",
+			name:       "bare clock prefix is part of the name",
 			serverType: "vanilla",
 			line:       "[STDOUT] 12:34:56 | Frank has joined.",
-			want:       map[string]string{"Frank": "online"},
+			want:       map[string]string{"12:34:56 | Frank": "online"},
+		},
+		{
+			name:       "logger tag in front of a name is part of the name",
+			serverType: "vanilla",
+			line:       "[STDOUT] [Info] Bob has joined.",
+			want:       map[string]string{"[Info] Bob": "online"},
 		},
 	}
 
@@ -276,28 +303,65 @@ func TestParseRoomLineOnlyTreatsRealJoinLeaveLinesAsEvents(t *testing.T) {
 	}
 }
 
-func TestNormalizeLogMonitorLineStripsOnlyKnownLeadingPrefixes(t *testing.T) {
+// S1: exactly one panel prefix is removed, at byte 0; nothing else is.
+func TestParseRoomLogLineRemovesOnlyThePanelPrefix(t *testing.T) {
 	testCases := []struct {
-		serverType string
-		line       string
-		want       string
+		line        string
+		wantOK      bool
+		wantStream  string
+		wantClass   utils.OutputLineClass
+		wantContent string
 	}{
-		{"vanilla", "[STDOUT] [VIP]x has joined.", "[VIP]x has joined."},
-		{"vanilla", "[STDOUT] [Info]x has joined.", "[Info]x has joined."},
-		{"vanilla", "[STDOUT] x[2] has left.", "x[2] has left."},
-		{"vanilla", "[STDOUT] <bob> [x] alice has left.", "<bob> [x] alice has left."},
-		{"vanilla", "[STDERR] : Alice has left.", "Alice has left."},
-		{"vanilla", "[STDOUT] [01:02:03] [Info]: Player Alice has joined.", "Player Alice has joined."},
-		{"tmodloader", "[STDOUT] [12:34:56] [Server thread/INFO] [Terraria]: Bob has left.", "Bob has left."},
-		{"vanilla", "[STDOUT] 12:34:56 - Carol has joined.", "Carol has joined."},
-		{"vanilla", "[STDOUT] 127.0.0.1:4124正在连接……", "127.0.0.1:4124正在连接……"},
-		{"tshock", "[STDOUT] [Terraria]: alice has joined.", "[Terraria]: alice has joined."},
-		{"tshock", "[STDOUT] 12:34:56 alice has joined.", "12:34:56 alice has joined."},
-		{"tshock", "[STDOUT] [VIP] bob: hi", "[VIP] bob: hi"},
+		{"[STDOUT] x has joined.", true, "STDOUT", utils.OutputLineWhole, "x has joined."},
+		{"[STDOUT+] x has joined.", true, "STDOUT", utils.OutputLinePart, "x has joined."},
+		{"[STDOUT?] x has joined.", true, "STDOUT", utils.OutputLineUncertain, "x has joined."},
+		{"[STDERR] x has left.\r\n", true, "STDERR", utils.OutputLineWhole, "x has left."},
+		{"[STDERR+] x", true, "STDERR", utils.OutputLinePart, "x"},
+		{"[STDERR?] x", true, "STDERR", utils.OutputLineUncertain, "x"},
+		{"x has joined.", false, "", utils.OutputLineWhole, ""},
+		{"[STDOUT]x has joined.", false, "", utils.OutputLineWhole, ""},
+		{" [STDOUT] x has joined.", false, "", utils.OutputLineWhole, ""},
+		{"[STDOUT*] x has joined.", false, "", utils.OutputLineWhole, ""},
+		{"[Terraria]: LifecycleAlice has joined.", false, "", utils.OutputLineWhole, ""},
+		{"[STDOUT] [STDOUT]: alice has left.", true, "STDOUT", utils.OutputLineWhole, "[STDOUT]: alice has left."},
+		{"[STDOUT] [STDOUT?] alice has left.", true, "STDOUT", utils.OutputLineWhole, "[STDOUT?] alice has left."},
+		{"[STDOUT] : alice已加入。", true, "STDOUT", utils.OutputLineWhole, ": alice已加入。"},
+		{"[STDOUT] > Bob has left.", true, "STDOUT", utils.OutputLineWhole, "> Bob has left."},
+		{"[STDOUT] \x1b[0mBob has left.\x1b[0m", true, "STDOUT", utils.OutputLineWhole, "\x1b[0mBob has left.\x1b[0m"},
+		{"[STDOUT] [12:34:56] [Info]: Bob has left.", true, "STDOUT", utils.OutputLineWhole, "[12:34:56] [Info]: Bob has left."},
+		{"[STDOUT] 12:34:56 Bob has left.", true, "STDOUT", utils.OutputLineWhole, "12:34:56 Bob has left."},
+		{"[STDOUT] [VIP]x has joined.", true, "STDOUT", utils.OutputLineWhole, "[VIP]x has joined."},
+		{"[STDOUT]   padded   ", true, "STDOUT", utils.OutputLineWhole, "padded"},
 	}
 	for _, testCase := range testCases {
-		if got := normalizeLogMonitorLineForServer(testCase.line, testCase.serverType); got != testCase.want {
-			t.Errorf("normalizeLogMonitorLineForServer(%q, %q) = %q, want %q", testCase.line, testCase.serverType, got, testCase.want)
+		stream, class, content, ok := parseRoomLogLine(testCase.line)
+		if ok != testCase.wantOK || stream != testCase.wantStream || class != testCase.wantClass || content != testCase.wantContent {
+			t.Errorf("parseRoomLogLine(%q) = %q %v %q %v, want %q %v %q %v", testCase.line,
+				stream, class, content, ok, testCase.wantStream, testCase.wantClass, testCase.wantContent, testCase.wantOK)
+		}
+	}
+}
+
+// S1 through the monitor: only a Whole line is an event, and a line without
+// the panel prefix is ignored.
+func TestOnlyWholePrefixedLinesAreEvents(t *testing.T) {
+	testCases := []struct {
+		line string
+		want map[string]string
+	}{
+		{"[STDOUT] x has joined.", map[string]string{"x": "online"}},
+		{"[STDERR] x has joined.", map[string]string{"x": "online"}},
+		{"[STDOUT+] x has joined.", map[string]string{}},
+		{"[STDOUT?] x has joined.", map[string]string{}},
+		{"x has joined.", map[string]string{}},
+		{"[STDOUT]x has joined.", map[string]string{}},
+	}
+	for _, testCase := range testCases {
+		fixture := newLogMonitorLineFixture(t, "vanilla", 1)
+		room := fixture.rooms[0]
+		fixture.monitor.parseRoomLine(testCase.line, room.ID, room.ServerType)
+		if got := fixture.playerStatuses(t); !reflect.DeepEqual(got, testCase.want) {
+			t.Errorf("players after %q = %v, want %v", testCase.line, got, testCase.want)
 		}
 	}
 }

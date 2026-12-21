@@ -43,9 +43,11 @@ func TestParseLogMonitorEventRecognizesBootLines(t *testing.T) {
 			wantEndpoint: "127.0.0.71:40201",
 		},
 		{
-			name:         "ban of a joined player behind the console prompt",
+			// The QA host printed it behind the console prompt, which
+			// capture drops when it is its own write.
+			name:         "ban of a joined player",
 			serverType:   "vanilla",
-			line:         "[STDOUT] : 127.0.0.72:56045已被踢出：已从服务器封禁。",
+			line:         "[STDOUT] 127.0.0.72:56045已被踢出：已从服务器封禁。",
 			wantKind:     logMonitorEventBooted,
 			wantEndpoint: "127.0.0.72:56045",
 		},
@@ -57,9 +59,9 @@ func TestParseLogMonitorEventRecognizesBootLines(t *testing.T) {
 			wantEndpoint: "127.0.0.25:46119",
 		},
 		{
-			name:         "English boot on tModLoader with logger prefixes",
+			name:         "English boot on tModLoader",
 			serverType:   "tmodloader",
-			line:         "[STDOUT] [12:34:56.789] [Server thread/INFO] [tML]: 198.51.100.4:4000 was booted: Kicked from server.",
+			line:         "[STDOUT] 198.51.100.4:4000 was booted: Kicked from server.",
 			wantKind:     logMonitorEventBooted,
 			wantEndpoint: "198.51.100.4:4000",
 		},
@@ -198,7 +200,7 @@ func TestParseLogMonitorEventRecognizesBootLines(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			event := parseLogMonitorEvent(testCase.line, testCase.serverType)
+			event := parseRoomLogEventForTest(testCase.line, testCase.serverType)
 			if event.kind != testCase.wantKind || event.endpoint != testCase.wantEndpoint ||
 				event.playerName != testCase.wantName || event.chatSpeaker != testCase.wantSpeaker {
 				t.Fatalf("parseLogMonitorEvent(%q, %q) = kind %d endpoint %q name %q speaker %q, want kind %d endpoint %q name %q speaker %q",
@@ -270,7 +272,7 @@ func TestBootedConnectionDoesNotLendItsAddress(t *testing.T) {
 				"[STDOUT] 127.0.0.71:40201正在连接……",
 				"[STDOUT] kickme已加入。",
 				"[STDOUT] 127.0.0.71:40201已被踢出：已从服务器踢出。",
-				"[STDOUT] : kickme已离开。",
+				"[STDOUT] kickme已离开。",
 				"[STDOUT] 127.0.0.73:40300正在连接……",
 				"[STDOUT] next已加入。",
 			},

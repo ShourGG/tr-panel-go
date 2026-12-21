@@ -30,12 +30,18 @@ var (
 // deleted room is a leftover (see closeStalePlayerSessions) and adds nothing:
 // otherwise it would keep growing until the next panel start closes it at the
 // room's last activity.
+//
+// Each session counts its exact elapsed time rounded half up to whole
+// seconds, like models.SessionSeconds does for closed sessions. julianday
+// parses the mixed timestamp forms of player_sessions (see loadStatsSessions)
+// with sub-second precision; strftime('%s') truncated both ends to whole
+// seconds.
 const activeSessionPlayTimeSQL = `
 	COALESCE((
 		SELECT SUM(
 			CASE
-				WHEN CAST(strftime('%s', 'now') AS INTEGER) > CAST(strftime('%s', active_session.join_time) AS INTEGER)
-				THEN CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', active_session.join_time) AS INTEGER)
+				WHEN julianday('now') > julianday(active_session.join_time)
+				THEN CAST(ROUND((julianday('now') - julianday(active_session.join_time)) * 86400.0) AS INTEGER)
 				ELSE 0
 			END
 		)
@@ -181,8 +187,10 @@ func loadStatsSessions(start, end time.Time) ([]statsSession, error) {
 }
 
 // overlap reports whether the session was active in [start, end) and the
-// whole seconds it played there.
-func (session statsSession) overlap(start, end time.Time) (bool, int) {
+// exact time it played there. Callers add these up and round the sum once
+// (models.RoundedSeconds), so a session split across buckets, or several
+// short sessions, are not each truncated.
+func (session statsSession) overlap(start, end time.Time) (bool, time.Duration) {
 	if !end.After(start) || !session.joinTime.Before(end) || (!session.open && !session.leaveTime.After(start)) {
 		return false, 0
 	}
@@ -197,33 +205,33 @@ func (session statsSession) overlap(start, end time.Time) (bool, int) {
 	if !effectiveEnd.After(effectiveStart) {
 		return true, 0
 	}
-	return true, int(effectiveEnd.Sub(effectiveStart).Seconds())
+	return true, effectiveEnd.Sub(effectiveStart)
 }
 
 // summarizeActivity counts the distinct players active in [start, end) and
 // their play time inside it.
 func summarizeActivity(sessions []statsSession, start, end time.Time) (int, int) {
 	activePlayers := make(map[int]struct{})
-	totalPlayTime := 0
+	var totalPlayTime time.Duration
 	for _, session := range sessions {
-		if active, seconds := session.overlap(start, end); active {
+		if active, played := session.overlap(start, end); active {
 			activePlayers[session.playerID] = struct{}{}
-			totalPlayTime += seconds
+			totalPlayTime += played
 		}
 	}
-	return len(activePlayers), totalPlayTime
+	return len(activePlayers), models.RoundedSeconds(totalPlayTime)
 }
 
 // summarizeTrendBuckets is summarizeActivity for every bucket. Buckets are
 // ordered and contiguous, so each session only visits the buckets it spans.
 func summarizeTrendBuckets(sessions []statsSession, starts, ends []time.Time) ([]int, []int) {
 	activePlayers := make([]int, len(starts))
-	totalPlayTime := make([]int, len(starts))
+	playTime := make([]time.Duration, len(starts))
 	seen := make([]map[int]struct{}, len(starts))
 	for _, session := range sessions {
 		first := sort.Search(len(ends), func(i int) bool { return ends[i].After(session.joinTime) })
 		for i := first; i < len(starts) && (session.open || session.leaveTime.After(starts[i])); i++ {
-			active, seconds := session.overlap(starts[i], ends[i])
+			active, played := session.overlap(starts[i], ends[i])
 			if !active {
 				continue
 			}
@@ -234,8 +242,21 @@ func summarizeTrendBuckets(sessions []statsSession, starts, ends []time.Time) ([
 				seen[i][session.playerID] = struct{}{}
 				activePlayers[i]++
 			}
-			totalPlayTime[i] += seconds
+			playTime[i] += played
 		}
+	}
+	// Round the running total once per bucket and give each bucket the
+	// difference. The buckets then add up to the rounded exact total, and
+	// each is within a second of its own exact play time; rounding every
+	// bucket on its own drifts by up to half a second per bucket.
+	totalPlayTime := make([]int, len(starts))
+	var cumulative time.Duration
+	roundedSoFar := 0
+	for i, played := range playTime {
+		cumulative += played
+		rounded := models.RoundedSeconds(cumulative)
+		totalPlayTime[i] = rounded - roundedSoFar
+		roundedSoFar = rounded
 	}
 	return activePlayers, totalPlayTime
 }

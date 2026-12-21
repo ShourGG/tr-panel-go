@@ -31,7 +31,7 @@ func TestPlayerLeavesInRoomLogTailReportsPlayersWhoseLastLineIsALeave(t *testing
 		t.Fatalf("set log time: %v", err)
 	}
 
-	leaves, err := playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, RoomLogTailMaxBytes)
+	leaves, err := playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, RoomLogTailMaxBytes, nil)
 	if err != nil {
 		t.Fatalf("read tail: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestPlayerLeavesInRoomLogTailReadsABoundedWindow(t *testing.T) {
 		t.Fatalf("write log: %v", err)
 	}
 
-	leaves, err := playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, RoomLogTailMaxBytes)
+	leaves, err := playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, RoomLogTailMaxBytes, nil)
 	if err != nil {
 		t.Fatalf("read tail: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestPlayerLeavesInRoomLogTailReadsABoundedWindow(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte(cutLine+"[STDOUT] Next已加入。\n"), 0644); err != nil {
 		t.Fatalf("write log: %v", err)
 	}
-	leaves, err = playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, int64(len(tail)))
+	leaves, err = playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, int64(len(tail)), nil)
 	if err != nil || len(leaves) != 0 {
 		t.Fatalf("leaves=%v err=%v, want the cut line skipped", leaves, err)
 	}
@@ -90,7 +90,7 @@ func TestPlayerLeavesInRoomLogTailKeepsALineStartingAtTheWindow(t *testing.T) {
 		t.Fatalf("write log: %v", err)
 	}
 
-	leaves, err := playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, int64(len(lastLine)))
+	leaves, err := playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, int64(len(lastLine)), nil)
 	if err != nil {
 		t.Fatalf("read tail: %v", err)
 	}
@@ -99,14 +99,14 @@ func TestPlayerLeavesInRoomLogTailKeepsALineStartingAtTheWindow(t *testing.T) {
 	}
 
 	// One byte less cuts the line, which is then skipped.
-	leaves, err = playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, int64(len(lastLine))-1)
+	leaves, err = playerLeavesInLogTail(logPath, "vanilla", tshockJoinAnnouncements{}, int64(len(lastLine))-1, nil)
 	if err != nil || len(leaves) != 0 {
 		t.Fatalf("leaves=%v err=%v, want the cut line skipped", leaves, err)
 	}
 }
 
 func TestPlayerLeavesInRoomLogTailWithoutLog(t *testing.T) {
-	leaves, err := playerLeavesInLogTail(filepath.Join(t.TempDir(), "missing.log"), "vanilla", tshockJoinAnnouncements{}, RoomLogTailMaxBytes)
+	leaves, err := playerLeavesInLogTail(filepath.Join(t.TempDir(), "missing.log"), "vanilla", tshockJoinAnnouncements{}, RoomLogTailMaxBytes, nil)
 	if err != nil || leaves != nil {
 		t.Fatalf("leaves=%v err=%v, want nothing for a missing log", leaves, err)
 	}
@@ -158,7 +158,7 @@ func TestPlayerLeavesInRoomLogTailNamesTShockPlayersLikeTheMonitor(t *testing.T)
 			roomID := 70 + index
 			writeRoomTShockConfig(t, roomID, testCase.tshock)
 			writeLog(t, roomID)
-			leaves, err := PlayerLeavesInRoomLogTail(roomID, "tshock")
+			leaves, err := PlayerLeavesInRoomLogTail(roomID, "tshock", nil)
 			if err != nil {
 				t.Fatalf("read tail: %v", err)
 			}

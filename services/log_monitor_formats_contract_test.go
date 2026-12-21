@@ -517,6 +517,21 @@ func TestTShockAddressLineIsOnlyTrustedRightAfterItsJoin(t *testing.T) {
 			},
 		},
 		{
+			// The attacker's own join line was Uncertain, so it is parked and
+			// no session is open, yet the attacker is online and can chat.
+			name:   "a player whose join is parked cannot type a silent join",
+			tshock: tshockAddress,
+			lines: []string{
+				"[STDOUT] 203.0.113.9:5000 is connecting...",
+				"[STDOUT] alice has joined.",
+				"[STDOUT] 198.51.100.7:4000 is connecting...",
+				"[STDOUT?] bob has joined. IP has joined.",
+				"[STDOUT] 198.51.100.7:4001 is connecting...",
+				"[STDOUT] bob has joined. IP: 198.51.100.7",
+			},
+			want: map[string]logMonitorPlayerRow{"alice": online("203.0.113.9")},
+		},
+		{
 			name:   "a group prefix in front of the typed sentence changes nothing",
 			tshock: tshockAddress,
 			lines: []string{
@@ -538,9 +553,11 @@ func TestTShockAddressLineIsOnlyTrustedRightAfterItsJoin(t *testing.T) {
 			},
 			want: map[string]logMonitorPlayerRow{"Bob": online("203.0.113.9")},
 		},
-		// F3: the plain join took a connection that had closed silently
-		// (Terraria 1.4.5 prints no close line); the address line fixes the
-		// player's address and keeps the own connection from the next player.
+		// F3: a connection that closed silently (Terraria 1.4.5 prints no
+		// close line) is still waiting, so the plain join cannot tell it from
+		// the player's own and gets no address. The address line gives the
+		// player's address and uses up the own connection; Carol's own
+		// connection waits next to the stale one, so she gets none either.
 		{
 			name:   "the address line corrects a join that took a stale connection",
 			tshock: tshockAddress,
@@ -549,6 +566,7 @@ func TestTShockAddressLineIsOnlyTrustedRightAfterItsJoin(t *testing.T) {
 				"[STDOUT] 203.0.113.5:5000 is connecting...",
 				"[STDOUT] Bob has joined.",
 				"[STDOUT] Bob has joined. IP: 203.0.113.5",
+				"[STDOUT] 203.0.113.6:6000 is connecting...",
 				"[STDOUT] Carol has joined.",
 			},
 			want: map[string]logMonitorPlayerRow{
@@ -734,6 +752,9 @@ func TestPendingConnectionIsDroppedWhenItClosesBeforeJoining(t *testing.T) {
 				"玩家乙": online("203.0.113.5"),
 			},
 		},
+		// The reused endpoint replaces the socket that closed silently, so
+		// two connections from different addresses wait for two joins: each
+		// join could own either, and neither gets a guessed address.
 		{
 			name:       "a reused endpoint replaces the socket that closed silently",
 			serverType: "tshock",
@@ -745,8 +766,8 @@ func TestPendingConnectionIsDroppedWhenItClosesBeforeJoining(t *testing.T) {
 				"[STDOUT] 玩家戊进入了游戏。",
 			},
 			want: map[string]logMonitorPlayerRow{
-				"玩家丁": online("203.0.113.7"),
-				"玩家戊": online("198.51.100.6"),
+				"玩家丁": online(""),
+				"玩家戊": online(""),
 			},
 		},
 		{

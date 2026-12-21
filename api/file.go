@@ -13,6 +13,7 @@ import (
 	"strings"
 	"terraria-panel/config"
 	"terraria-panel/models"
+	"terraria-panel/utils"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -112,6 +113,29 @@ func managedRoomMutationID(target string) (int, bool, error) {
 		}
 	}
 	return 0, false, nil
+}
+
+// isManagedRoomLogPath reports whether target is a room's console log,
+// logs/room-N.log under the data directory.
+func isManagedRoomLogPath(target string) bool {
+	base, err := filepath.Abs(filepath.Clean(config.DataDir))
+	if err != nil {
+		return false
+	}
+	absoluteTarget, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	relative, err := filepath.Rel(base, absoluteTarget)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(filepath.Clean(relative), string(filepath.Separator))
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "logs") {
+		return false
+	}
+	_, ok := parseManagedRoomArtifact(parts[1], ".log")
+	return ok
 }
 
 func parseManagedRoomArtifact(name string, suffix string) (int, bool) {
@@ -636,10 +660,18 @@ func ReadFile(c *gin.Context) {
 		respondFileMutationError(c, "读取文件失败", err)
 		return
 	}
+	text := string(content)
+	if isManagedRoomLogPath(fullPath) {
+		// A room log keeps the capture class markers; the file viewer shows
+		// every captured line as "[STDOUT] " / "[STDERR] " like the console.
+		// Downloading the file returns it unchanged, and WriteFile refuses to
+		// save the shown text back.
+		text = utils.DisplayRoomLogText(text)
+	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
 		"path":    relativePath,
-		"content": string(content),
+		"content": text,
 	}))
 }
 
@@ -656,6 +688,14 @@ func WriteFile(c *gin.Context) {
 	fullPath, err := resolveDataPath(req.Path)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("非法文件路径"))
+		return
+	}
+	if isManagedRoomLogPath(fullPath) {
+		// The file viewer shows a room log without its capture class
+		// markers (ReadFile), so saving it back would turn every Part and
+		// Uncertain line into a Whole one and shrink the file under the log
+		// monitor, which would then read it again from the start.
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("房间控制台日志为只读，不能在文件管理器中保存"))
 		return
 	}
 	roomIDs, err := managedRoomMutationIDs(fullPath)
