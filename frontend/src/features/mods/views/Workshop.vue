@@ -170,7 +170,7 @@
       <div class="text-center py-12">
         <AlertTriangle class="mx-auto h-12 w-12 text-amber-500 mb-4" />
         <h2 class="text-xl font-bold mb-2">{{ t('workshop.workshopUnavailable') }}</h2>
-        <p class="text-muted-foreground mb-6">{{ t('workshop.workshopUnavailableDesc') }}</p>
+        <p class="text-muted-foreground mb-6">{{ t(dependenciesOnlySetup ? 'workshop.workshopDepsOnlyDesc' : 'workshop.workshopUnavailableDesc') }}</p>
         <p v-if="installingSteamCMD" role="status" class="mb-4 text-sm text-muted-foreground">
           {{ setup?.stepName || t('install.preparing') }}
           <span v-if="setup?.total" class="ml-1 font-mono">{{ setup.step }}/{{ setup.total }}</span>
@@ -242,9 +242,7 @@
                   <Badge v-else-if="mod.mod_type === 'client'" class="bg-orange-500/10 text-orange-500 border-orange-500/20">{{ t('workshop.clientOnly') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'nosync'" variant="outline">{{ t('workshop.noSync') }}</Badge>
                   <Badge v-else variant="secondary">{{ t('workshop.unknown') }}</Badge>
-                  
-                  <Badge variant="outline" class="text-primary border-primary/20">{{ mod.tmodloader_version }}</Badge>
-                  
+
                   <Badge variant="outline" class="text-muted-foreground bg-muted/30">
                     <Eye class="w-3 h-3 mr-1 inline" /> {{ formatNumber(mod.views) }} {{ t('workshop.views') }}
                   </Badge>
@@ -340,8 +338,6 @@
                   <Badge v-else-if="mod.mod_type === 'client'" class="bg-orange-500/10 text-orange-500 border-orange-500/20 text-xs">{{ t('workshop.clientOnly') }}</Badge>
                   <Badge v-else-if="mod.mod_type === 'nosync'" variant="outline" class="text-xs">{{ t('workshop.noSync') }}</Badge>
                   <Badge v-else variant="secondary" class="text-xs">{{ t('workshop.unknown') }}</Badge>
-                  <Badge variant="outline" class="text-primary border-primary/20 text-xs">{{ mod.tmodloader_version }}</Badge>
-                  <Badge variant="outline" class="text-xs">{{ mod.version }}</Badge>
                   <span class="text-xs text-muted-foreground">
                     <span class="inline-flex items-center gap-1">
                       <ThumbsUp class="w-3 h-3" />

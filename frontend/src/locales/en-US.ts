@@ -892,6 +892,7 @@ export default {
     loadingFromSteamNote: '(Data from api.steampowered.com, subsequent requests use cache)',
     workshopUnavailable: 'Workshop Unavailable',
     workshopUnavailableDesc: 'tModLoader not detected or prerequisites not installed. Please complete server setup first.',
+    workshopDepsOnlyDesc: 'SteamCMD is installed; only the Linux 32-bit libraries it needs (lib32gcc-s1, lib32stdc++6) are missing. Install them to use the Workshop. SteamCMD is not downloaded again.',
     goToInstall: 'Go to Setup',
     installSteamCMD: 'Install SteamCMD',
     recheck: 'Recheck',

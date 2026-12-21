@@ -892,6 +892,7 @@ export default {
     loadingFromSteamNote: '（数据来自 api.steampowered.com，国内服务器访问较慢属正常现象，后续请求将使用缓存秒加载）',
     workshopUnavailable: '工作坊不可用',
     workshopUnavailableDesc: '未检测到 tModLoader 或前置环境未安装，请先完成服务端基础环境配置。',
+    workshopDepsOnlyDesc: 'SteamCMD 已安装，只缺少它需要的 Linux 32 位运行库（lib32gcc-s1、lib32stdc++6）。补装后即可使用创意工坊，不会重新下载 SteamCMD。',
     goToInstall: '前往环境配置',
     installSteamCMD: '安装 SteamCMD',
     recheck: '重新检查',

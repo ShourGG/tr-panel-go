@@ -674,6 +674,41 @@ func (h *CleanupLogHandlerImpl) CleanupOldLogs(roomID int, daysToKeep int) error
 	return nil
 }
 
+// ErrRoomNotRunning marks a broadcast or command a room refused because it is
+// not running (it is stopped, starting or in an error state). A task for all
+// rooms skips such a room instead of failing.
+var ErrRoomNotRunning = errors.New("room is not running")
+
+type roomNotRunningError struct {
+	roomID int
+	status string
+}
+
+func (e *roomNotRunningError) Error() string {
+	return fmt.Sprintf("room %d is not running (status: %s)", e.roomID, e.status)
+}
+
+func (e *roomNotRunningError) Unwrap() error {
+	return ErrRoomNotRunning
+}
+
+// ErrRoomNotFound marks a broadcast or command for a room that no longer
+// exists, e.g. one deleted after a task for all rooms listed it. Such a task
+// skips the room; an explicitly selected room still fails the run.
+var ErrRoomNotFound = errors.New("room not found")
+
+type roomNotFoundError struct {
+	roomID int
+}
+
+func (e *roomNotFoundError) Error() string {
+	return fmt.Sprintf("room %d not found", e.roomID)
+}
+
+func (e *roomNotFoundError) Unwrap() error {
+	return ErrRoomNotFound
+}
+
 type BroadcastHandlerImpl struct {
 	roomStorage storage.RoomStorage
 }
@@ -704,10 +739,10 @@ func (h *BroadcastHandlerImpl) SendBroadcast(roomID int, message string) error {
 		return fmt.Errorf("failed to get room info: %w", err)
 	}
 	if room == nil {
-		return fmt.Errorf("room %d not found", roomID)
+		return &roomNotFoundError{roomID: roomID}
 	}
 	if room.Status != "running" {
-		return fmt.Errorf("room %d is not running (status: %s)", roomID, room.Status)
+		return &roomNotRunningError{roomID: roomID, status: room.Status}
 	}
 	process, exists := utils.GetProcess(roomID)
 	if err := validateScheduledRoomProcessIdentity(room, process, exists); err != nil {
@@ -759,10 +794,10 @@ func (h *CustomCommandHandlerImpl) ExecuteCommand(roomID int, command string) er
 		return fmt.Errorf("failed to get room info: %w", err)
 	}
 	if room == nil {
-		return fmt.Errorf("room %d not found", roomID)
+		return &roomNotFoundError{roomID: roomID}
 	}
 	if room.Status != "running" {
-		return fmt.Errorf("room %d is not running (status: %s)", roomID, room.Status)
+		return &roomNotRunningError{roomID: roomID, status: room.Status}
 	}
 	process, exists := utils.GetProcess(roomID)
 	if err := validateScheduledRoomProcessIdentity(room, process, exists); err != nil {

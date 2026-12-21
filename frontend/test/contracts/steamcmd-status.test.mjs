@@ -245,3 +245,34 @@ test('the workshop page names the dependency-only setup like the install page', 
   assert.ok(setupButton, 'Workshop.vue has no SteamCMD setup button')
   assert.match(setupButton[1], /t\(dependenciesOnlySetup \? 'install\.installSteamcmdDeps' : 'install\.installSteamcmd'\)/)
 })
+
+// v1.5.6 QA: with only the 32-bit libraries missing, the blocked Workshop page
+// still said tModLoader or the prerequisites were not installed.
+test('the blocked workshop page explains a dependency-only setup in zh-CN and en-US', () => {
+  const view = readFileSync(new URL('../../src/features/mods/views/Workshop.vue', import.meta.url), 'utf8')
+  const blocked = view.slice(view.indexOf('<div v-if="workshopBlocked" class="surface-panel'))
+  const description = blocked.match(/<h2[^>]*>\{\{ t\('workshop\.workshopUnavailable'\) \}\}<\/h2>\s*<p[^>]*>\{\{ (.*?) \}\}<\/p>/)
+  assert.ok(description, 'Workshop.vue has no blocked description')
+  const shown = dependenciesOnly => runInNewContext(description[1], { dependenciesOnlySetup: dependenciesOnly, t: key => key })
+  assert.equal(shown(true), 'workshop.workshopDepsOnlyDesc')
+  assert.equal(shown(false), 'workshop.workshopUnavailableDesc')
+
+  const loadLocale = locale => {
+    const { outputText: localeOutput } = ts.transpileModule(
+      readFileSync(new URL(`../../src/locales/${locale}.ts`, import.meta.url), 'utf8'),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+    const exports = {}
+    runInNewContext(localeOutput, { exports })
+    return exports.default.workshop
+  }
+  const zh = loadLocale('zh-CN')
+  const en = loadLocale('en-US')
+  assert.match(zh.workshopDepsOnlyDesc, /SteamCMD 已安装/)
+  assert.match(zh.workshopDepsOnlyDesc, /32 位运行库/)
+  assert.match(zh.workshopDepsOnlyDesc, /不会重新下载 SteamCMD/)
+  assert.doesNotMatch(zh.workshopDepsOnlyDesc, /tModLoader/)
+  assert.match(en.workshopDepsOnlyDesc, /SteamCMD is installed/)
+  assert.match(en.workshopDepsOnlyDesc, /32-bit libraries/)
+  assert.match(en.workshopDepsOnlyDesc, /not downloaded again/)
+  assert.doesNotMatch(en.workshopDepsOnlyDesc, /tModLoader/)
+})

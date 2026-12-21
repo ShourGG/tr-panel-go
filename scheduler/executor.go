@@ -411,15 +411,22 @@ func (e *TaskExecutor) executeBroadcast(params map[string]interface{}) error {
 	if message == "" {
 		return fmt.Errorf("message is required for broadcast task")
 	}
-	roomIDs, err := e.resolveTaskRoomIDs("broadcast", params)
+	selection, err := e.selectTaskRooms("broadcast", params)
 	if err != nil {
 		return err
 	}
-	for _, roomID := range roomIDs {
+	roomIDs, err := e.selectedTaskRoomIDs("broadcast", selection)
+	if err != nil {
+		return err
+	}
+	if err := runRoomCommandTask("broadcast", selection.All, roomIDs, func(roomID int) error {
 		log.Printf("[Executor] Sending broadcast to room %d: %s", roomID, message)
 		if err := e.broadcastHandler.SendBroadcast(roomID, message); err != nil {
 			return fmt.Errorf("failed to send broadcast to room %d: %w", roomID, err)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	log.Println("[Executor] Broadcast task completed successfully")
 	return nil
@@ -439,18 +446,85 @@ func (e *TaskExecutor) executeCustomCommand(params map[string]interface{}) error
 	if command == "" {
 		return fmt.Errorf("command is required for custom command task")
 	}
-	roomIDs, err := e.resolveTaskRoomIDs("custom_command", params)
+	selection, err := e.selectTaskRooms("custom_command", params)
 	if err != nil {
 		return err
 	}
-	for _, roomID := range roomIDs {
+	roomIDs, err := e.selectedTaskRoomIDs("custom_command", selection)
+	if err != nil {
+		return err
+	}
+	if err := runRoomCommandTask("custom_command", selection.All, roomIDs, func(roomID int) error {
 		log.Printf("[Executor] Executing command on room %d: %s", roomID, command)
 		if err := e.customCommandHandler.ExecuteCommand(roomID, command); err != nil {
 			return fmt.Errorf("failed to execute command on room %d: %w", roomID, err)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	log.Println("[Executor] Custom command task completed successfully")
 	return nil
+}
+
+// runRoomCommandTask sends a broadcast or console command to each room. An
+// explicit selection stops at the first room that fails, so a selected room
+// that is not running, or was deleted after the selection was checked, fails
+// the run. "All rooms" means every room that can take it: a room that is not
+// running has no console and is skipped (like a running room's log in a log
+// cleanup), and so is a room deleted after the rooms were listed. A failure
+// of one running room does not keep the command from the rooms after it. The
+// run then fails with the failures of every room.
+func runRoomCommandTask(taskType string, allRooms bool, roomIDs []int, run func(roomID int) error) error {
+	var failures roomCommandErrors
+	notRunning, deleted := 0, 0
+	for _, roomID := range roomIDs {
+		err := run(roomID)
+		if err == nil {
+			continue
+		}
+		if !allRooms {
+			return err
+		}
+		switch {
+		case errors.Is(err, ErrRoomNotRunning):
+			log.Printf("[Executor] Skipping room %d for %s task: %v", roomID, taskType, err)
+			notRunning++
+			continue
+		case errors.Is(err, ErrRoomNotFound):
+			log.Printf("[Executor] Skipping room %d for %s task, deleted after the rooms were listed: %v", roomID, taskType, err)
+			deleted++
+			continue
+		}
+		log.Printf("[Executor] %s task: %v", taskType, err)
+		failures = append(failures, err)
+	}
+	if allRooms {
+		log.Printf("[Executor] %s task reached %d of %d rooms (%d not running, %d deleted, %d failed)",
+			taskType, len(roomIDs)-notRunning-deleted-len(failures), len(roomIDs), notRunning, deleted, len(failures))
+	}
+	if len(failures) == 1 {
+		return failures[0]
+	}
+	if len(failures) > 1 {
+		return failures
+	}
+	return nil
+}
+
+// roomCommandErrors are the failures of several rooms in one run.
+type roomCommandErrors []error
+
+func (errs roomCommandErrors) Error() string {
+	messages := make([]string, 0, len(errs))
+	for _, err := range errs {
+		messages = append(messages, err.Error())
+	}
+	return strings.Join(messages, "; ")
+}
+
+func (errs roomCommandErrors) Unwrap() []error {
+	return errs
 }
 
 // selectTaskRooms parses a run's room selection and, for explicit rooms,
@@ -485,6 +559,11 @@ func (e *TaskExecutor) resolveTaskRoomIDs(taskType string, params map[string]int
 	if err != nil {
 		return nil, err
 	}
+	return e.selectedTaskRoomIDs(taskType, selection)
+}
+
+// selectedTaskRoomIDs returns the rooms of a parsed selection.
+func (e *TaskExecutor) selectedTaskRoomIDs(taskType string, selection TaskRoomSelection) ([]int, error) {
 	if !selection.All {
 		return selection.RoomIDs, nil
 	}

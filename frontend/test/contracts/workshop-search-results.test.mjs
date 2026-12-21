@@ -218,7 +218,9 @@ test('Workshop template shows the stale marker with the cache time', () => {
 function sideBadge(listStart, mod) {
   const from = workshopTemplate.indexOf(listStart)
   assert.ok(from >= 0, `${listStart} not found`)
-  const block = workshopTemplate.slice(from, workshopTemplate.indexOf('mod.tmodloader_version', from))
+  const end = "{{ t('workshop.unknown') }}</Badge>"
+  assert.ok(workshopTemplate.indexOf(end, from) > from, `side badges of ${listStart} not found`)
+  const block = workshopTemplate.slice(from, workshopTemplate.indexOf(end, from) + end.length)
   const badges = [...block.matchAll(/<Badge\s+(v-if|v-else-if|v-else)(?:="([^"]*)")?([^>]*)>\{\{ t\('workshop\.(\w+)'\) \}\}<\/Badge>/g)]
   assert.ok(badges.length >= 5, `side badges of ${listStart} not found`)
   for (const [, directive, condition, attributes, label] of badges) {

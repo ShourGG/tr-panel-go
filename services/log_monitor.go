@@ -110,6 +110,18 @@ var (
 	// {0} is the remote endpoint, "203.0.113.9:5000" for TCP clients.
 	playerConnectionRegexp = regexp.MustCompile(`^(\S+?)\s*(is connecting|lost connection|正在连接|断开了连接)(?:\.\.\.|…+)?$`)
 	ipv4EndpointRegexp     = regexp.MustCompile(`^(\d{1,3}(?:\.\d{1,3}){3}):\d+$`)
+	// A socket the server disconnects itself (wrong version or password, name
+	// too long, banned, full, kicked) is announced with CLI.ClientWasBooted,
+	// "{0} was booted: {1}" / "{0}已被踢出：{1}", and Terraria 1.4.6 prints no
+	// ClientLostConnection line for it. {0} is the remote endpoint here too,
+	// also when the socket belongs to a player who has joined: kicking one
+	// prints the boot line and then the player's own leave line. {1} is the
+	// reason, free text that may hold quotes and colons, so the sentence is
+	// anchored at the start: the endpoint has no whitespace and, unlike a
+	// vanilla chat line, never starts with "<". Groups: the text in front of
+	// the reason, the endpoint.
+	playerBootRegexp        = regexp.MustCompile(`^(([^\s<>]+?)(?i: was booted)):(?:\s|$)`)
+	chinesePlayerBootRegexp = regexp.MustCompile(`^(([^\s<>]+?)已被踢出)：`)
 	// Terraria LegacyMultiplayer.19/20: "{0} has joined." / "{0} has left."
 	// (zh-Hans "{0}已加入。" / "{0}已离开。"). TShock replaces the join with
 	// its own "{0} has joined." ("{0}进入了游戏。"), with GeoIP enabled
@@ -421,6 +433,10 @@ const (
 	logMonitorEventNone logMonitorEventKind = iota
 	logMonitorEventConnecting
 	logMonitorEventDisconnected
+	// logMonitorEventBooted is a socket the server disconnected itself. It
+	// ends only a connection that has not joined; a joined player's leave
+	// line follows it.
+	logMonitorEventBooted
 	logMonitorEventJoin
 	logMonitorEventLeave
 )
@@ -443,6 +459,11 @@ type logMonitorEvent struct {
 	// text in front of the address; see applyTShockAddressLine.
 	addressLine bool
 	lineHead    string
+	// chatSpeaker is set for a TShock boot line that holds ": " (every
+	// English one, and a Chinese one whose reason holds it): the text in
+	// front of the first one, where a chat line has the speaker; see
+	// roomPlayerCouldHaveSpokenBoot.
+	chatSpeaker string
 }
 
 // joinName is the player a join line names, given what the room's TShock
@@ -474,8 +495,23 @@ func parseLogMonitorEvent(line, serverType string) logMonitorEvent {
 			return newTShockAddressLineEvent(matches[1], matches[2], matches[3])
 		}
 	}
+	boot, isBoot := parseLogMonitorBootLine(normalizedLine)
 	if logChatLineRegexp.MatchString(normalizedLine) {
-		return logMonitorEvent{}
+		// The English boot sentence holds ": " by format and any reason may
+		// hold it, so the chat rule is applied to the text in front of the
+		// reason, as for the TShock address line above: TShock chat keeps
+		// "Name: " in front of a quoted boot sentence. Only a TShock player
+		// whose own name holds the endpoint and the sentence can still type
+		// such a line.
+		if !isBoot {
+			return logMonitorEvent{}
+		}
+		if tshock {
+			// The line does not start with "<", so the match is the first
+			// ": " and what precedes it is where TShock chat names its speaker.
+			boot.chatSpeaker = normalizedLine[:logChatLineRegexp.FindStringIndex(normalizedLine)[0]]
+		}
+		return boot
 	}
 
 	if matches := playerConnectionRegexp.FindStringSubmatch(normalizedLine); matches != nil {
@@ -522,7 +558,26 @@ func parseLogMonitorEvent(line, serverType string) logMonitorEvent {
 	if matches := chinesePlayerLeaveRegexp.FindStringSubmatch(normalizedLine); matches != nil {
 		return newLogMonitorPlayerEvent(logMonitorEventLeave, matches[1], "", false)
 	}
+	// A line that ends with a join or leave sentence stays that event, as
+	// before boot lines were read: a player's name may hold "已被踢出：",
+	// while no reason the server gives ends with such a sentence.
+	if isBoot {
+		return boot
+	}
 	return logMonitorEvent{}
+}
+
+// parseLogMonitorBootLine recognizes CLI.ClientWasBooted. The text in front
+// of the reason must not look like chat: "x: was booted: y" is TShock chat.
+func parseLogMonitorBootLine(normalizedLine string) (logMonitorEvent, bool) {
+	matches := playerBootRegexp.FindStringSubmatch(normalizedLine)
+	if matches == nil {
+		matches = chinesePlayerBootRegexp.FindStringSubmatch(normalizedLine)
+	}
+	if matches == nil || logChatLineRegexp.MatchString(matches[1]) {
+		return logMonitorEvent{}, false
+	}
+	return logMonitorEvent{kind: logMonitorEventBooted, endpoint: matches[2]}, true
 }
 
 // tshockEnglishNameWithoutCountry returns the name in front of a trailing
@@ -601,6 +656,17 @@ func (m *LogMonitor) parseRoomLineAt(line string, roomID int, serverType string,
 	case logMonitorEventConnecting:
 		m.enqueuePendingConnection(roomID, event.endpoint, event.ipAddress, arrivedAt)
 	case logMonitorEventDisconnected:
+		m.dropPendingConnection(roomID, arrivedAt, func(pending pendingPlayerConnection) bool {
+			return pending.endpoint == event.endpoint
+		})
+	case logMonitorEventBooted:
+		// The boot of a joined player's socket matches no pending connection
+		// unless that join took another one; either way the socket is gone.
+		// The player's session ends with the leave line the server prints
+		// next, so a boot line never ends a session itself.
+		if event.chatSpeaker != "" && m.roomPlayerCouldHaveSpokenBoot(roomID, event.endpoint, event.chatSpeaker) {
+			return
+		}
 		m.dropPendingConnection(roomID, arrivedAt, func(pending pendingPlayerConnection) bool {
 			return pending.endpoint == event.endpoint
 		})
@@ -734,6 +800,31 @@ func (m *LogMonitor) roomPlayerIsOnline(roomID int, playerName string) bool {
 // own join line was recorded, so their name is known. It answers true when
 // that cannot be checked.
 func (m *LogMonitor) roomPlayerCouldHaveTyped(roomID int, lineHead string) bool {
+	return m.roomOnlinePlayerNameMatches(roomID, func(name string) bool {
+		return strings.Contains(lineHead, name)
+	})
+}
+
+// roomPlayerCouldHaveSpokenBoot reports whether a TShock chat line could
+// look like the boot of endpoint whose reason holds ": ". The endpoint has
+// no whitespace and the chat text follows ": ", so the endpoint and the boot
+// sentence of such a chat line are in front of it, in the speaker's prefix,
+// name and suffix, with the endpoint at the start: only a player whose own
+// name holds both can type it. A name that holds only the sentence, such as
+// "was booted" or "0 was booted", cannot name an endpoint that is waiting to
+// join, and must not keep real boots from being read. It answers true when
+// that cannot be checked.
+func (m *LogMonitor) roomPlayerCouldHaveSpokenBoot(roomID int, endpoint, speaker string) bool {
+	return m.roomOnlinePlayerNameMatches(roomID, func(name string) bool {
+		holdsSentence := strings.Contains(name, "已被踢出") || strings.Contains(strings.ToLower(name), "was booted")
+		return holdsSentence && strings.Contains(name, endpoint) && strings.Contains(speaker, name)
+	})
+}
+
+// roomOnlinePlayerNameMatches reports whether a player with an open session
+// in the room has a name that matches. It answers true when that cannot be
+// checked.
+func (m *LogMonitor) roomOnlinePlayerNameMatches(roomID int, matches func(name string) bool) bool {
 	rows, err := m.db.Query(`
 		SELECT DISTINCT p.name FROM player_sessions s
 		JOIN players p ON p.id = s.player_id
@@ -750,7 +841,7 @@ func (m *LogMonitor) roomPlayerCouldHaveTyped(roomID int, lineHead string) bool 
 			log.Printf("Failed to read online player: %v", err)
 			return true
 		}
-		if name != "" && strings.Contains(lineHead, name) {
+		if name != "" && matches(name) {
 			return true
 		}
 	}
