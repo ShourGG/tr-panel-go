@@ -66,6 +66,21 @@ ROLLBACK_CHANNEL_STATE=0
 CHANNEL_FILE_WAS_PRESENT=0
 DOWNLOAD_TIMEOUT=180
 DOWNLOAD_RETRIES=3
+# SHA256SUMS 先直连 GitHub 获取（见 fetch_release_checksum）：文件很小，用较短的时限，GitHub 不通时尽快改用镜像。
+GITHUB_DIRECT_DOWNLOAD="https://github.com"
+CHECKSUM_DIRECT_TIMEOUT=15
+CHECKSUM_DIRECT_RETRIES=1
+# 菜单 [6] 先直连 raw.githubusercontent.com 获取 tr.sh（见 install_script_update），同样用较短的时限。
+GITHUB_DIRECT_RAW="https://raw.githubusercontent.com"
+SCRIPT_DIRECT_TIMEOUT=30
+SCRIPT_DIRECT_RETRIES=1
+# get_latest_version 查询版本时实际应答的镜像索引；--version 指定版本时为空（没有查询）。
+RELEASE_LOOKUP_MIRROR_IDX=""
+RELEASE_CHECKSUM=""
+RELEASE_CHECKSUM_SOURCE=""
+# download_release_binary 期间各下载源交付的二进制：RELEASE_BINARY_DELIVERED[镜像索引] 是其 SHA-256，
+# 下载失败时为 "-"。换用下一份 SHA256SUMS 时据此跳过已知不一致或下载失败的源，不再重复下载。
+RELEASE_BINARY_DELIVERED=()
 # 代理可能先返回 Content-Length 后长时间不发送正文；低速保护让脚本及时切换下一个源。
 DOWNLOAD_SPEED_LIMIT=1
 DOWNLOAD_SPEED_TIME=20
@@ -79,8 +94,25 @@ validate_mirror_index() {
 }
 
 get_mirror_api()      { echo "${MIRRORS[$MIRROR_IDX]}" | cut -d'|' -f2; }
-get_mirror_download() { echo "${MIRRORS[$MIRROR_IDX]}" | cut -d'|' -f3; }
 get_mirror_raw()      { echo "${MIRRORS[$MIRROR_IDX]}" | cut -d'|' -f4; }
+
+# mirror_field IDX FIELD：镜像 IDX 的第 FIELD 列（1 名称、2 API 前缀、3 下载前缀、4 Raw 前缀）。
+mirror_field() { echo "${MIRRORS[$1]}" | cut -d'|' -f"$2"; }
+
+# url_host URL：URL 的主机名（小写，不含端口）。
+url_host() {
+    printf '%s\n' "$1" | sed -E 's~^[A-Za-z][A-Za-z0-9+.-]*://([^/?#@]*@)?(\[[^]]*\]|[^/?#:]*).*~\2~' | tr '[:upper:]' '[:lower:]'
+}
+
+# 镜像 IDX 的下载前缀就是 GitHub 本身（GitHub 官方直连）时返回 0。
+mirror_is_github() {
+    [ "$(mirror_field "$1" 3)" = "$GITHUB_DIRECT_DOWNLOAD" ]
+}
+
+# 镜像 IDX 的 Raw 前缀就是 raw.githubusercontent.com 本身时返回 0。
+mirror_raw_is_github() {
+    [ "$(mirror_field "$1" 4)" = "$GITHUB_DIRECT_RAW" ]
+}
 
 version_is_prerelease() {
     case "${1:-}" in
@@ -175,7 +207,7 @@ select_update_channel() {
     save_update_channel
     echo -e "${GREEN}更新通道已切换为: ${UPDATE_CHANNEL}${NC}"
     if [ "$UPDATE_CHANNEL" = "dev" ]; then
-        echo -e "${YELLOW}当前机器将只跟踪开发预发布版本${NC}"
+        echo -e "${YELLOW}当前机器将跟踪开发预发布与正式版本中的最新版本${NC}"
     else
         echo -e "${YELLOW}当前机器将只跟踪正式稳定版本${NC}"
     fi
@@ -219,60 +251,128 @@ mirror_attempt_order() {
     done
 }
 
+# 版本顺序（select_release_tag_awk 与 release_version_gt 共用，与 python3 分支一致）：parse_tag 把
+# vX.Y.Z[-标签[.N]] 拆成 (X, Y, Z, 是否正式版, 标签, N)，is_newer 依次比较：正式版高于同号预发布，
+# 预发布先比标签名，再按 .N 的数字比较（dev.10 > dev.9）。不符合该格式的 tag 由 parse_tag 返回 0。
+RELEASE_VERSION_AWK='
+function parse_tag(tag, v,    dash, base, pre, dot, parts) {
+    if (tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9]+)?)?$/) return 0
+    dash = index(tag, "-")
+    if (dash) {
+        base = substr(tag, 2, dash - 2)
+        pre = substr(tag, dash + 1)
+    } else {
+        base = substr(tag, 2)
+        pre = ""
+    }
+    split(base, parts, "[.]")
+    v[1] = parts[1] + 0; v[2] = parts[2] + 0; v[3] = parts[3] + 0
+    if (pre == "") {
+        v[4] = 1; v[5] = ""; v[6] = -1
+    } else {
+        v[4] = 0
+        dot = index(pre, ".")
+        if (dot) {
+            v[5] = substr(pre, 1, dot - 1); v[6] = substr(pre, dot + 1) + 0
+        } else {
+            v[5] = pre; v[6] = -1
+        }
+    }
+    return 1
+}
+function is_newer(a, b,    i) {
+    for (i = 1; i <= 4; i++) if (a[i] != b[i]) return (a[i] > b[i])
+    if (a[5] != b[5]) return (a[5] > b[5])
+    return (a[6] > b[6])
+}
+'
+
+# 从 Releases API 返回的 JSON（标准输入）中选出通道对应的 release tag，打印到标准输出。
+# dev：/releases 列表里所有非草稿版本（预发布与正式版）中语义版本最高者，
+#      例如 v1.5.6 > v1.5.6-dev.3 > v1.5.3-dev.3，dev.N 按数字比较；
+# stable：/releases/latest 返回的单个非草稿、非预发布版本。
+# 优先用 python3 解析；没有 python3 或它无法运行时退回 awk。
+select_release_tag() {
+    local channel="$1"
+    local response
+    response=$(cat)
+    if command -v python3 >/dev/null 2>&1 &&
+        printf '%s' "$response" | select_release_tag_python "$channel"; then
+        return 0
+    fi
+    printf '%s\n' "$response" | select_release_tag_awk "$channel"
+}
+
+select_release_tag_python() {
+    python3 -c '
+import json, re, sys
+channel = sys.argv[1]
+data = json.load(sys.stdin.buffer)
+if channel != "dev":
+    if isinstance(data, dict) and not data.get("draft") and not data.get("prerelease"):
+        print(data.get("tag_name", ""))
+    sys.exit(0)
+pattern = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+)(?:\.([0-9]+))?)?")
+best = None
+for item in data if isinstance(data, list) else []:
+    if not isinstance(item, dict) or item.get("draft"):
+        continue
+    tag = item.get("tag_name")
+    match = pattern.fullmatch(tag) if isinstance(tag, str) else None
+    if not match:
+        continue
+    major, minor, patch, label, number = match.groups()
+    # 正式版高于同版本号的预发布；预发布先比标签名，再按 .N 的数字比较。
+    key = (int(major), int(minor), int(patch), label is None, label or "", -1 if number is None else int(number))
+    if best is None or key > best[0]:
+        best = (key, tag)
+if best:
+    print(best[1])
+' "$1" 2>/dev/null
+}
+
+select_release_tag_awk() {
+    local channel="$1"
+    local response
+    response=$(cat)
+    if [ "$channel" != "dev" ]; then
+        [[ "$response" =~ ^[[:space:]]*\{ ]] || return 1
+        if printf '%s\n' "$response" | grep -qE '"(draft|prerelease)"[[:space:]]*:[[:space:]]*true'; then
+            return 1
+        fi
+        printf '%s\n' "$response" |
+            grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' |
+            head -n 1 | cut -d'"' -f4
+        return 0
+    fi
+    # GitHub 每条 Release 内依次出现 tag_name、draft、prerelease；先按这些键断行（键也可能紧跟在 { 之后），
+    # 再在每条 Release 的 prerelease 处比较版本，与 python3 分支的排序规则一致。
+    printf '%s\n' "$response" |
+        sed -E 's/([,{])[[:space:]]*("(tag_name|draft|prerelease)"[[:space:]]*:)/\1\n\2/g' |
+        awk "$RELEASE_VERSION_AWK"'
+        /"tag_name"[[:space:]]*:/ {split($0, fields, "\""); tag = fields[4]}
+        /"draft"[[:space:]]*:[[:space:]]*true/ {draft = 1}
+        /"prerelease"[[:space:]]*:/ {
+            if (tag != "" && !draft && parse_tag(tag, candidate) && (best == "" || is_newer(candidate, top))) {
+                best = tag
+                for (i = 1; i <= 6; i++) top[i] = candidate[i]
+            }
+            tag = ""; draft = 0
+        }
+        END {if (best != "") print best}
+    '
+}
+
 query_release_tag() {
     local api_base="$1"
+    local endpoint="releases/latest"
     local response
     if [ "$UPDATE_CHANNEL" = "dev" ]; then
-        response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
-            "${api_base}/repos/ShourGG/tr-panel-go/releases?per_page=20" 2>/dev/null) || return 1
-        if command -v python3 >/dev/null 2>&1; then
-            printf '%s' "$response" | python3 -c '
-import json, re, sys
-data = json.load(sys.stdin)
-def key(item):
-    tag = item.get("tag_name", "")
-    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-[^.]+\.(\d+))?", tag)
-    if not match:
-        return (-1, -1, -1, -1, item.get("published_at", ""))
-    return tuple(int(part or 0) for part in match.groups()) + (item.get("published_at", ""),)
-items = [item for item in data if not item.get("draft") and item.get("prerelease")]
-items.sort(key=key, reverse=True)
-print(items[0].get("tag_name", "") if items else "")
-' 2>/dev/null
-        else
-            # GitHub 默认以每条 Release 的发布顺序返回，按对象边界读取首个预发布。
-            printf '%s\n' "$response" |
-                sed -E 's/,[[:space:]]*("(tag_name|draft|prerelease)"[[:space:]]*:)/,\n\1/g' |
-                awk '
-                /"tag_name"[[:space:]]*:/ {split($0, fields, "\""); tag = fields[4]}
-                /"draft"[[:space:]]*:[[:space:]]*true/ {draft = 1}
-                /"prerelease"[[:space:]]*:[[:space:]]*true/ {
-                    if (tag != "" && !draft) {print tag; exit}
-                }
-                /"prerelease"[[:space:]]*:/ {tag = ""; draft = 0}
-            '
-        fi
-    else
-        response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
-            "${api_base}/repos/ShourGG/tr-panel-go/releases/latest" 2>/dev/null) || return 1
-        if command -v python3 >/dev/null 2>&1; then
-            printf '%s' "$response" |
-                python3 -c '
-import json, sys
-release = json.load(sys.stdin)
-if not release.get("draft") and not release.get("prerelease"):
-    print(release.get("tag_name", ""))
-' 2>/dev/null
-        else
-            [[ "$response" =~ ^[[:space:]]*\{ ]] || return 1
-            if printf '%s\n' "$response" | grep -qE '"(draft|prerelease)"[[:space:]]*:[[:space:]]*true'; then
-                return 1
-            fi
-            printf '%s\n' "$response" |
-                grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' |
-                head -n 1 | cut -d'"' -f4
-        fi
+        endpoint="releases?per_page=20"
     fi
+    response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+        "${api_base}/repos/ShourGG/tr-panel-go/${endpoint}" 2>/dev/null) || return 1
+    printf '%s' "$response" | select_release_tag "$UPDATE_CHANNEL"
 }
 
 get_latest_version() {
@@ -280,6 +380,7 @@ get_latest_version() {
     local idx
     local candidate
     VERSION=""
+    RELEASE_LOOKUP_MIRROR_IDX=""
     load_update_channel
 
     if [ -n "$VERSION_OVERRIDE" ]; then
@@ -294,13 +395,13 @@ get_latest_version() {
     while IFS= read -r idx; do
         MIRROR_IDX="$idx"
         if candidate=$(query_release_tag "$(get_mirror_api)") && validate_version_tag "$candidate"; then
+            # stable 只接受正式版；dev 接受预发布与正式版中较新的那个。
             if [ "$UPDATE_CHANNEL" = "stable" ] && version_is_prerelease "$candidate"; then
                 continue
             fi
-            if [ "$UPDATE_CHANNEL" = "dev" ] && ! version_is_prerelease "$candidate"; then
-                continue
-            fi
             VERSION="$candidate"
+            # 镜像可以宣布任意版本号：记下是谁应答的，fetch_release_checksum 不会再向它要校验值。
+            RELEASE_LOOKUP_MIRROR_IDX="$idx"
             return 0
         fi
     done < <(mirror_attempt_order "$original_idx")
@@ -311,18 +412,17 @@ get_latest_version() {
 
 print_missing_channel_release_error() {
     if [ "$UPDATE_CHANNEL" = "dev" ]; then
-        echo -e "${RED}错误: 当前 dev 通道没有可用的开发预发布版本${NC}"
-        echo -e "${YELLOW}请先发布一个 prerelease，例如 v1.3.18-dev.1${NC}"
-        echo -e "${YELLOW}或者先切回 stable 通道再更新面板${NC}"
+        echo -e "${RED}错误: 无法获取 dev 通道的版本（开发预发布或正式版），请检查网络连接或切换镜像 [选项 12]${NC}"
     else
         echo -e "${RED}错误: 无法获取 stable 通道的正式版本，请检查网络连接或切换镜像 [选项 12]${NC}"
     fi
 }
 
-# 构建下载 URL
+# 构建下载 URL：get_release_download_url VERSION FILENAME [IDX]，IDX 是镜像索引（默认当前镜像 MIRROR_IDX）。
 get_release_download_url() {
     local version="$1"
     local filename="$2"
+    local idx="${3:-$MIRROR_IDX}"
     if ! validate_version_tag "$version"; then
         echo -e "${RED}错误: 拒绝使用非法 release tag${NC}" >&2
         return 1
@@ -334,8 +434,11 @@ get_release_download_url() {
             return 1
             ;;
     esac
-    local dl_base=$(get_mirror_download)
-    echo "${dl_base}/ShourGG/tr-panel-go/releases/download/${version}/${filename}"
+    if ! validate_mirror_index "$idx"; then
+        echo -e "${RED}错误: 无效的镜像索引${NC}" >&2
+        return 1
+    fi
+    echo "$(mirror_field "$idx" 3)/ShourGG/tr-panel-go/releases/download/${version}/${filename}"
 }
 
 # 构建 raw 文件 URL
@@ -346,19 +449,31 @@ get_raw_url() {
 }
 
 # 下载文件时统一设置超时和重试，避免网络异常让一键安装永久卡住。
+# download_file URL OUTPUT [MAX_TIME [RETRIES]]：MAX_TIME 是每次传输的时限（秒，默认 DOWNLOAD_TIMEOUT），
+# RETRIES 是重试次数（默认 DOWNLOAD_RETRIES）。
 download_file() {
     local url="$1"
     local output="$2"
+    local max_time="${3:-$DOWNLOAD_TIMEOUT}"
+    local retries="${4:-$DOWNLOAD_RETRIES}"
+    local connect_timeout=10
+    local read_timeout="$DOWNLOAD_SPEED_TIME"
+    local wget_timeout=30
+    [ "$max_time" -lt "$connect_timeout" ] && connect_timeout="$max_time"
+    [ "$max_time" -lt "$read_timeout" ] && read_timeout="$max_time"
+    [ "$max_time" -lt "$wget_timeout" ] && wget_timeout="$max_time"
     rm -f "$output"
 
     if command -v curl >/dev/null 2>&1; then
-        curl -fL --retry "$DOWNLOAD_RETRIES" --retry-delay 2 --retry-all-errors \
-            --connect-timeout 10 --max-time "$DOWNLOAD_TIMEOUT" \
+        curl -fL --retry "$retries" --retry-delay 2 --retry-all-errors \
+            --connect-timeout "$connect_timeout" --max-time "$max_time" \
             --speed-limit "$DOWNLOAD_SPEED_LIMIT" --speed-time "$DOWNLOAD_SPEED_TIME" \
             -o "$output" "$url" || return 1
     elif command -v wget >/dev/null 2>&1; then
-        wget --tries="$DOWNLOAD_RETRIES" --timeout=30 --dns-timeout=10 \
-            --connect-timeout=10 --read-timeout="$DOWNLOAD_SPEED_TIME" -O "$output" "$url" || return 1
+        # wget 的 --tries=0 表示无限重试。
+        [ "$retries" -ge 1 ] || retries=1
+        wget --tries="$retries" --timeout="$wget_timeout" --dns-timeout="$connect_timeout" \
+            --connect-timeout="$connect_timeout" --read-timeout="$read_timeout" -O "$output" "$url" || return 1
     else
         echo -e "${RED}错误: 需要安装 wget 或 curl${NC}"
         return 1
@@ -367,48 +482,181 @@ download_file() {
     [ -s "$output" ]
 }
 
-# 当前镜像失败时自动尝试其它已配置镜像，并校验 release 资产。
+# release_checksum_from_file FILE：打印 SHA256SUMS 中 terraria-panel 的 SHA-256（小写）；
+# 没有有效条目（例如镜像返回的错误页）时返回 1。兼容 v1.5.4 及以前发布的 CRLF 换行。
+release_checksum_from_file() {
+    local expected
+    expected=$(awk '{sub(/\r$/, "", $2); if ($2 == "terraria-panel") {print $1; exit}}' "$1" 2>/dev/null)
+    [[ "$expected" =~ ^[0-9A-Fa-f]{64}$ ]] || return 1
+    printf '%s\n' "${expected,,}"
+}
+
+# fetch_release_checksum SOURCE VERSION FILE：从 SOURCE 下载 release 的 SHA256SUMS 到 FILE。SOURCE 为 github 时
+# 直连 github.com（不经镜像，时限 CHECKSUM_DIRECT_TIMEOUT 秒），否则是镜像索引。成功时把 terraria-panel 的
+# SHA-256 放进 RELEASE_CHECKSUM、来源放进 RELEASE_CHECKSUM_SOURCE（github 或镜像名称）并删除 FILE；
+# 下载失败或没有有效条目（例如镜像返回的错误页）时返回 1。
+fetch_release_checksum() {
+    local source="$1"
+    local version="$2"
+    local checksum_file="$3"
+    local url
+    local max_time=""
+    local retries=""
+
+    RELEASE_CHECKSUM=""
+    RELEASE_CHECKSUM_SOURCE=""
+    if [ "$source" = github ]; then
+        validate_version_tag "$version" || return 1
+        url="${GITHUB_DIRECT_DOWNLOAD}/ShourGG/tr-panel-go/releases/download/${version}/SHA256SUMS"
+        max_time="$CHECKSUM_DIRECT_TIMEOUT"
+        retries="$CHECKSUM_DIRECT_RETRIES"
+        echo -e "${BLUE}校验文件（GitHub 直连）: ${url}${NC}"
+    else
+        url=$(get_release_download_url "$version" "SHA256SUMS" "$source") || return 1
+        echo -e "${BLUE}校验文件: ${url}${NC}"
+    fi
+    if download_file "${url}?nocache=$(date +%s%N)" "$checksum_file" "$max_time" "$retries" &&
+        RELEASE_CHECKSUM=$(release_checksum_from_file "$checksum_file"); then
+        rm -f "$checksum_file"
+        if [ "$source" = github ]; then
+            RELEASE_CHECKSUM_SOURCE="github"
+        else
+            RELEASE_CHECKSUM_SOURCE=$(mirror_field "$source" 1)
+        fi
+        return 0
+    fi
+    rm -f "$checksum_file"
+    RELEASE_CHECKSUM=""
+    return 1
+}
+
+# try_release_binary_sources VERSION OUTPUT ORIGINAL_IDX：按 mirror_attempt_order ORIGINAL_IDX 依次从各下载源
+# 下载二进制到 OUTPUT，直到有一个与 RELEASE_CHECKSUM 一致，MIRROR_IDX 随后留在该源。每个源交付了什么记在
+# RELEASE_BINARY_DELIVERED 中，换用下一份 SHA256SUMS 时，已知交付了其他文件或下载失败的源不再重复下载。
+# 没有一致的二进制时返回 1，不留下 OUTPUT。
+try_release_binary_sources() {
+    local version="$1"
+    local output="$2"
+    local original_idx="$3"
+    local idx
+    local delivered
+    local binary_url
+    local actual
+    local -a order
+
+    mapfile -t order < <(mirror_attempt_order "$original_idx")
+    for idx in "${order[@]}"; do
+        delivered="${RELEASE_BINARY_DELIVERED[$idx]:-}"
+        if [ "$delivered" = "-" ]; then
+            echo -e "${YELLOW}跳过 $(mirror_field "$idx" 1)：此前已无法从它下载二进制${NC}"
+            continue
+        fi
+        if [ -n "$delivered" ] && [ "$delivered" != "$RELEASE_CHECKSUM" ]; then
+            echo -e "${YELLOW}跳过 $(mirror_field "$idx" 1)：它提供的二进制（SHA-256 ${delivered}）与这份 SHA256SUMS 不一致${NC}"
+            continue
+        fi
+        binary_url=$(get_release_download_url "$version" "terraria-panel" "$idx") || return 1
+        echo -e "${BLUE}下载地址: ${binary_url}${NC}"
+        if download_file "${binary_url}?nocache=$(date +%s%N)" "$output"; then
+            actual=$(sha256sum "$output" | awk '{print $1}')
+            RELEASE_BINARY_DELIVERED[$idx]="$actual"
+            if [ "$RELEASE_CHECKSUM" = "$actual" ]; then
+                MIRROR_IDX="$idx"
+                echo -e "${GREEN}SHA-256 校验通过: ${actual}${NC}"
+                return 0
+            fi
+            echo -e "${YELLOW}SHA-256 不一致（SHA256SUMS: ${RELEASE_CHECKSUM}，下载文件: ${actual}）${NC}"
+        else
+            RELEASE_BINARY_DELIVERED[$idx]="-"
+        fi
+        echo -e "${YELLOW}当前源的下载或校验失败，尝试下一个下载源...${NC}"
+        rm -f "$output"
+    done
+    return 1
+}
+
+# 下载并校验 release 二进制，信任规则与面板内升级（api/system.go 的 installVerifiedPanelRelease）相同。
+# 版本号可能来自镜像（get_latest_version 依次查询各镜像的 API），而镜像可以宣布任意版本，所以：
+# 1. SHA256SUMS 先直连 GitHub 获取（fetch_release_checksum github）。GitHub 提供的 SHA256SUMS 是最终依据：
+#    没有下载源的二进制与它一致就拒绝安装。
+# 2. GitHub 不可用时才按 mirror_attempt_order 取自镜像，跳过应答版本查询的镜像（RELEASE_LOOKUP_MIRROR_IDX）
+#    以及与它同一主机的镜像：宣布版本的镜像不能再为它的二进制提供校验值。某个镜像的 SHA256SUMS 没有任何下载源的
+#    二进制与之一致时（错误或伪造的副本），改用下一个镜像的 SHA256SUMS 再核对，单个镜像挡不住安装。
+# 3. 二进制可以来自任何下载源（当前镜像优先，失败时依次尝试其他镜像），但必须与所用的 SHA256SUMS 一致。
+# SHA256SUMS 只能取自镜像时，校验只能确认下载完整，不能确认来自 GitHub 官方发布，输出中会注明。
 download_release_binary() {
     local version="$1"
     local output="$2"
     local original_idx="$MIRROR_IDX"
-    local idx
-    local binary_url
-    local checksum_url
     local checksum_file="$output.sha256"
-    local expected
-    local actual
+    local lookup_host=""
+    local tried_checksums=" "
+    local found_checksum=0
+    local idx
+    local -a order
 
     if ! command -v sha256sum >/dev/null 2>&1; then
         echo -e "${RED}错误: 缺少 sha256sum，拒绝安装未校验的二进制${NC}"
         return 1
     fi
+    if ! validate_version_tag "$version"; then
+        echo -e "${RED}错误: 拒绝使用非法 release tag${NC}" >&2
+        return 1
+    fi
 
-    while IFS= read -r idx; do
-        MIRROR_IDX="$idx"
-        binary_url=$(get_release_download_url "$version" "terraria-panel") || break
-        checksum_url=$(get_release_download_url "$version" "SHA256SUMS") || break
-        if download_file "${checksum_url}?nocache=$(date +%s%N)" "$checksum_file"; then
-            expected=$(awk '{sub(/\r$/, "", $2); if ($2 == "terraria-panel") {print $1; exit}}' "$checksum_file")
-            if [[ "$expected" =~ ^[0-9A-Fa-f]{64}$ ]]; then
-                echo -e "${BLUE}下载地址: ${binary_url}${NC}"
-                if download_file "${binary_url}?nocache=$(date +%s%N)" "$output"; then
-                    actual=$(sha256sum "$output" | awk '{print $1}')
-                    if [ "${expected,,}" = "$actual" ]; then
-                        echo -e "${GREEN}SHA-256 校验通过: ${actual}${NC}"
-                        rm -f "$checksum_file"
-                        return 0
-                    fi
-                fi
-            fi
+    rm -f "$output" "$checksum_file"
+    RELEASE_BINARY_DELIVERED=()
+
+    if fetch_release_checksum github "$version" "$checksum_file"; then
+        if try_release_binary_sources "$version" "$output" "$original_idx"; then
+            echo -e "${GREEN}校验所用的 SHA256SUMS 直接来自 GitHub${NC}"
+            return 0
         fi
-        echo -e "${YELLOW}当前源的下载或校验失败，尝试下一个下载源...${NC}"
-        rm -f "$output" "$checksum_file"
-    done < <(mirror_attempt_order "$original_idx")
+        MIRROR_IDX="$original_idx"
+        rm -f "$output"
+        echo -e "${RED}错误: 所有下载源均无法通过 TR Panel ${version} 下载校验${NC}"
+        return 1
+    fi
+    echo -e "${YELLOW}无法直接从 GitHub 获取 SHA256SUMS，改用镜像...${NC}"
+
+    if [ -n "$RELEASE_LOOKUP_MIRROR_IDX" ] && validate_mirror_index "$RELEASE_LOOKUP_MIRROR_IDX"; then
+        lookup_host=$(url_host "$(mirror_field "$RELEASE_LOOKUP_MIRROR_IDX" 2)")
+    fi
+    mapfile -t order < <(mirror_attempt_order "$original_idx")
+    for idx in "${order[@]}"; do
+        # GitHub 直连已经试过。
+        if mirror_is_github "$idx"; then
+            continue
+        fi
+        if [ "$idx" = "$RELEASE_LOOKUP_MIRROR_IDX" ] ||
+            { [ -n "$lookup_host" ] && [ "$(url_host "$(mirror_field "$idx" 3)")" = "$lookup_host" ]; }; then
+            echo -e "${YELLOW}跳过 $(mirror_field "$idx" 1)：版本信息由它提供，不再由它提供校验值${NC}"
+            continue
+        fi
+        fetch_release_checksum "$idx" "$version" "$checksum_file" || continue
+        found_checksum=1
+        case "$tried_checksums" in
+            *" $RELEASE_CHECKSUM "*)
+                echo -e "${YELLOW}镜像 ${RELEASE_CHECKSUM_SOURCE} 的 SHA256SUMS 与已核对过的一份相同，不再重复核对${NC}"
+                continue
+                ;;
+        esac
+        tried_checksums+="$RELEASE_CHECKSUM "
+        if try_release_binary_sources "$version" "$output" "$original_idx"; then
+            echo -e "${YELLOW}注意: 无法直接从 GitHub 获取 SHA256SUMS，校验所用的是镜像 ${RELEASE_CHECKSUM_SOURCE} 提供的副本：只能确认下载完整，不能确认文件来自 GitHub 官方发布${NC}"
+            return 0
+        fi
+        echo -e "${YELLOW}没有下载源的二进制与镜像 ${RELEASE_CHECKSUM_SOURCE} 提供的 SHA256SUMS 一致（可能是该镜像的错误或伪造副本），改用下一个镜像的 SHA256SUMS...${NC}"
+    done
 
     MIRROR_IDX="$original_idx"
+    RELEASE_CHECKSUM=""
     rm -f "$output" "$checksum_file"
-    echo -e "${RED}错误: 所有下载源均无法通过 TR Panel ${version} 下载校验${NC}"
+    if [ "$found_checksum" = 0 ]; then
+        echo -e "${RED}错误: 无法从 GitHub 或其他镜像获取 TR Panel ${version} 的有效 SHA256SUMS，拒绝安装未校验的二进制${NC}"
+    else
+        echo -e "${RED}错误: 所有下载源均无法通过 TR Panel ${version} 下载校验${NC}"
+    fi
     return 1
 }
 
@@ -544,13 +792,274 @@ check_init_port() {
     fi
 }
 
+# The packages of --init, the 32-bit SteamCMD libraries of --steamcmd-deps
+# included, all come from the main component of the distribution's own
+# archive. As in the panel's SteamCMD setup (refreshSteamCMDPackageLists in
+# api/steamcmd.go), the package lists are refreshed once in apt's default mode,
+# and only a failure of that archive that the install cannot do without (an
+# error line naming its InRelease or Release file or the amd64 or all package
+# index of main, see apt_lines_name_distro_archive), or one that names no
+# source, stops the initialization. Any other failure is reported and the
+# install goes on:
+#   - A failure of another file of a suite of the archive (the i386 index of
+#     an amd64-only mirror, a translation, an index of universe) or one apt
+#     only warns about (a timeout or DNS failure of the archive): apt does not
+#     skip such a file, it cancels the update of the whole suite and keeps the
+#     old lists of the suite (see apt_lines_name_distro_archive_suite).
+#     APT_STALE_ARCHIVE_SOURCES keeps those lines.
+#   - A failure of any other source (an unreachable third-party repository,
+#     one answering 404 Not Found): APT_IGNORED_SOURCES keeps those lines.
+# Both are listed again when the install fails.
+APT_STALE_ARCHIVE_SOURCES=""
+APT_IGNORED_SOURCES=""
+
+# APT_I386_ARCHITECTURE_HINT follows a failed binary-i386 index of the
+# archive (apt_lines_name_distro_archive_i386_index). apt fetches it only
+# where the i386 architecture was added, for example by the panel's SteamCMD
+# setup up to v1.5.6; an amd64-only mirror whose Release file still lists
+# i386 answers 404 Not Found, and apt then keeps the old lists of the whole
+# suite on every update.
+APT_I386_ARCHITECTURE_HINT='i386 索引下载失败时 apt 不会更新整个套件；面板已不再需要 i386 架构，服务器上没有其他软件使用 i386 时，执行 sudo dpkg --remove-architecture i386 后系统软件源即可重新更新。'
+
+# apt_update_source_lines prints the lines of apt-get update output $1 that
+# start with one of the prefixes $2 (an extended regex such as 'E|Err') and
+# name a source by URL.
+apt_update_source_lines() {
+    printf '%s\n' "$1" | tr -d '\r' | sed -E 's/^[[:space:]]+//' | grep -E "^($2):.*://" || true
+}
+
+# apt_update_fetch_warning_lines prints the "W:" lines of apt-get update output
+# $1 that report a source apt could not fetch ("Failed to fetch", "无法下载" in
+# apt's zh_CN translation). Other warnings that name a source, such as a
+# legacy trusted.gpg keyring notice, do not mean that it failed.
+apt_update_fetch_warning_lines() {
+    apt_update_source_lines "$1" 'W' | grep -E 'Failed to fetch |无法下载 ' || true
+}
+
+# apt_distro_archive_file_needed reports whether the install needs the file of
+# a suite of the distribution's archive whose path after dists/<suite>/ has
+# the parts $@ (lower case): the suite itself, its InRelease or Release file,
+# or the binary-amd64 or binary-all index of main. The packages of --init are
+# Architecture: amd64 or all, lib32gcc-s1, lib32stdc++6 and libc6-i386
+# included (the 64-bit system's packages of the 32-bit libraries, which is
+# why --steamcmd-deps does not add the i386 architecture). apt-get install
+# does not read the other index files of main: binary-i386 (fetched where the
+# i386 architecture was added, for example by the panel's SteamCMD setup up
+# to v1.5.6, and missing from amd64-only mirrors), the translations (i18n),
+# the AppStream (dep11) and command-not-found (cnf) metadata, the Contents
+# files and the source index. apt still fetches each of them that the suite's
+# Release file lists, and when one fails it keeps the old lists of the whole
+# suite.
+apt_distro_archive_file_needed() {
+    case "$#:${1:-}" in
+        0:) return 0 ;;
+        1:inrelease|1:release|1:release.gpg) return 0 ;;
+        1:*) return 1 ;;
+    esac
+    [ "$1" = main ] || return 1
+    case "$2" in
+        binary-amd64|binary-all) return 0 ;;
+    esac
+    return 1
+}
+
+# apt_lines_match_distro_archive MODE LINES CODENAME reports whether one of
+# LINES names a file of a suite of the archive of the running release
+# CODENAME (VERSION_CODENAME), or of a mirror of it, that MODE accepts:
+#   needed  a file the install needs (apt_distro_archive_file_needed)
+#   suite   any file of the suite
+#   i386    a binary-i386 index of any component
+# The archive is a URL whose path starts with ubuntu, ubuntu-ports, debian or
+# debian-security, with the suite CODENAME, CODENAME-updates or
+# CODENAME-security, which lib32gcc-s1 and libc6-i386 are installed from.
+# Suite and file follow dists/ in the URL (dists/noble/InRelease,
+# dists/noble-updates/main/binary-amd64/Packages) or the URL, as in
+# "'http://archive.ubuntu.com/ubuntu noble Release'" and in apt's
+# "Err:7 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages".
+# Third-party repositories put the distribution's name deeper in the path
+# (download.docker.com/linux/ubuntu, PPAs, packages.microsoft.com/ubuntu/24.04/prod)
+# or use suites of their own; one with the archive's layout and suites
+# (apt.kitware.com/ubuntu noble) counts as the archive. Without a codename any
+# suite counts. The rule is the one of the panel's distroArchiveAptFile
+# (api/steamcmd.go).
+apt_lines_match_distro_archive() {
+    local mode="$1" codename="${3,,}" line field path suite kind index
+    local -a fields segments parts
+    while IFS= read -r line; do
+        line=$(printf '%s' "${line,,}" | sed "s/['\"]/ /g; s/‘/ /g; s/’/ /g; s/“/ /g; s/”/ /g")
+        read -r -a fields <<< "$line"
+        for index in "${!fields[@]}"; do
+            field="${fields[$index]}"
+            case "$field" in
+                *://*/*) ;;
+                *) continue ;;
+            esac
+            path="${field#*://}"
+            path=$(printf '%s' "${path#*/}" | sed -E 's#^/+##; s#(/|\.|,|;|:|\)|：|）)+$##')
+            IFS=/ read -r -a segments <<< "$path"
+            case "${segments[0]:-}" in
+                ubuntu|ubuntu-ports|debian|debian-security) ;;
+                *) continue ;;
+            esac
+            parts=()
+            if [ "${#segments[@]}" -eq 1 ]; then
+                # The suite follows the URL: the whole suite ("noble Release")
+                # or an index file of a component ("noble/main amd64 Packages",
+                # "noble/main Translation-en").
+                suite="${fields[$((index + 1))]:-}"
+                suite="${suite%%[.,;:)]*}"
+                suite="${suite%/}"
+                if [[ "$suite" == */* ]]; then
+                    parts=("${suite#*/}" "")
+                    kind="${fields[$((index + 3))]:-}"
+                    if [ "${kind%%[.,;:)]*}" = packages ]; then
+                        parts[1]="binary-${fields[$((index + 2))]:-}"
+                    fi
+                    suite="${suite%%/*}"
+                fi
+            elif [ "${#segments[@]}" -ge 3 ] && [ "${segments[1]}" = dists ]; then
+                suite="${segments[2]}"
+                parts=("${segments[@]:3}")
+            else
+                continue
+            fi
+            if [ -n "$codename" ]; then
+                case "$suite" in
+                    "$codename"|"$codename-updates"|"$codename-security") ;;
+                    *) continue ;;
+                esac
+            fi
+            case "$mode" in
+                suite) return 0 ;;
+                needed) apt_distro_archive_file_needed "${parts[@]}" && return 0 ;;
+                i386) [ "${parts[1]:-}" = binary-i386 ] && return 0 ;;
+            esac
+        done
+    done <<< "$2"
+    return 1
+}
+
+# apt_lines_name_distro_archive reports whether one of the lines $1 names a
+# file of the archive of release $2 that the install needs (the panel's
+# mentionsDistroArchiveAptSource): its failure stops the initialization. An
+# index file of a component other than main (dists/noble/universe/...) does
+# not count, nor does one of main that the install does not read
+# (dists/noble/main/binary-i386/Packages).
+apt_lines_name_distro_archive() {
+    apt_lines_match_distro_archive needed "$1" "$2"
+}
+
+# apt_lines_name_distro_archive_suite reports whether one of the lines $1
+# names any file of a suite of the archive of release $2 (the panel's
+# mentionsDistroArchiveAptSuite). When a file that the suite's InRelease or
+# Release file lists cannot be fetched, apt cancels the update of the whole
+# suite (pkgAcqIndex::Failed aborts the transaction of its InRelease): it
+# keeps the old lists of the suite, the amd64 index of main included, or has
+# none if it never fetched them.
+apt_lines_name_distro_archive_suite() {
+    apt_lines_match_distro_archive suite "$1" "$2"
+}
+
+# apt_lines_name_distro_archive_i386_index reports whether one of the lines $1
+# names a binary-i386 index of a suite of the archive of release $2, see
+# APT_I386_ARCHITECTURE_HINT.
+apt_lines_name_distro_archive_i386_index() {
+    apt_lines_match_distro_archive i386 "$1" "$2"
+}
+
+# refresh_package_lists runs apt-get update for --init with the release
+# codename $1 and the apt options that follow, once and in apt's default mode
+# (see APT_IGNORED_SOURCES). There is no strict update with
+# APT::Update::Error-Mode=any first: it would stop at a transient failure of
+# the archive and make apt wait out each connection timeout twice.
+refresh_package_lists() {
+    local codename="$1" output status=0 failures="" fetch_warnings line archive="" others=""
+    shift
+    APT_STALE_ARCHIVE_SOURCES=""
+    APT_IGNORED_SOURCES=""
+    output=$(apt-get "$@" update -qq 2>&1) || status=$?
+    [ -z "$output" ] || printf '%s\n' "$output" >&2
+    fetch_warnings=$(apt_update_fetch_warning_lines "$output")
+    if [ "$status" -ne 0 ]; then
+        failures=$(apt_update_source_lines "$output" 'E|Err')
+        if [ -z "$failures" ]; then
+            echo '更新软件包列表失败：apt 没有指明是哪个软件源出错，请按上面的 E: 行修复后重试。' >&2
+            if [ -n "$fetch_warnings" ]; then
+                printf '另外以下软件源这次也没有更新成功：\n%s\n' "$fetch_warnings" >&2
+            fi
+            return 1
+        fi
+        if apt_lines_name_distro_archive "$failures" "$codename"; then
+            # List as the cause only the error lines that stop the
+            # initialization; the other failed sources, and those apt only
+            # warned about, follow apart.
+            while IFS= read -r line; do
+                if apt_lines_name_distro_archive "$line" "$codename"; then
+                    archive+="$line"$'\n'
+                else
+                    others+="$line"$'\n'
+                fi
+            done <<< "$failures"
+            [ -z "$fetch_warnings" ] || others+="$fetch_warnings"$'\n'
+            printf '更新软件包列表失败：系统自带的 Ubuntu/Debian 软件源或其镜像无法更新，初始化需要的依赖要从这里安装，请确认服务器能访问它后重试。无法更新的软件源：\n%s' "$archive" >&2
+            if [ -n "$others" ]; then
+                printf '另外以下软件源也没有更新成功：\n%s' "$others" >&2
+            fi
+            return 1
+        fi
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if apt_lines_name_distro_archive_suite "$line" "$codename"; then
+            APT_STALE_ARCHIVE_SOURCES+="$line"$'\n'
+        else
+            APT_IGNORED_SOURCES+="$line"$'\n'
+        fi
+    done <<< "$(printf '%s\n%s' "$failures" "$fetch_warnings")"
+    if [ -n "$APT_STALE_ARCHIVE_SOURCES" ]; then
+        printf '警告：系统自带的 Ubuntu/Debian 软件源或其镜像这次没有更新成功，沿用已有的软件包列表继续安装：\n%s' "$APT_STALE_ARCHIVE_SOURCES" >&2
+        if apt_lines_name_distro_archive_i386_index "$APT_STALE_ARCHIVE_SOURCES" "$codename"; then
+            printf '%s\n' "$APT_I386_ARCHITECTURE_HINT" >&2
+        fi
+    fi
+    if [ -n "$APT_IGNORED_SOURCES" ]; then
+        printf '警告：以下软件源与初始化需要的依赖无关，更新失败已忽略并继续：\n%s' "$APT_IGNORED_SOURCES" >&2
+    fi
+    return 0
+}
+
+# install_init_packages installs the missing packages of --init ($2...) on the
+# release with codename $1.
+install_init_packages() {
+    local codename="$1"
+    local -a apt_opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+    shift
+    if ! refresh_package_lists "$codename" "${apt_opts[@]}"; then
+        echo '依赖安装失败，面板初始化已停止。' >&2
+        return 1
+    fi
+    if ! DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" -o DPkg::Lock::Timeout=60 \
+         install -y --no-install-recommends --no-remove "$@"; then
+        if [ -n "$APT_STALE_ARCHIVE_SOURCES" ]; then
+            printf '更新软件包列表时系统自带的软件源没有更新成功，安装沿用了已有的软件包列表：\n%s' "$APT_STALE_ARCHIVE_SOURCES" >&2
+            if apt_lines_name_distro_archive_i386_index "$APT_STALE_ARCHIVE_SOURCES" "$codename"; then
+                printf '%s\n' "$APT_I386_ARCHITECTURE_HINT" >&2
+            fi
+        fi
+        if [ -n "$APT_IGNORED_SOURCES" ]; then
+            printf '更新软件包列表时以下软件源无法更新，已忽略：\n%s' "$APT_IGNORED_SOURCES" >&2
+        fi
+        echo '依赖安装失败，面板初始化已停止。' >&2
+        return 1
+    fi
+}
+
 initialize_server() {
     local check_only="$1" steamcmd_deps="$2"
-    local ID= VERSION_ID= PRETTY_NAME= package package_status existing_port init_lock
+    local ID= VERSION_ID= VERSION_CODENAME= PRETTY_NAME= package package_status existing_port init_lock
     local existing_install=0
     local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
     local -a packages=(curl ca-certificates coreutils openssl iproute2) missing=()
-    local -a apt_opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
 
     validate_port
     if [ -n "$VERSION_OVERRIDE" ] && ! validate_version_tag "$VERSION_OVERRIDE"; then
@@ -610,12 +1119,7 @@ initialize_server() {
     fi
 
     if [ "${#missing[@]}" -gt 0 ]; then
-        if ! apt-get "${apt_opts[@]}" update -qq -o APT::Update::Error-Mode=any || \
-           ! DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" -o DPkg::Lock::Timeout=60 \
-             install -y --no-install-recommends --no-remove "${missing[@]}"; then
-            echo '依赖安装失败，面板初始化已停止。' >&2
-            return 1
-        fi
+        install_init_packages "$VERSION_CODENAME" "${missing[@]}" || return 1
     fi
 
     if [ "$existing_install" = 1 ]; then
@@ -688,9 +1192,27 @@ rollback_install() {
     return 1
 }
 
-# 版本比较函数
+# 版本比较函数（sort -V）。sort -V 把 X.Y.Z-pre 排在 X.Y.Z 之后，比较可能带预发布后缀的版本请用 release_version_gt。
 version_gt() {
     test "$(printf '%s\n' "$@" | sort -V | head -n 1)" != "$1"
+}
+
+# release_version_gt A B：A 高于 B 时返回 0。A、B 可带或不带 v 前缀，按 select_release_tag 的版本顺序
+# （RELEASE_VERSION_AWK）比较：X.Y.Z 高于 X.Y.Z-dev.N，dev.10 高于 dev.9。任一方不是
+# X.Y.Z 或 X.Y.Z-标签[.N] 时退回 version_gt。
+release_version_gt() {
+    local result
+    result=$(awk -v a="v${1#v}" -v b="v${2#v}" "$RELEASE_VERSION_AWK"'
+        BEGIN {
+            if (!parse_tag(a, va) || !parse_tag(b, vb)) print "unparsed"
+            else if (is_newer(va, vb)) print "gt"
+            else print "le"
+        }' 2>/dev/null)
+    case "$result" in
+        gt) return 0 ;;
+        le) return 1 ;;
+    esac
+    version_gt "$1" "$2"
 }
 
 # 检查脚本更新
@@ -702,8 +1224,8 @@ check_script_update() {
         return
     fi
     
-    # 比较版本
-    if version_gt "$REMOTE_VERSION" "$SCRIPT_VERSION"; then
+    # 比较版本（与 [6] 的降级检查使用同一顺序）
+    if release_version_gt "$REMOTE_VERSION" "$SCRIPT_VERSION"; then
         echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "${YELLOW}  发现新版本${NC}"
         echo -e "${YELLOW}  当前版本: ${SCRIPT_VERSION}${NC}"
@@ -991,22 +1513,155 @@ force_update() {
     install_service
 }
 
-# 更新脚本
-update_script() {
-    echo -e "${GREEN}更新脚本...${NC}"
-    SCRIPT_URL="$(get_raw_url 'tr.sh')?nocache=$(date +%s)"
-    echo -e "${BLUE}下载地址: ${SCRIPT_URL}${NC}"
-    SCRIPT_PATH=$(realpath "$0")
-    SCRIPT_TMP="${SCRIPT_PATH}.new"
-    if download_file "$SCRIPT_URL" "$SCRIPT_TMP"; then
-        chmod +x "$SCRIPT_TMP"
-        mv -f "$SCRIPT_TMP" "$SCRIPT_PATH"
+# tr.sh 的最后一行。下载被截断在两条顶层命令之间时 bash -n 仍会通过，只有这行会缺失。
+TR_SH_END_MARKER="# tr.sh end"
+
+# 新脚本必须非空、以 TR_SH_END_MARKER 结尾（完整下载）、通过 bash -n 语法检查，
+# 且 SCRIPT_VERSION 不低于当前版本（默认 $SCRIPT_VERSION，按 release_version_gt 比较：
+# 1.5.7 高于 1.5.7-dev.N），防止镜像返回的错误页、截断内容或过期缓存覆盖当前脚本。
+# 不通过时打印原因并返回 1。
+validate_script_update() {
+    local file="$1"
+    local current_version="${2:-$SCRIPT_VERSION}"
+    local new_version
+
+    if [ ! -s "$file" ]; then
+        echo -e "${YELLOW}下载的脚本为空或不存在${NC}"
+        return 1
+    fi
+    if [ "$(tail -n 1 "$file")" != "$TR_SH_END_MARKER" ]; then
+        echo -e "${YELLOW}下载的脚本不完整（最后一行不是 ${TR_SH_END_MARKER}），可能被截断或不是 tr.sh${NC}"
+        return 1
+    fi
+    if ! bash -n "$file" 2>/dev/null; then
+        echo -e "${YELLOW}下载的脚本未通过 bash -n 语法检查${NC}"
+        return 1
+    fi
+    new_version=$(grep -m 1 '^SCRIPT_VERSION=' "$file" | cut -d'"' -f2)
+    if ! [[ "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
+        echo -e "${YELLOW}下载的脚本缺少有效的 SCRIPT_VERSION${NC}"
+        return 1
+    fi
+    if [ -n "$current_version" ] && release_version_gt "$current_version" "$new_version"; then
+        echo -e "${YELLOW}下载的脚本版本 ${new_version} 低于当前版本 ${current_version}，可能是镜像的过期缓存，拒绝降级${NC}"
+        return 1
+    fi
+    return 0
+}
+
+# script_raw_url IDX：镜像 IDX 上本仓库 main 分支的 tr.sh 地址。
+script_raw_url() {
+    echo "$(mirror_field "$1" 4)/ShourGG/tr-panel-go/main/tr.sh"
+}
+
+# fetch_script_update URL FILE [MAX_TIME [RETRIES]]：把 URL 下载到 FILE 并用 validate_script_update 校验；
+# 通过时返回 0，否则删除 FILE 并返回 1。
+fetch_script_update() {
+    local url="$1"
+    local script_tmp="$2"
+    echo -e "${BLUE}下载地址: ${url}${NC}"
+    if download_file "${url}?nocache=$(date +%s%N)" "$script_tmp" "${3:-}" "${4:-}" && validate_script_update "$script_tmp"; then
+        return 0
+    fi
+    rm -f "$script_tmp"
+    return 1
+}
+
+# 菜单 [6]：把新脚本下载到临时文件，校验通过后才在同一目录内原子替换，并保留原脚本的权限；任何一步失败都不改动当前脚本。
+# 新脚本会以 root 身份运行，而 validate_script_update 只能确认它完整、版本不低，不能确认它来自本仓库，所以来源有先后：
+# 1. 先不经镜像、直接从 raw.githubusercontent.com 获取（时限 SCRIPT_DIRECT_TIMEOUT 秒）；
+# 2. 失败时才用当前所选的镜像（[12] 切换），成功时注明脚本是该镜像提供的副本；
+# 3. 仍然失败时，其他镜像（用户没有选择的第三方服务）要用户确认后才会依次尝试，默认不尝试。
+install_script_update() {
+    local script_path="$1"
+    local tmp_dir
+    local script_tmp
+    local source_name=""
+    local idx
+    local names=""
+    local confirm=""
+    local -a others=()
+
+    if [ -z "$script_path" ] || [ ! -f "$script_path" ]; then
+        echo -e "${RED}错误: 当前脚本不是本地文件（例如通过 curl | bash 运行），无法原地更新，请重新下载 tr.sh${NC}"
+        return 1
+    fi
+    # 临时目录与脚本在同一文件系统，mv 才是原子替换；mktemp -d 建的目录权限为 700，他人无法抢先放置同名文件。
+    if ! tmp_dir=$(mktemp -d "$(dirname "$script_path")/.tr.sh.update.XXXXXX"); then
+        echo -e "${RED}错误: 无法在脚本所在目录创建临时目录，保留当前脚本${NC}"
+        return 1
+    fi
+    script_tmp="$tmp_dir/tr.sh"
+
+    if fetch_script_update "${GITHUB_DIRECT_RAW}/ShourGG/tr-panel-go/main/tr.sh" "$script_tmp" "$SCRIPT_DIRECT_TIMEOUT" "$SCRIPT_DIRECT_RETRIES"; then
+        source_name="github"
     else
-        rm -f "$SCRIPT_TMP"
-        echo -e "${RED}错误: 脚本下载失败，保留当前脚本${NC}"
+        echo -e "${YELLOW}无法直接从 GitHub 获取通过校验的 tr.sh${NC}"
+        if validate_mirror_index "$MIRROR_IDX" && ! mirror_raw_is_github "$MIRROR_IDX"; then
+            echo -e "${YELLOW}改用当前所选的镜像 $(mirror_field "$MIRROR_IDX" 1)...${NC}"
+            if fetch_script_update "$(script_raw_url "$MIRROR_IDX")" "$script_tmp"; then
+                source_name=$(mirror_field "$MIRROR_IDX" 1)
+            fi
+        fi
+    fi
+
+    if [ -z "$source_name" ]; then
+        for ((idx = 0; idx < ${#MIRRORS[@]}; idx++)); do
+            if [ "$idx" = "$MIRROR_IDX" ] || mirror_raw_is_github "$idx"; then
+                continue
+            fi
+            others+=("$idx")
+            names+="${names:+、}$(mirror_field "$idx" 1)"
+        done
+        if [ "${#others[@]}" -gt 0 ]; then
+            echo -e "${YELLOW}GitHub 和当前所选的镜像都未能提供通过校验的 tr.sh。${NC}"
+            echo -e "${YELLOW}其他镜像（${names}）是你没有选择的第三方服务：它们提供的脚本只能校验完整性和版本号，不能确认与 GitHub 上的 tr.sh 一致，而 tr.sh 以 root 身份运行。${NC}"
+            read -r -p "仍要依次尝试这些镜像吗？[y/N]: " confirm || confirm=""
+            case "$confirm" in
+                [yY] | [yY][eE][sS])
+                    for idx in "${others[@]}"; do
+                        if fetch_script_update "$(script_raw_url "$idx")" "$script_tmp"; then
+                            source_name=$(mirror_field "$idx" 1)
+                            break
+                        fi
+                        echo -e "${YELLOW}该镜像未能提供通过校验的脚本，尝试下一个...${NC}"
+                    done
+                    ;;
+                *)
+                    echo -e "${YELLOW}未尝试其他镜像${NC}"
+                    ;;
+            esac
+        fi
+    fi
+
+    if [ -z "$source_name" ]; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}错误: 未能获取通过校验的脚本，保留当前脚本；可以用 [12] 切换镜像后重试${NC}"
+        return 1
+    fi
+    if ! chmod --reference="$script_path" "$script_tmp" || ! mv -f "$script_tmp" "$script_path"; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}错误: 替换脚本失败，保留当前脚本${NC}"
+        return 1
+    fi
+    rm -rf "$tmp_dir"
+    if [ "$source_name" = github ]; then
+        echo -e "${GREEN}新脚本直接来自 GitHub（raw.githubusercontent.com）${NC}"
+    else
+        echo -e "${YELLOW}注意: 无法直接从 GitHub 获取 tr.sh，新脚本是镜像 ${source_name} 提供的副本：只校验了完整性与版本号，不能确认它与 GitHub 上的 tr.sh 一致${NC}"
+    fi
+    return 0
+}
+
+# 更新脚本：默认更新启动时解析好的 SCRIPT_SELF，不能在这里解析 $0——此时 shell 可能已经 cd 到安装目录。
+update_script() {
+    local script_path
+    echo -e "${GREEN}更新脚本...${NC}"
+    script_path=$(realpath "${1:-${SCRIPT_SELF:-}}" 2>/dev/null) || script_path=""
+    if ! install_script_update "$script_path"; then
         exit 1
     fi
-    echo -e "${GREEN}脚本已更新至最新版本，请重新运行: $SCRIPT_PATH${NC}"
+    echo -e "${GREEN}脚本已更新至最新版本，请重新运行: $script_path${NC}"
     exit 0
 }
 
@@ -1521,6 +2176,10 @@ if [[ "${BASH_SOURCE[0]:-$0}" != "$0" ]]; then
     return 0
 fi
 
+# 趁主流程还没有 cd（菜单 [0]/[4]/[5] 会进入安装目录），把正在运行的脚本解析成绝对路径，供菜单 [6] 更新脚本使用。
+# curl ... | bash 运行时 BASH_SOURCE 为空、没有脚本文件，SCRIPT_SELF 留空，[6] 会拒绝原地更新。
+SCRIPT_SELF=$(realpath "${BASH_SOURCE[0]:-}" 2>/dev/null) || SCRIPT_SELF=""
+
 # 非交互初始化与安装
 if [ "${1:-}" = "--init" ] || [ "${1:-}" = "--install" ] || [ "${TR_PANEL_AUTO_INSTALL:-}" = "1" ]; then
     init_mode=0
@@ -1670,3 +2329,7 @@ while true; do
             ;;
     esac
 done
+
+# 下面这一行必须是文件的最后一行：菜单 [6] 只接受以它结尾的脚本（见 validate_script_update），
+# 在两条顶层命令之间被截断的下载同样能通过 bash -n，只有缺少这行才能被识别出来。
+# tr.sh end

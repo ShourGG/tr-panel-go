@@ -89,6 +89,12 @@ jobs:
           for f in tools/*.sh; do bash -n "$f"; done
       - name: tr.sh Steam key helpers
         run: bash tools/test-tr-steam-api-key.sh
+      - name: tr.sh update channels and script self-update
+        run: bash tools/test-tr-update.sh
+      - name: tr.sh release download trust rules
+        run: bash tools/test-tr-release-download.sh
+      - name: tr.sh init package sources
+        run: bash tools/test-tr-init-apt-sources.sh
       - name: Whitespace (git diff --check)
         if: github.event_name == 'pull_request'
         run: git diff --check "origin/${{ github.base_ref }}...HEAD"

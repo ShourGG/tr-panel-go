@@ -377,7 +377,7 @@
             <div class="text-xs font-medium text-foreground">{{ t('nav.upgradeCmd1') }}</div>
             <pre class="text-[11px] font-mono bg-secondary/80 p-2.5 rounded-md select-all cursor-pointer" title="Click to copy">./tr.sh\n# 选 [4] 更新面板</pre>
             <div class="text-xs font-medium text-foreground mt-2">{{ t('nav.upgradeCmd2') }}</div>
-            <pre class="text-[11px] font-mono bg-secondary/80 p-2.5 rounded-md select-all cursor-pointer break-all" title="Click to copy">cd /opt/tr-panel && systemctl stop tr-panel && wget -O tr-panel.new {{ updateDownloadUrl || 'https://github.com/ShourGG/tr-panel-go/releases/latest/download/terraria-panel' }} && mv tr-panel.new tr-panel && chmod +x tr-panel && systemctl start tr-panel</pre>
+            <pre class="text-[11px] font-mono bg-secondary/80 p-2.5 rounded-md select-all cursor-pointer break-all" title="Click to copy">{{ manualUpgradeCommand }}</pre>
           </div>
         </div>
       </div>
@@ -436,6 +436,7 @@ import Dialog from '@/components/ui/dialog/Dialog.vue'
 import { confirmDialog } from '@/components/ui/confirm'
 import api from '@/api/client'
 import { getUpdateInfo } from '@/api/system'
+import { buildManualUpgradeCommand } from '@/features/system/utils/panelUpgrade'
 // Modal.confirm 适配待接入，当前先使用标准 alert/confirm 和自定义输入弹窗。
 import { getUserInfo, removeToken, removeUserInfo } from '@/api/auth'
 import { useTheme } from '@/shared/composables/useTheme'
@@ -463,6 +464,7 @@ const latestVersion = ref('')
 const hasUpdate = ref(false)
 const updateUrl = ref(GITHUB_REPO + '/releases')
 const updateDownloadUrl = ref('')
+const updateChecksumsUrl = ref('')
 const releaseNotes = ref('')
 const updateChannel = ref<'stable' | 'dev'>('stable')
 const checkingUpdate = ref(false)
@@ -470,6 +472,8 @@ const showUpgradeDialog = ref(false)
 const upgradeStatus = ref<'idle' | 'upgrading' | 'restarting' | 'success' | 'failed'>('idle')
 const upgradeError = ref('')
 let updateTimer: ReturnType<typeof setInterval> | null = null
+
+const manualUpgradeCommand = computed(() => buildManualUpgradeCommand(updateDownloadUrl.value, updateChecksumsUrl.value))
 
 const releaseNotesDisplay = computed(() => {
   const notes = releaseNotes.value.trim()
@@ -485,6 +489,7 @@ const checkForUpdate = async () => {
     latestVersion.value = data.latestVersion || CURRENT_VERSION
     updateUrl.value = data.updateUrl || GITHUB_REPO + '/releases'
     updateDownloadUrl.value = data.downloadUrl || ''
+    updateChecksumsUrl.value = data.checksumsUrl || ''
     releaseNotes.value = typeof data.releaseNotes === 'string' ? data.releaseNotes : ''
     hasUpdate.value = !!data.hasUpdate
   } catch {

@@ -663,3 +663,24 @@ test('the room form hints for existing worlds and character modes exist in both 
     }
   }
 })
+
+// GET /api/game/check reports a TShock whose .NET runtime check timed out in
+// checkErrors (its flag is false). It may well be installed, so the form says
+// the check timed out and offers a new check instead of "not installed".
+test('a server whose install check timed out is not shown as not installed', () => {
+  const room = loadRoomForm()
+  const message = '检测到 TShock 6（版本 6.2.1），但 .NET 9.0 Runtime 检查超时：dotnet --list-runtimes 没有及时返回'
+  room.evaluate('installedServers').value = { vanilla: true, tmodloader: false, tshock: false, checkErrors: { tshock: message } }
+  assert.deepEqual(plain(room.evaluate('serverCheckErrors').value), [message])
+  room.evaluate('installedServers').value = { vanilla: true, tmodloader: false, tshock: false, checkErrors: {} }
+  assert.deepEqual(plain(room.evaluate('serverCheckErrors').value), [])
+  room.evaluate('installedServers').value = { vanilla: true, tmodloader: false, tshock: false }
+  assert.deepEqual(plain(room.evaluate('serverCheckErrors').value), [], 'an older backend without checkErrors')
+
+  const typeButton = between(roomListSource, 'v-for="type in roomServerTypes"', '</button>')
+  assert.match(typeButton, /installedServers\.checkErrors\?\.\[type\] \? t\('rooms\.serverCheckTimedOut'\) : t\('rooms\.serverNotInstalled'\)/)
+  const status = between(roomListSource, 'v-else-if="serverStatusError"', "t('rooms.noInstalledServers')")
+  assert.match(status, /<div v-else-if="serverCheckErrors\.length"[^>]*>\s*<p v-for="text in serverCheckErrors"[^>]*>\{\{ text \}\}<\/p>\s*<Button[^>]*@click="loadInstalledServers"/)
+  assert.equal(zh.rooms.serverCheckTimedOut, '检测超时')
+  assert.equal(en.rooms.serverCheckTimedOut, 'Check timed out')
+})

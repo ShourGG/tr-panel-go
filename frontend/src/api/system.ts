@@ -19,6 +19,9 @@ export type RoomServerType = 'vanilla' | 'tmodloader' | 'tshock'
 export type InstalledGameStatus = Record<RoomServerType, boolean> & {
   anyInstalled: boolean
   installedVersions?: Partial<Record<RoomServerType, string>>
+  // Server types whose installation could not be determined (a TShock whose
+  // .NET runtime check timed out), with the reason. Their flag is false.
+  checkErrors?: Partial<Record<RoomServerType, string>>
 }
 
 export function checkGameInstalled() {

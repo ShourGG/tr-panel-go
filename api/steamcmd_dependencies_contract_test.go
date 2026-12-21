@@ -50,8 +50,8 @@ func (f *fakeSteamCMDSetup) hooks() steamCMDSetupHooks {
 			f.steps = append(f.steps, "install dependencies")
 			err := f.installDepsErr
 			f.mu.Unlock()
-			for step, name := range []string{"添加 i386 架构", "更新软件包列表", "安装 SteamCMD 32 位运行库"} {
-				report(step+1, 3, name)
+			for step, name := range []string{steamCMDUpdateStep, steamCMDInstallStep} {
+				report(step+1, steamCMDDependencyStepCount, name)
 			}
 			if err != nil {
 				return err
@@ -176,8 +176,9 @@ func TestSteamCMDStatusReportsMissingDependenciesOfAReadyInstallation(t *testing
 	if message, _ := data["message"].(string); !strings.Contains(message, "32 位运行库") || !strings.Contains(message, "不会重新下载") {
 		t.Fatalf("message = %q, want the missing libraries explained", message)
 	}
-	if commands, _ := data["deps_commands"].([]any); len(commands) == 0 {
-		t.Fatalf("deps_commands = %v, want the manual commands", data["deps_commands"])
+	commands, _ := data["deps_commands"].([]any)
+	if fmt.Sprint(commands) != "[sudo apt-get update sudo apt-get install -y lib32gcc-s1 lib32stdc++6]" {
+		t.Fatalf("deps_commands = %v, want the manual commands, without adding the i386 architecture", data["deps_commands"])
 	}
 
 	code, body = callSteamCMDHandler(t, http.MethodGet, CheckSteamCMD)
@@ -239,8 +240,8 @@ func TestSteamCMDDependencyOnlySetupReportsItsProgressAndFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"1/4 添加 i386 架构", "2/4 更新软件包列表", "3/4 安装 SteamCMD 32 位运行库",
-		"4/4 32 位运行库已补装，SteamCMD 已就绪",
+		"1/3 更新软件包列表", "2/3 安装 SteamCMD 32 位运行库",
+		"3/3 32 位运行库已补装，SteamCMD 已就绪",
 	}
 	if !slices.Equal(progress, want) {
 		t.Fatalf("progress = %q, want %q", progress, want)
@@ -278,12 +279,22 @@ func TestSteamCMDSetupOfAMissingInstallationStillRunsEveryStep(t *testing.T) {
 			if data, _ := body["data"].(map[string]any); data["setup_action"] != tc.action {
 				t.Fatalf("setup_action = %v, want %s", data["setup_action"], tc.action)
 			}
-			if err := prepareSteamCMDWithHooks(func(int, int, string) {}, fake.hooks()); err != nil {
+			var progress []string
+			if err := prepareSteamCMDWithHooks(func(step, total int, stepName string) {
+				progress = append(progress, fmt.Sprintf("%d/%d %s", step, total, stepName))
+			}, fake.hooks()); err != nil {
 				t.Fatal(err)
 			}
 			steps, _, _ := fake.snapshot()
 			if !slices.Equal(steps, []string{"install dependencies", "install SteamCMD"}) {
 				t.Fatalf("setup steps = %v", steps)
+			}
+			want := []string{
+				"1/4 更新软件包列表", "2/4 安装 SteamCMD 32 位运行库",
+				"3/4 下载并初始化 SteamCMD", "4/4 SteamCMD 和 Workshop 组件已准备完成",
+			}
+			if !slices.Equal(progress, want) {
+				t.Fatalf("progress = %q, want %q", progress, want)
 			}
 		})
 	}

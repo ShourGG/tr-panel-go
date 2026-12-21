@@ -258,55 +258,64 @@ func mapGameTaskActionText(action string) string {
 }
 
 func CheckGameInstalled(c *gin.Context) {
-	vanillaInstalled, vanillaVersion := inspectRoomServerInstallation("vanilla")
-	tmodInstalled, tmodVersion := inspectRoomServerInstallation("tmodloader")
-	tshockInstalled, tshockVersion := inspectRoomServerInstallation("tshock")
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data": gin.H{
-			"vanilla":      vanillaInstalled,
-			"tmodloader":   tmodInstalled,
-			"tshock":       tshockInstalled,
-			"anyInstalled": vanillaInstalled || tmodInstalled || tshockInstalled,
-			"installedVersions": gin.H{
-				"vanilla":    vanillaVersion,
-				"tmodloader": tmodVersion,
-				"tshock":     tshockVersion,
-			},
-		},
-	})
+	data := gin.H{}
+	versions := gin.H{}
+	// checkErrors names the server types whose installation could not be
+	// determined, with the reason (a TShock whose .NET runtime check timed
+	// out), so the room form does not call them "not installed".
+	checkErrors := gin.H{}
+	anyInstalled := false
+	for _, serverType := range []string{"vanilla", "tmodloader", "tshock"} {
+		installed, version, unknown := inspectRoomServerInstallation(serverType)
+		data[serverType] = installed
+		versions[serverType] = version
+		if unknown != "" {
+			checkErrors[serverType] = unknown
+		}
+		anyInstalled = anyInstalled || installed
+	}
+	data["anyInstalled"] = anyInstalled
+	data["installedVersions"] = versions
+	data["checkErrors"] = checkErrors
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
 }
 
 // inspectRoomServerInstallation checks the package usable by a room and reads
 // its local version metadata. The version can be unknown even if installed.
-func inspectRoomServerInstallation(serverType string) (installed bool, version string) {
+// unknown, when set, says why it could not be determined whether the package
+// is usable (a TShock whose .NET runtime check timed out); installed is false
+// then.
+func inspectRoomServerInstallation(serverType string) (installed bool, version string, unknown string) {
 	var markerPath string
 	switch serverType {
 	case "vanilla":
 		if !checkVanillaInstalled() {
-			return false, ""
+			return false, "", ""
 		}
 		markerPath = filepath.Join(config.ServersDir, "vanilla", ".installed_version")
 	case "tmodloader":
 		if !checkTModLoaderInstalled() {
-			return false, ""
+			return false, "", ""
 		}
 		markerPath = filepath.Join(config.ServersDir, "tModLoader", ".installed_version")
 	case "tshock":
 		installation := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
+		if installation.State == tshockStateRuntimeCheckTimedOut {
+			return false, "", installation.Message
+		}
 		if !installation.Installed {
-			return false, ""
+			return false, "", ""
 		}
 		version = trimReleaseVersion(installation.RawVersion)
 		if normalizeTShockMajor(version) != installation.Version {
 			version = installation.Version
 		}
-		return true, version
+		return true, version, ""
 	default:
-		return false, ""
+		return false, "", ""
 	}
 	version, _ = readTrimmedFile(markerPath)
-	return true, version
+	return true, version, ""
 }
 
 func GetGameInstallInfo(c *gin.Context) {
@@ -507,6 +516,12 @@ func InstallGame(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"success": false, "message": "TShock 服务器已安装，请先卸载当前版本"})
 			return
 		}
+		if installation.State == tshockStateRuntimeCheckTimedOut {
+			// TShock may well be installed and working; installing over it
+			// would also wait on the same stalled dotnet.
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": installation.Message})
+			return
+		}
 		targetRuntime := "6.0"
 		if req.GameType == "tshock6" {
 			targetRuntime = "9.0"
@@ -615,10 +630,15 @@ func startGameUpdate(c *gin.Context, update func(string, bool, GamePackageSpec))
 		return
 	}
 
-	if !isGameInstalledForType(req.GameType) {
-		c.JSON(http.StatusBadRequest, gin.H{
+	if installed, unknown := isGameInstalledForType(req.GameType); !installed {
+		message := "该服务端尚未安装，无法更新"
+		status := http.StatusBadRequest
+		if unknown != "" {
+			message, status = unknown, http.StatusServiceUnavailable
+		}
+		c.JSON(status, gin.H{
 			"success": false,
-			"message": "该服务端尚未安装，无法更新",
+			"message": message,
 		})
 		return
 	}
@@ -1804,37 +1824,27 @@ func readTShockVersionMarker() string {
 func getInstalledGameVersion(gameType string) (string, bool) {
 	switch gameType {
 	case "vanilla", "tmodloader":
-		installed, version := inspectRoomServerInstallation(gameType)
+		installed, version, _ := inspectRoomServerInstallation(gameType)
 		return version, installed && version != ""
-	case "tshock5":
+	case "tshock5", "tshock6":
 		detection := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
-		if !detection.Installed || detection.Version != "5" {
-			return "", false
-		}
-		version := detection.RawVersion
-		if version == "" || version == "5" {
-			return "", false
-		}
-		if strings.HasPrefix(version, "5.") {
-			return version, true
-		}
-		return "", false
-	case "tshock6":
-		detection := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
-		if !detection.Installed || detection.Version != "6" {
-			return "", false
-		}
-		version := detection.RawVersion
-		if version == "" || version == "6" {
-			return "", false
-		}
-		if strings.HasPrefix(version, "6.") {
-			return version, true
-		}
-		return "", false
+		return installedTShockVersion(detection, strings.TrimPrefix(gameType, "tshock"))
 	default:
 		return "", false
 	}
+}
+
+// installedTShockVersion returns the full version (5.2.4) of an installed
+// TShock of the given major ("5" or "6").
+func installedTShockVersion(detection tshockInstallationDetection, major string) (string, bool) {
+	if !detection.Installed || detection.Version != major {
+		return "", false
+	}
+	version := detection.RawVersion
+	if version == "" || version == major || !strings.HasPrefix(version, major+".") {
+		return "", false
+	}
+	return version, true
 }
 
 func vanillaServerBinaryNames() []string {
@@ -1934,20 +1944,22 @@ func isVanillaVersionDir(dir, targetDir, versionCode string) bool {
 	return len(base) == 4 && strings.Trim(base, "0123456789") == ""
 }
 
-func isGameInstalledForType(gameType string) bool {
+// isGameInstalledForType reports whether gameType is installed. unknown, when
+// set, says why that could not be determined.
+func isGameInstalledForType(gameType string) (installed bool, unknown string) {
 	switch gameType {
 	case "vanilla":
-		return checkVanillaInstalled()
+		return checkVanillaInstalled(), ""
 	case "tmodloader":
-		return checkTModLoaderInstalled()
-	case "tshock5":
+		return checkTModLoaderInstalled(), ""
+	case "tshock5", "tshock6":
 		detection := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
-		return detection.Installed && detection.Version == "5"
-	case "tshock6":
-		detection := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
-		return detection.Installed && detection.Version == "6"
+		if detection.State == tshockStateRuntimeCheckTimedOut {
+			return false, detection.Message
+		}
+		return detection.Installed && detection.Version == strings.TrimPrefix(gameType, "tshock"), ""
 	default:
-		return false
+		return false, ""
 	}
 }
 
@@ -2979,7 +2991,7 @@ func runUbuntuDotNetInstallSteps(runner *packageCommandRunner, systemLabel, repo
 
 	runner.report(fmt.Sprintf("正在安装 .NET %s Runtime...", runtimeVersion), 93)
 	if output, err := runner.run(93, fmt.Sprintf("安装 .NET %s Runtime", runtimeVersion), "apt-get", "install", "-y", "dotnet-runtime-"+runtimeVersion); err != nil {
-		return stepFailure(err, fmt.Sprintf("安装 .NET %s 失败", runtimeVersion)+dotNetAptUpdateWarningHint(updateWarning), output)
+		return stepFailure(err, fmt.Sprintf("安装 .NET %s 失败", runtimeVersion)+aptUpdateWarningHint(updateWarning), output)
 	}
 	return nil
 }
@@ -3080,7 +3092,7 @@ func runUbuntuDotNetRepairSteps(runner *packageCommandRunner, repoName string) e
 
 	runner.report("重新安装 .NET 6/8/9 运行时", 72)
 	if output, stepErr := runner.run(72, "安装 .NET 6/8/9 运行时", "apt-get", "install", "-y", "dotnet-runtime-6.0", "dotnet-runtime-8.0", "dotnet-runtime-9.0"); stepErr != nil {
-		return stepError(stepErr, "安装 .NET 运行时失败"+dotNetAptUpdateWarningHint(updateWarning), output)
+		return stepError(stepErr, "安装 .NET 运行时失败"+aptUpdateWarningHint(updateWarning), output)
 	}
 	return nil
 }

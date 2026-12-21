@@ -234,6 +234,16 @@ test('the install page summary of a running dependency-only setup does not menti
   assert.match(zh.steamcmdDepsSetupDesc, /不会重新下载 SteamCMD/)
   assert.match(en.steamcmdDepsSetupDesc, /32-bit libraries/)
   assert.match(en.steamcmdDepsSetupDesc, /not downloaded again/)
+
+  // v1.5.7: a package source unrelated to the 32-bit libraries that cannot be
+  // refreshed (a broken third-party repository) no longer stops either setup;
+  // the panel log names it.
+  for (const key of ['steamcmdSetupDesc', 'steamcmdDepsSetupDesc']) {
+    assert.match(zh[key], /无关的软件源无法更新/, key)
+    assert.match(zh[key], /面板日志/, key)
+    assert.match(en[key], /unrelated to/, key)
+    assert.match(en[key], /panel log/, key)
+  }
 })
 
 // The Workshop page offers the same setup button when SteamCMD blocks it; in

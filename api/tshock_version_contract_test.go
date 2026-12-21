@@ -68,7 +68,7 @@ func TestIncompleteTShockFilesAreNotReportedAsInstalledContract(t *testing.T) {
 		t.Fatalf("write core file: %v", err)
 	}
 	config.ServersDir = serversDir
-	tshockRuntimeInstalled = func(string) bool { return true }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return true, nil }
 	t.Cleanup(func() {
 		config.ServersDir = oldServersDir
 		tshockRuntimeInstalled = oldRuntimeCheck
@@ -84,7 +84,10 @@ func TestIncompleteTShockFilesAreNotReportedAsInstalledContract(t *testing.T) {
 	if checkTShockInstalled() {
 		t.Fatal("a core-file residue must not be reported as an installed TShock server")
 	}
-	if isGameInstalledForType("tshock5") || isGameInstalledForType("tshock6") {
+	if installed5, _ := isGameInstalledForType("tshock5"); installed5 {
+		t.Fatal("an unverified TShock residue must not block either TShock install card")
+	}
+	if installed6, _ := isGameInstalledForType("tshock6"); installed6 {
 		t.Fatal("an unverified TShock residue must not block either TShock install card")
 	}
 
@@ -150,7 +153,7 @@ func TestTShockCoreValidationReportsEachMissingOfficialPluginFile(t *testing.T) 
 func TestTShockCompletionMarkerRequiresCoreVersionAndRuntimeContract(t *testing.T) {
 	tshockDir := t.TempDir()
 	oldRuntimeCheck := tshockRuntimeInstalled
-	tshockRuntimeInstalled = func(required string) bool { return required == "9.0" }
+	tshockRuntimeInstalled = func(required string, _ dotnetRuntimeCheckMode) (bool, error) { return required == "9.0", nil }
 	t.Cleanup(func() { tshockRuntimeInstalled = oldRuntimeCheck })
 
 	writeTShockCoreFiles(t, tshockDir)
@@ -166,7 +169,7 @@ func TestTShockCompletionMarkerRequiresCoreVersionAndRuntimeContract(t *testing.
 		t.Fatalf("unexpected completed installation detection: %#v", detection)
 	}
 
-	tshockRuntimeInstalled = func(string) bool { return false }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return false, nil }
 	detection = inspectTShockInstallation(tshockDir)
 	if detection.State != "runtime-missing" || detection.Installed || detection.RuntimeReady {
 		t.Fatalf("missing runtime must not report installed: %#v", detection)

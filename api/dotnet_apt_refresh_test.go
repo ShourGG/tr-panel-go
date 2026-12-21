@@ -131,6 +131,42 @@ func TestDotNetRefreshIgnoresWarningsThatNameTheDotNetSource(t *testing.T) {
 	})
 }
 
+// A failed strict update that names its sources only in warnings goes on when
+// a warning reports a fetch failure (apt without APT::Update::Error-Mode=any).
+// v1.5.7 review: any warning with a URL used to count, so a legacy-keyring
+// notice turned a failure that names no source into "ignored" sources.
+func TestDotNetRefreshTakesOnlyFetchFailureWarningsForFailedSources(t *testing.T) {
+	t.Run("fetch failure", func(t *testing.T) {
+		runner, dir, progress := newHelperPackageCommandRunner(t, "update-other-source-fails-only-in-warnings")
+		warning, _, err := runner.refreshDotNetPackageLists(92, "更新软件包列表", ubuntuDotNetAptSources)
+		if err != nil {
+			t.Fatalf("refresh stopped at an unrelated source: %v", err)
+		}
+		if !strings.HasPrefix(warning, "W: Failed to fetch https://download.docker.com/") {
+			t.Fatalf("ignored sources = %q, want the Docker source", warning)
+		}
+		requireHelperCalls(t, dir, strictAptUpdateCall, lenientAptUpdateCall)
+		if !strings.Contains(progress.all(), "与 .NET 无关") {
+			t.Fatalf("progress does not report the ignored source:\n%s", progress.all())
+		}
+	})
+
+	t.Run("keyring notice", func(t *testing.T) {
+		runner, dir, progress := newHelperPackageCommandRunner(t, "update-unknown-failure-key-warning")
+		warning, output, err := runner.refreshDotNetPackageLists(92, "更新软件包列表", ubuntuDotNetAptSources)
+		if err == nil || !strings.Contains(output, "Post-Invoke-Success") {
+			t.Fatalf("error = %v, output %q, want the failure with apt's output", err, output)
+		}
+		if warning != "" {
+			t.Fatalf("ignored sources = %q, want none", warning)
+		}
+		requireHelperCalls(t, dir, strictAptUpdateCall)
+		if strings.Contains(progress.all(), "已忽略") {
+			t.Fatalf("progress reports a keyring notice as an ignored source:\n%s", progress.all())
+		}
+	})
+}
+
 func TestUbuntuDotNetInstallFailureNamesTheIgnoredSources(t *testing.T) {
 	runner, _, _ := newHelperPackageCommandRunner(t, "update-other-source-fails-install-fails")
 	err := runUbuntuDotNetInstallSteps(runner, "ubuntu 24.04", "ppa:dotnet/backports", "9.0")
@@ -345,8 +381,21 @@ func TestAptUpdateSourceFailureLines(t *testing.T) {
 	if len(lines) != 2 || !strings.HasPrefix(lines[0], "Err:2 https://download.docker.com/") || !strings.HasPrefix(lines[1], "E: Failed to fetch https://download.docker.com/") {
 		t.Fatalf("failure lines = %q", lines)
 	}
-	if warnings := aptUpdateSourceWarningLines(output); len(warnings) != 1 || !strings.HasPrefix(warnings[0], "W: https://ppa.launchpadcontent.net/dotnet/") {
-		t.Fatalf("warning lines = %q", warnings)
+	// Only warnings that report a fetch failure count as failed sources; the
+	// legacy-keyring notice names a source that was refreshed.
+	if warnings := aptUpdateFetchWarningLines(output); len(warnings) != 0 {
+		t.Fatalf("fetch failure warnings = %q, want none", warnings)
+	}
+	fetchWarnings := aptUpdateFetchWarningLines(strings.Join([]string{
+		"W: https://download.docker.com/linux/ubuntu/dists/noble/InRelease: Key is stored in legacy trusted.gpg keyring (/etc/apt/trusted.gpg)",
+		"W: Failed to fetch https://download.docker.com/linux/ubuntu/dists/noble/InRelease  Could not connect to download.docker.com:443",
+		"W: GPG error: https://download.docker.com/linux/ubuntu noble InRelease: The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 7EA0A9C3F273FCD8",
+		"W: 无法下载 http://mirrors.aliyun.com/ubuntu/dists/noble/InRelease  无法发起与 mirrors.aliyun.com:80 (203.0.113.7) 的连接",
+		"W: Some index files failed to download. They have been ignored, or old ones used instead.",
+		"E: Failed to fetch https://packages.microsoft.com/repos/code/dists/stable/InRelease  404  Not Found",
+	}, "\n"))
+	if len(fetchWarnings) != 2 || !strings.HasPrefix(fetchWarnings[0], "W: Failed to fetch https://download.docker.com/") || !strings.HasPrefix(fetchWarnings[1], "W: 无法下载 http://mirrors.aliyun.com/") {
+		t.Fatalf("fetch failure warnings = %q", fetchWarnings)
 	}
 	if mentionsAptSource(lines, ubuntuDotNetAptSources) {
 		t.Fatal("a warning about the .NET PPA was taken for a .NET source failure")

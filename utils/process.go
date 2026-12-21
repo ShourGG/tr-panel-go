@@ -477,6 +477,19 @@ func SeedProcessGeneration(roomID int, persistedGeneration uint64) {
 	processMu.Unlock()
 }
 
+// ProcessGenerationFloorForTest reports the room's current in-memory
+// generation floor (the next start allocates floor+1). It is read-only and the
+// panel never calls it. The floor is process-global, keyed only by room ID,
+// and never lowered, while every test database hands out room IDs from 1, so
+// tests in other packages that assert exact generations use it to compute
+// their expectation relative to the floor left by earlier tests or -count
+// iterations.
+func ProcessGenerationFloorForTest(roomID int) uint64 {
+	processMu.RLock()
+	defer processMu.RUnlock()
+	return processGenerations[roomID]
+}
+
 // lockProcessStart serializes registration and, when replacing a naturally
 // exited process, takes that process's command lease before the registry lock.
 // This lock order matches command send (lease, then registry) and prevents the
