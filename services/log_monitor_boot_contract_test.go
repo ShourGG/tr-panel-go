@@ -109,6 +109,13 @@ func TestParseLogMonitorEventRecognizesBootLines(t *testing.T) {
 			wantEndpoint: "198.51.100.7:7000",
 		},
 		{
+			name:         "Terraria 1.4.4.9 Chinese boot without 被",
+			serverType:   "tshock",
+			line:         "[STDOUT] 127.0.0.60:43787已踢出：踢出：密码错误",
+			wantKind:     logMonitorEventBooted,
+			wantEndpoint: "127.0.0.60:43787",
+		},
+		{
 			name:         "TShock Chinese boot with a colon in the reason",
 			serverType:   "tshock",
 			line:         "[STDOUT] 198.51.100.7:7000已被踢出：Banned: x",

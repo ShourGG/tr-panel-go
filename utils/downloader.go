@@ -93,6 +93,7 @@ func DownloadOnce(url string, filePath string, limits DownloadLimits) error {
 }
 
 var defaultGitHubMirrors = []string{
+	"https://gh-proxy.org/",
 	"https://ghfast.top/",
 	"https://cors.isteed.cc/",
 	"https://gh.noki.icu/",

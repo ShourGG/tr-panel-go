@@ -24,7 +24,7 @@ import (
 // steamcmd_setup_log_contract_test.go and never run dpkg or apt-get.
 
 const (
-	steamCMDUpdateCall  = "apt-get update -qq"
+	steamCMDUpdateCall  = "apt-get update -q"
 	steamCMDInstallCall = "apt-get install -y lib32gcc-s1 lib32stdc++6"
 
 	// apt's default mode: a fetch failure is a warning unless it persists (a
@@ -763,6 +763,39 @@ func TestSteamCMDDistroArchiveAptSources(t *testing.T) {
 		}
 		if got := mentionsDistroArchiveAptI386Index([]string{tc.line}, tc.codename); got != tc.i386 {
 			t.Errorf("i386 index of the archive in %q (codename %q) = %v, want %v", tc.line, tc.codename, got, tc.i386)
+		}
+	}
+}
+
+// QA run-3-matrix M2: when one repository lacks a Release file, real Ubuntu
+// 24.04 "apt-get update -q" exits 100 before ListUpdate emits W: lines, so a
+// second unreachable repository only appears as an "Err:" line (which -qq
+// suppressed). Both unrelated repositories must be named in the warning.
+func TestSteamCMDRefreshNamesErrAndERepositoriesFromQuietLevelOneOutput(t *testing.T) {
+	useSteamCMDDistroCodename(t, "noble")
+	realUpdateQOutput := aptOutput(
+		"Ign:1 http://127.0.0.1:9/nonexistent stable InRelease",
+		"Hit:2 http://archive.ubuntu.com/ubuntu noble InRelease",
+		"Ign:6 https://packages.microsoft.com/repos/trqa-nonexistent stable InRelease",
+		"Err:7 https://packages.microsoft.com/repos/trqa-nonexistent stable Release",
+		"  404  Not Found [IP: 13.107.246.74 443]",
+		"Err:1 http://127.0.0.1:9/nonexistent stable InRelease",
+		"  Could not connect to 127.0.0.1:9 (127.0.0.1). - connect (111: Connection refused)",
+		"E: The repository 'https://packages.microsoft.com/repos/trqa-nonexistent stable Release' does not have a Release file.",
+	)
+	useFakeSteamCMDPackageCommands(t, func(args []string) (string, error) {
+		if strings.Join(args, " ") == steamCMDUpdateCall {
+			return realUpdateQOutput, errors.New("exit status 100")
+		}
+		return "ok", nil
+	})
+	logs := capturePanelLog(t)
+	if err := runSteamCMDDependencySteps(func(int, int, string) {}); err != nil {
+		t.Fatalf("unrelated broken sources stopped setup: %v", err)
+	}
+	for _, want := range []string{"packages.microsoft.com/repos/trqa-nonexistent", "http://127.0.0.1:9/nonexistent"} {
+		if !strings.Contains(logs.String(), steamCMDUnrelatedWarningLog) || !strings.Contains(logs.String(), want) {
+			t.Fatalf("warning log missing %q:\n%s", want, logs.String())
 		}
 	}
 }

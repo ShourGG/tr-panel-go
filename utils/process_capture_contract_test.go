@@ -194,7 +194,7 @@ func TestFramedOutputReaderWritesClassPrefixesAndExactOffsets(t *testing.T) {
 		process.readFramedOutput(pipeReader, "STDOUT")
 		close(done)
 	}()
-	padded := "<bob> " + strings.Repeat("A", 249) + "\n"
+	padded := "<bob> " + strings.Repeat("A", 1017) + "\n"
 	writes := []string{
 		"\xEF\xBB\xBF", "\xEF\xBB\xBF", "Error Logging Enabled.\n",
 		"正在侦听端口7777\n",
@@ -314,21 +314,21 @@ func TestCaptureTrustDropRecordsItsLogOffset(t *testing.T) {
 	}
 }
 
-// Tu stays at the .NET default for every server type until QA records a
-// larger console buffer for it.
+// Tu stays at the .NET default unless QA has recorded a larger console buffer
+// for the server type (vanilla Mono = 1024 units -> Tu = 1022).
 func TestConsoleBufferUnitsOnlyRaiseTuFromTheQATable(t *testing.T) {
-	for _, serverType := range []string{"vanilla", "tmodloader", "tshock", ""} {
+	if got := outputFramerPolicyFor("Vanilla", "STDOUT").fullUnits; got != 1022 {
+		t.Fatalf("vanilla with QA-measured 1024-unit Mono buffer: fullUnits=%d, want 1022", got)
+	}
+	for _, serverType := range []string{"tmodloader", "tshock", ""} {
 		if got := outputFramerPolicyFor(serverType, "STDOUT").fullUnits; got != defaultOutputFullUnits {
-			t.Fatalf("%q fullUnits=%d, want %d until QA measures the buffer", serverType, got, defaultOutputFullUnits)
+			t.Fatalf("%q fullUnits=%d, want %d (.NET 256-unit buffer)", serverType, got, defaultOutputFullUnits)
 		}
 	}
-	consoleBufferUnitsByQA["vanilla"] = 1024
-	t.Cleanup(func() { delete(consoleBufferUnitsByQA, "vanilla") })
-	if got := outputFramerPolicyFor("Vanilla", "STDOUT").fullUnits; got != 1022 {
-		t.Fatalf("vanilla with a measured 1024-unit buffer: fullUnits=%d, want 1022", got)
-	}
-	if got := outputFramerPolicyFor("tmodloader", "STDOUT").fullUnits; got != defaultOutputFullUnits {
-		t.Fatalf("tmodloader fullUnits=%d", got)
+	consoleBufferUnitsByQA["custom-test"] = 512
+	t.Cleanup(func() { delete(consoleBufferUnitsByQA, "custom-test") })
+	if got := outputFramerPolicyFor("custom-test", "STDOUT").fullUnits; got != 510 {
+		t.Fatalf("custom-test fullUnits=%d, want 510", got)
 	}
 }
 

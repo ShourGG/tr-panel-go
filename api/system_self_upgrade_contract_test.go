@@ -278,9 +278,9 @@ func TestInstallVerifiedPanelReleaseInstallsBinaryMatchingSHA256SUMS(t *testing.
 // first and never from a mirror on the host of the proxy that served the
 // release JSON, whatever scheme, port or path that mirror uses.
 func TestPanelChecksumsSourcesSkipTheReleaseJSONProxy(t *testing.T) {
-	cfg := &config.Config{UseGitHubMirror: true, GitHubMirrorURL: "https://ghfast.top/", GitHubMirrorAllowedRepos: []string{"ShourGG/tr-panel-go"}}
+	cfg := &config.Config{UseGitHubMirror: true, GitHubMirrorURL: "https://gh-proxy.org/", GitHubMirrorAllowedRepos: []string{"ShourGG/tr-panel-go"}}
 	sources := panelUpgradeSources(cfg, testReleaseAssets+"/SHA256SUMS")
-	if want := []string{"https://ghfast.top/", "https://cors.isteed.cc/", "https://gh.noki.icu/", ""}; !slices.Equal(sources, want) {
+	if want := []string{"https://gh-proxy.org/", "https://ghfast.top/", "https://cors.isteed.cc/", "https://gh.noki.icu/", ""}; !slices.Equal(sources, want) {
 		t.Fatalf("panelUpgradeSources = %q, want %q", sources, want)
 	}
 	tests := []struct {
@@ -288,9 +288,9 @@ func TestPanelChecksumsSourcesSkipTheReleaseJSONProxy(t *testing.T) {
 		sources       []string
 		want          []string
 	}{
-		{releaseSource: releaseSourceGitHubAPI, sources: sources, want: []string{"", "https://ghfast.top/", "https://cors.isteed.cc/", "https://gh.noki.icu/"}},
-		{releaseSource: "https://cors.isteed.cc/", sources: sources, want: []string{"", "https://ghfast.top/", "https://gh.noki.icu/"}},
-		{releaseSource: "https://gh.noki.icu/", sources: sources, want: []string{"", "https://ghfast.top/", "https://cors.isteed.cc/"}},
+		{releaseSource: releaseSourceGitHubAPI, sources: sources, want: []string{"", "https://gh-proxy.org/", "https://ghfast.top/", "https://cors.isteed.cc/", "https://gh.noki.icu/"}},
+		{releaseSource: "https://cors.isteed.cc/", sources: sources, want: []string{"", "https://gh-proxy.org/", "https://ghfast.top/", "https://gh.noki.icu/"}},
+		{releaseSource: "https://gh.noki.icu/", sources: sources, want: []string{"", "https://gh-proxy.org/", "https://ghfast.top/", "https://cors.isteed.cc/"}},
 		{
 			releaseSource: "https://cors.isteed.cc/",
 			sources:       []string{"https://CORS.isteed.cc:443/mirror/", "http://cors.isteed.cc/", "https://cors.isteed.cc.:8443/", "https://cors.isteed.cc.example/", "https://isteed.cc/", ""},

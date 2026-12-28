@@ -73,12 +73,13 @@ func framingTrustedForServerType(serverType string) bool {
 // sizes, in UTF-16 units, that QA has measured per server type (checks A3
 // and A16 of the v1.5.7 log design: strace of long chats). A type without an
 // entry uses defaultOutputFullUnits, which is right for the smallest buffer
-// in use (.NET, 256 units). Vanilla runs on Mono, whose buffer is believed
-// to be 1024 units; until QA confirms that, a vanilla chat of about 248
-// characters or more makes the next real join or leave Uncertain. Never add
-// an entry larger than the measured buffer: a mid-call flush shorter than Tu
-// would make a newline-injected line Whole.
-var consoleBufferUnitsByQA = map[string]int{}
+// in use (.NET 6/8/9 on TShock 5, tModLoader and TShock 6: 256 units).
+// Vanilla runs on Mono, whose 1024-unit console buffer QA verified via strace
+// on vanilla 1.4.6.2. Never add an entry larger than the measured buffer: a
+// mid-call flush shorter than Tu would make a newline-injected line Whole.
+var consoleBufferUnitsByQA = map[string]int{
+	"vanilla": 1024,
+}
 
 // outputFramerPolicyFor returns the framer policy of one stream of a room
 // process. Every server type the panel runs prints the ": " prompt.

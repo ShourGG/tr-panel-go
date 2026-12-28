@@ -408,14 +408,30 @@ func (evidence *roomPlayerEvidence) propagate(pending *[]pendingPlayerConnection
 			}
 		}
 	}
-	if len(evidence.ambiguities) > 0 {
+	if len(evidence.ambiguities) > 0 && len(*pending) > 0 {
+		pendingIDs := make(map[uint64]struct{}, len(*pending))
+		for _, entry := range *pending {
+			pendingIDs[entry.id] = struct{}{}
+		}
 		owned := make(map[uint64]struct{})
+		activeCount := 0
 		for _, ambiguity := range evidence.ambiguities {
+			touchesPending := false
+			for id := range ambiguity.candidates {
+				if _, ok := pendingIDs[id]; ok {
+					touchesPending = true
+					break
+				}
+			}
+			if !touchesPending {
+				continue
+			}
+			activeCount++
 			for id := range ambiguity.candidates {
 				owned[id] = struct{}{}
 			}
 		}
-		if len(owned) == len(evidence.ambiguities) {
+		if activeCount > 0 && len(owned) == activeCount {
 			kept := (*pending)[:0:0]
 			for _, entry := range *pending {
 				if _, isOwned := owned[entry.id]; !isOwned {

@@ -1256,7 +1256,7 @@ refresh_package_lists() {
     shift
     APT_STALE_ARCHIVE_SOURCES=""
     APT_IGNORED_SOURCES=""
-    output=$(apt-get "$@" update -qq 2>&1) || status=$?
+    output=$(apt-get "$@" update -q 2>&1) || status=$?
     [ -z "$output" ] || printf '%s\n' "$output" >&2
     fetch_warnings=$(apt_update_fetch_warning_lines "$output")
     if [ "$status" -ne 0 ]; then

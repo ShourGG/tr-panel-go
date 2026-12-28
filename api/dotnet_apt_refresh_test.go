@@ -14,8 +14,8 @@ import (
 // must keep that working while still failing early for the .NET source.
 
 const (
-	strictAptUpdateCall  = "apt-get update -qq -o APT::Update::Error-Mode=any | https_proxy="
-	lenientAptUpdateCall = "apt-get update -qq | https_proxy="
+	strictAptUpdateCall  = "apt-get update -q -o APT::Update::Error-Mode=any | https_proxy="
+	lenientAptUpdateCall = "apt-get update -q | https_proxy="
 )
 
 func requireHelperCalls(t *testing.T, dir string, want ...string) {

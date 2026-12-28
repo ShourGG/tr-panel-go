@@ -578,3 +578,37 @@ func runJoinAddressSimulation(t *testing.T, rng *rand.Rand, serverType string, c
 	}
 	return resolvedSessions, emptySessions
 }
+
+// QA v5e2-stale: an older unresolved ambiguity whose candidate sockets have
+// all aged out of pending must not disable saturation for later joins.
+func TestExpiredAmbiguityDoesNotBreakPendingSaturation(t *testing.T) {
+	fixture := newLogMonitorLineFixture(t, "vanilla", 1)
+	room := fixture.rooms[0]
+	start := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+
+	fixture.feedTimed(room, start,
+		// Earlier unresolved ambiguity: .55 orphan + .56 Normal56.
+		timedRoomLine{"[STDOUT] 127.0.0.55:1000正在连接……", 0},
+		timedRoomLine{"[STDOUT] 127.0.0.56:1001正在连接……", 100 * time.Millisecond},
+		timedRoomLine{"[STDOUT] Normal56已加入。", time.Second},
+		// After pendingPlayerConnectionMaxAge (3m), both .55 and .56 have aged
+		// out of pending. An uncertain connect line arrives for dan, dan joins
+		// (saturating that uncertain entry), and then solostale connects and
+		// joins alone.
+		timedRoomLine{"[STDOUT?] 127.0.0.85:2000正在连接……", 4 * time.Minute},
+		timedRoomLine{"[STDOUT] dan已加入。", time.Second},
+		timedRoomLine{"[STDOUT] 127.0.0.84:2001正在连接……", 2 * time.Second},
+		timedRoomLine{"[STDOUT] solostale已加入。", time.Second},
+	)
+
+	got := fixture.sessionIPs(t)
+	if want := []string{""}; !reflect.DeepEqual(got["Normal56"], want) {
+		t.Fatalf("Normal56 sessions = %v, want %v", got["Normal56"], want)
+	}
+	if want := []string{""}; !reflect.DeepEqual(got["dan"], want) {
+		t.Fatalf("dan sessions = %v, want %v", got["dan"], want)
+	}
+	if want := []string{"127.0.0.84"}; !reflect.DeepEqual(got["solostale"], want) {
+		t.Fatalf("solostale sessions = %v, want %v (stale ambiguity broke saturation)", got["solostale"], want)
+	}
+}

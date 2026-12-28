@@ -122,10 +122,12 @@ const (
 	maxCapturedLineBytes = 64<<10 - 64
 )
 
-// outputListeningBannerRegexp is the server's "Listening on port" line. It is
-// one Console.WriteLine printed before any socket exists, so no player can
-// influence it; the stdout self-test checks how it was captured.
-var outputListeningBannerRegexp = regexp.MustCompile(`^(?:正在侦听端口|Listening on port )\d+$`)
+// outputListeningBannerRegexp is the server's "Listening on port" line
+// (Terraria 1.4.4.9 zh-Hans "侦听端口<port>", 1.4.5+ "正在侦听端口<port>",
+// English "Listening on port <port>"). It is one Console.WriteLine printed
+// before any socket exists, so no player can influence it; the stdout
+// self-test checks how it was captured.
+var outputListeningBannerRegexp = regexp.MustCompile(`^(?:(?:正在)?侦听端口|Listening on port )\d+$`)
 
 func isOutputListeningBanner(content []byte) bool {
 	return outputListeningBannerRegexp.Match(content)

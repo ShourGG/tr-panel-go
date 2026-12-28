@@ -44,7 +44,7 @@
             <p class="text-sm text-muted-foreground">{{ t('install.serverTargetsDesc') }}</p>
           </div>
 
-          <div class="mb-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-semibold text-destructive">
+          <div class="mb-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-semibold text-destructive dark:text-red-400">
             <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
             <span>{{ t('install.guideMutualDesc') }}</span>
           </div>
@@ -857,7 +857,7 @@ const getCardNote = (game: (typeof gameCards.value)[number]) => {
   return t('install.upToDate')
 }
 const getCardNoteClass = (type: GameType) => {
-  if (getConflictText(type)) return 'border border-destructive/30 bg-destructive/10 text-destructive text-sm font-semibold'
+  if (getConflictText(type)) return 'border border-destructive/30 bg-destructive/10 text-destructive dark:text-red-400 text-sm font-semibold'
   if (hasRuntimeRepairIssue(type) || isTShockLeftover(type) || isTShockRuntimeCheckTimedOut(type)) return 'bg-amber-500/10 text-amber-600 dark:text-amber-500'
   if (installing.value[type] || updating.value[type] || repairing.value[type] || isActionLocked(type) || (gameInfo.value[type].installed && gameInfo.value[type].updateAvailable)) return 'bg-primary/10 text-primary-foreground dark:text-primary'
   if (gameInfo.value[type].installed) return 'bg-green-500/10 text-green-600 dark:text-green-500'

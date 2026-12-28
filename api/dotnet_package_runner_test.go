@@ -452,7 +452,7 @@ func TestUbuntuDotNetInstallRefreshesWithErrorModeAny(t *testing.T) {
 	want := []string{
 		"apt-get install -y --no-install-recommends software-properties-common | https_proxy=",
 		"add-apt-repository -y --no-update ppa:dotnet/backports | https_proxy=",
-		"apt-get update -qq -o APT::Update::Error-Mode=any | https_proxy=",
+		"apt-get update -q -o APT::Update::Error-Mode=any | https_proxy=",
 		"apt-get install -y dotnet-runtime-9.0 | https_proxy=",
 	}
 	if strings.Join(calls, "\n") != strings.Join(want, "\n") {

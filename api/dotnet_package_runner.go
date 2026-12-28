@@ -29,12 +29,14 @@ const (
 // aptUpdateArgs makes apt-get update fail when any source cannot be fetched.
 // By default apt only warns, and an unreachable .NET source surfaces later as
 // "Unable to locate package dotnet-runtime-X". refreshDotNetPackageLists
-// limits the hard failure to the .NET sources.
-var aptUpdateArgs = []string{"update", "-qq", "-o", "APT::Update::Error-Mode=any"}
+// limits the hard failure to the .NET sources. -q (quiet level 1) suppresses
+// interactive progress percentages while keeping Err:, W: and E: lines (-qq
+// suppresses Err: lines on Ubuntu/Debian apt).
+var aptUpdateArgs = []string{"update", "-q", "-o", "APT::Update::Error-Mode=any"}
 
 // aptUpdateLenientArgs is apt's default: a source that cannot be fetched is a
 // warning, and the lists of every other source are still refreshed.
-var aptUpdateLenientArgs = []string{"update", "-qq"}
+var aptUpdateLenientArgs = []string{"update", "-q"}
 
 // ubuntuDotNetAptSources identify the source the Ubuntu install and repair set
 // up, the dotnet/backports PPA (current and old Launchpad host), in apt-get
@@ -130,8 +132,8 @@ func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel
 // aptUpdateSourceFailureLines returns the error lines of failed apt-get update
 // output that name a source by URL ("E: Failed to fetch https://...",
 // "E: The repository 'https://...' ...", "Err:3 https://..."). Warnings
-// ("W: ...") are not failures; progress lines of successful fetches are not
-// either, and with -qq apt does not print them anyway.
+// ("W: ...") are not failures; progress lines of successful fetches ("Hit:",
+// "Get:", "Ign:") do not match E: or Err:.
 func aptUpdateSourceFailureLines(output string) []string {
 	return aptUpdateSourceLines(output, "E:", "Err:")
 }

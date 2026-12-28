@@ -137,7 +137,7 @@ var (
 	// vanilla chat line, never starts with "<". Groups: the text in front of
 	// the reason, the endpoint.
 	playerBootRegexp        = regexp.MustCompile(`^(([^\s<>]+?)(?i: was booted)):(?:\s|$)`)
-	chinesePlayerBootRegexp = regexp.MustCompile(`^(([^\s<>]+?)已被踢出)：`)
+	chinesePlayerBootRegexp = regexp.MustCompile(`^(([^\s<>]+?)已(?:被)?踢出)：`)
 	// Terraria LegacyMultiplayer.19/20: "{0} has joined." / "{0} has left."
 	// (zh-Hans "{0}已加入。" / "{0}已离开。"). TShock replaces the join with
 	// its own "{0} has joined." ("{0}进入了游戏。"), with GeoIP enabled
@@ -961,7 +961,7 @@ func (m *LogMonitor) roomPlayerCouldHaveTyped(roomID int, lineHead string) bool 
 // that cannot be checked.
 func (m *LogMonitor) roomPlayerCouldHaveSpokenBoot(roomID int, endpoint, speaker string) bool {
 	return m.roomOnlinePlayerNameMatches(roomID, func(name string) bool {
-		holdsSentence := strings.Contains(name, "已被踢出") || strings.Contains(strings.ToLower(name), "was booted")
+		holdsSentence := strings.Contains(name, "已被踢出") || strings.Contains(name, "已踢出") || strings.Contains(strings.ToLower(name), "was booted")
 		return holdsSentence && strings.Contains(name, endpoint) && strings.Contains(speaker, name)
 	})
 }

@@ -21,8 +21,8 @@ const between = (start, end) => {
   return source.slice(from, to)
 }
 
-const destructiveTokens = ['border-destructive/30', 'bg-destructive/10', 'text-destructive']
-const conflictNoteClass = 'border border-destructive/30 bg-destructive/10 text-destructive text-sm font-semibold'
+const destructiveTokens = ['border-destructive/30', 'bg-destructive/10', 'text-destructive', 'dark:text-red-400']
+const conflictNoteClass = 'border border-destructive/30 bg-destructive/10 text-destructive dark:text-red-400 text-sm font-semibold'
 const conflictMessage = '当前检测到 TShock 5，此卡片对应 TShock 6；两个版本共享同一目录，只能安装一个，请先在 TShock 5 卡片上卸载。'
 
 function cards(tshock5, tshock6) {

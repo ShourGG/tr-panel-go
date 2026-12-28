@@ -41,7 +41,7 @@ INSTALL_OUTPUT=""
 apt-get() {
     local args="$*" call output=""
     case "$args" in
-        *" update -qq") call=update; output="$UPDATE_OUTPUT" ;;
+        *" update -q") call=update; output="$UPDATE_OUTPUT" ;;
         *" install -y --no-install-recommends --no-remove "*)
             call="install ${args##*--no-remove } (DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-})"
             output="$INSTALL_OUTPUT"

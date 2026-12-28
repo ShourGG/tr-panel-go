@@ -201,7 +201,7 @@ func TestFramerDropsOnlyAWholePromptWriteAtALineStart(t *testing.T) {
 	assertFramedLines(t, lines, whole("abc: "))
 
 	// The prompt is a whole call, so the call in front of it has ended.
-	full := "<bob> " + strings.Repeat("A", 300) + "\n"
+	full := "<bob> " + strings.Repeat("A", 1020) + "\n"
 	lines, _ = frameTestPackets(vanillaStdoutPolicy(), full, ": ", "Carol has joined.\n")
 	assertFramedLines(t, lines, part(strings.TrimSuffix(full, "\n")), whole("Carol has joined."))
 
@@ -216,8 +216,16 @@ func TestFramerDropsOnlyAWholePromptWriteAtALineStart(t *testing.T) {
 // F10/F11: fullness counts UTF-16 units; an astral character counts two,
 // and a write that is not valid UTF-8 is full.
 func TestFramerCountsUTF16UnitsForFullness(t *testing.T) {
-	lines, _ := frameTestPackets(vanillaStdoutPolicy(), strings.Repeat("中", 300)+"\n", "zed已加入。\n")
+	dotnet := outputFramerPolicyFor("tmodloader", "STDOUT")
+	lines, _ := frameTestPackets(dotnet, strings.Repeat("中", 300)+"\n", "zed已加入。\n")
 	assertFramedLines(t, lines, part(strings.Repeat("中", 300)), uncertain("zed已加入。"))
+
+	// Vanilla uses Mono's 1024-unit buffer (Tu = 1022), so a 300-char chat
+	// stays Whole and leaves the next real event Whole.
+	lines, _ = frameTestPackets(vanillaStdoutPolicy(), strings.Repeat("中", 300)+"\n", "zed已加入。\n")
+	assertFramedLines(t, lines, whole(strings.Repeat("中", 300)), whole("zed已加入。"))
+	lines, _ = frameTestPackets(vanillaStdoutPolicy(), strings.Repeat("中", 1021)+"\n", "zed已加入。\n")
+	assertFramedLines(t, lines, part(strings.Repeat("中", 1021)), uncertain("zed已加入。"))
 
 	if got := utf16Units([]byte("a中😀")); got != 4 {
 		t.Fatalf("utf16Units=%d, want 4", got)
@@ -231,7 +239,7 @@ func TestFramerCountsUTF16UnitsForFullness(t *testing.T) {
 		{strings.Repeat("A", 252) + "\n", false}, // 253 units
 		{"abc\xff\n", true},                      // invalid UTF-8
 	} {
-		lines, _ := frameTestPackets(vanillaStdoutPolicy(), testCase.packet, "zed已加入。\n")
+		lines, _ := frameTestPackets(dotnet, testCase.packet, "zed已加入。\n")
 		want := []framedTestLine{whole(strings.TrimSuffix(testCase.packet, "\n")), whole("zed已加入。")}
 		if testCase.full {
 			want = []framedTestLine{part(strings.TrimSuffix(testCase.packet, "\n")), uncertain("zed已加入。")}
@@ -453,6 +461,7 @@ func TestFramerBannerSelfTest(t *testing.T) {
 		want    CaptureTrust
 	}{
 		{"banner in one write", []string{"正在侦听端口7777\n"}, CaptureTrustVerified},
+		{"Terraria 1.4.4.9 Chinese banner", []string{"侦听端口28852\n"}, CaptureTrustVerified},
 		{"English banner", []string{"\xEF\xBB\xBF", "Server started\n", "Listening on port 7777\n"}, CaptureTrustVerified},
 		{"banner split over two reads", []string{"正在侦听端口", "7777\n"}, CaptureTrustUntrusted},
 		{"banner merged with the previous write", []string{"\n正在侦听端口7777\n"}, CaptureTrustUntrusted},

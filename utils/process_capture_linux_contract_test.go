@@ -63,7 +63,7 @@ func helperModeForPlatform(mode string) {
 // next line Uncertain; the prompt in its own write is dropped; the BOM
 // preambles write nothing.
 func TestPacketCaptureClassifiesARealChildsWrites(t *testing.T) {
-	padded := "<bob> " + strings.Repeat("A", 249) + "\n"
+	padded := "<bob> " + strings.Repeat("A", 1017) + "\n"
 	process, logPath := startCaptureHelper(t, 91901, "vanilla", map[string]string{
 		"GO_WANT_PROCESS_CAPTURE_HELPER": "writes",
 		"GO_PROCESS_CAPTURE_STDOUT": encodeCaptureWrites(
