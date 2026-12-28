@@ -73,7 +73,7 @@ func installDebianDotNetRuntime(runner *packageCommandRunner, action, runtimeVer
 		if _, ok := asPackageCommandActionError(err); ok || updateWarning == "" {
 			return err
 		}
-		return fmt.Errorf("%w%s", err, dotNetAptUpdateWarningHint(updateWarning))
+		return fmt.Errorf("%w%s", err, aptUpdateWarningHint(updateWarning))
 	}
 
 	ready, output, err := checkSpecificDotNetRuntime(runtimeVersion)

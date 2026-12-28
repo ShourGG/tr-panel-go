@@ -69,6 +69,31 @@ func roomLogFileModTime(roomID int) (time.Time, bool) {
 	return info.ModTime(), true
 }
 
+// roomRowQueryer is a *sql.DB or a *sql.Tx.
+type roomRowQueryer interface {
+	QueryRow(query string, args ...interface{}) *sql.Row
+}
+
+// loadPersistedRoomRuntimeIdentity reads the process identity (PID and
+// generation) the room row last persisted. A missing room has none.
+func loadPersistedRoomRuntimeIdentity(queryer roomRowQueryer, roomID int) (utils.ProcessIdentity, error) {
+	var persisted utils.ProcessIdentity
+	var generation int64
+	err := queryer.QueryRow(`
+		SELECT COALESCE(pid, 0), COALESCE(process_generation, 0) FROM rooms WHERE id = ?
+	`, roomID).Scan(&persisted.PID, &generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return utils.ProcessIdentity{}, nil
+	}
+	if err != nil {
+		return utils.ProcessIdentity{}, err
+	}
+	if generation > 0 {
+		persisted.Generation = uint64(generation)
+	}
+	return persisted, nil
+}
+
 // roomRuntimeEvidenceMatches reports whether exit evidence describes the
 // generation persisted for the room. A row that an explicit stop already
 // reset to PID 0 carries no identity; the evidence then belongs to the last
@@ -97,17 +122,10 @@ func roomRuntimeEvidenceMatches(persisted, evidence utils.ProcessIdentity) bool 
 //     start after upgrading has no heartbeat; the rooms were stopped by that
 //     restart moments earlier, so now is accurate there.
 func roomPlayerActivityEndTime(tx *sql.Tx, roomID int, now time.Time) time.Time {
-	var persisted utils.ProcessIdentity
-	var generation int64
-	err := tx.QueryRow(`
-		SELECT COALESCE(pid, 0), COALESCE(process_generation, 0) FROM rooms WHERE id = ?
-	`, roomID).Scan(&persisted.PID, &generation)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	persisted, err := loadPersistedRoomRuntimeIdentity(tx, roomID)
+	if err != nil {
 		log.Printf("[WARN] 读取房间 %d 运行身份失败，玩家会话按当前时间收尾: %v", roomID, err)
 		return now
-	}
-	if generation > 0 {
-		persisted.Generation = uint64(generation)
 	}
 
 	if exit, ok := lastRoomProcessExit(roomID); ok && roomRuntimeEvidenceMatches(persisted, exit.Identity) {

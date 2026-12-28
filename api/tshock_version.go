@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -28,7 +29,15 @@ var tshockRequiredCoreFiles = []string{
 	"ServerPlugins/TShockAPI.deps.json",
 }
 
-var tshockRuntimeInstalled = isRequiredDotNetRuntimeInstalled
+// tshockRuntimeInstalled checks the .NET runtime of an installed TShock; see
+// checkRequiredDotNetRuntime. Tests replace it.
+var tshockRuntimeInstalled = checkRequiredDotNetRuntime
+
+// tshockStateRuntimeCheckTimedOut is the installation state of a verified
+// TShock core whose .NET runtime could not be checked because dotnet did not
+// answer in time. Like "runtime-missing" it is not installed, but it does not
+// claim that the runtime is missing.
+const tshockStateRuntimeCheckTimedOut = "runtime-check-timeout"
 
 type tshockInstallationDetection struct {
 	State           string
@@ -57,7 +66,14 @@ func DetectTShockVersion(c *gin.Context) {
 	})
 }
 
+// inspectTShockInstallation inspects the TShock installation for an action
+// or a page that is not polled: the .NET runtime is checked by running dotnet
+// now (dotnetRuntimeCheckNow).
 func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
+	return inspectTShockInstallationWith(tshockPath, dotnetRuntimeCheckNow)
+}
+
+func inspectTShockInstallationWith(tshockPath string, runtimeCheck dotnetRuntimeCheckMode) tshockInstallationDetection {
 	info, err := os.Stat(tshockPath)
 	if err != nil || !info.IsDir() {
 		return tshockInstallationDetection{
@@ -116,7 +132,17 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 	}
 
 	requiredRuntime := getRequiredDotNetRuntime(version.Version)
-	runtimeReady := tshockRuntimeInstalled(requiredRuntime)
+	runtimeReady, runtimeErr := tshockRuntimeInstalled(requiredRuntime, runtimeCheck)
+	if errors.Is(runtimeErr, errStatusCommandTimedOut) {
+		return tshockInstallationDetection{
+			State:           tshockStateRuntimeCheckTimedOut,
+			Version:         version.Version,
+			RawVersion:      version.RawVersion,
+			RuntimeReady:    false,
+			VersionDetected: true,
+			Message:         version.Message + "，但 .NET " + requiredRuntime + " Runtime 检查超时：dotnet --list-runtimes 没有及时返回，暂时无法确认运行时是否就绪（这不表示缺少运行时）。请稍后重试；如果一直超时，请检查 dotnet 安装，例如是否位于无响应的网络挂载上。",
+		}
+	}
 	if !runtimeReady {
 		return tshockInstallationDetection{
 			State:           "runtime-missing",
@@ -159,19 +185,34 @@ func inspectTShockInstallation(tshockPath string) tshockInstallationDetection {
 // the installation result scoped to the card/request being rendered so a
 // detected TShock 6 install cannot make the TShock 5 card look installed.
 func tshockInstallationForTarget(detection tshockInstallationDetection, expectedMajor string) tshockInstallationDetection {
-	verifiedCore := detection.Installed || detection.State == "runtime-missing"
+	verifiedCore := detection.Installed || detection.State == "runtime-missing" || detection.State == tshockStateRuntimeCheckTimedOut
 	if expectedMajor == "" || !verifiedCore || detection.Version == "unknown" || detection.Version == expectedMajor {
 		return detection
 	}
 
+	message := "当前检测到 TShock " + detection.Version + "，此卡片对应 TShock " + expectedMajor + "；两个版本共享同一目录，只能安装一个，请先在 TShock " + detection.Version + " 卡片上卸载。"
+	if detection.State == tshockStateRuntimeCheckTimedOut {
+		// That card cannot offer an uninstall until the check answers.
+		message = "当前检测到 TShock " + detection.Version + "，此卡片对应 TShock " + expectedMajor + "；两个版本共享同一目录，只能安装一个。TShock " + detection.Version + " 的 .NET 运行时检查暂时超时，请稍后刷新页面；检查恢复后可在 TShock " + detection.Version + " 卡片上卸载。"
+	}
 	return tshockInstallationDetection{
 		State:           "conflict",
 		Version:         detection.Version,
 		RawVersion:      detection.RawVersion,
 		RuntimeReady:    detection.RuntimeReady,
 		VersionDetected: detection.VersionDetected,
-		Message:         "当前检测到 TShock " + detection.Version + "，此卡片对应 TShock " + expectedMajor + "；两个版本共享同一目录，只能安装一个，请先在 TShock " + detection.Version + " 卡片上卸载。",
+		Message:         message,
 	}
+}
+
+// tshockUnavailableResponse returns the HTTP status and the error message
+// for refusing an action that needs a usable TShock installation. A runtime
+// check that timed out is a temporary failure, not an unfinished install.
+func tshockUnavailableResponse(installation tshockInstallationDetection) (int, string) {
+	if installation.State == tshockStateRuntimeCheckTimedOut {
+		return http.StatusServiceUnavailable, installation.Message
+	}
+	return http.StatusConflict, "TShock 安装尚未完成：" + installation.Message
 }
 
 func tshockInstallConflict(gameType string) string {

@@ -29,12 +29,14 @@ const (
 // aptUpdateArgs makes apt-get update fail when any source cannot be fetched.
 // By default apt only warns, and an unreachable .NET source surfaces later as
 // "Unable to locate package dotnet-runtime-X". refreshDotNetPackageLists
-// limits the hard failure to the .NET sources.
-var aptUpdateArgs = []string{"update", "-qq", "-o", "APT::Update::Error-Mode=any"}
+// limits the hard failure to the .NET sources. -q (quiet level 1) suppresses
+// interactive progress percentages while keeping Err:, W: and E: lines (-qq
+// suppresses Err: lines on Ubuntu/Debian apt).
+var aptUpdateArgs = []string{"update", "-q", "-o", "APT::Update::Error-Mode=any"}
 
 // aptUpdateLenientArgs is apt's default: a source that cannot be fetched is a
 // warning, and the lists of every other source are still refreshed.
-var aptUpdateLenientArgs = []string{"update", "-qq"}
+var aptUpdateLenientArgs = []string{"update", "-q"}
 
 // ubuntuDotNetAptSources identify the source the Ubuntu install and repair set
 // up, the dotnet/backports PPA (current and old Launchpad host), in apt-get
@@ -94,9 +96,12 @@ func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel
 	}
 	if len(failures) == 0 {
 		// With Error-Mode=any apt reports every fetch failure as an error. If a
-		// failed update still names its sources only in warnings, keep the
-		// behaviour of v1.5.4: those sources do not stop the install.
-		failures = aptUpdateSourceWarningLines(output)
+		// failed update still names its sources only in "Failed to fetch"
+		// warnings, keep the behaviour of v1.5.4: those sources do not stop the
+		// install. Any other warning that names a source (a legacy keyring
+		// notice) does not say that it failed, so it leaves the failure
+		// unexplained.
+		failures = aptUpdateFetchWarningLines(output)
 	}
 	if len(failures) == 0 {
 		return "", output, err
@@ -127,15 +132,33 @@ func (r *packageCommandRunner) refreshDotNetPackageLists(progress int, stepLabel
 // aptUpdateSourceFailureLines returns the error lines of failed apt-get update
 // output that name a source by URL ("E: Failed to fetch https://...",
 // "E: The repository 'https://...' ...", "Err:3 https://..."). Warnings
-// ("W: ...") are not failures; progress lines of successful fetches are not
-// either, and with -qq apt does not print them anyway.
+// ("W: ...") are not failures; progress lines of successful fetches ("Hit:",
+// "Get:", "Ign:") do not match E: or Err:.
 func aptUpdateSourceFailureLines(output string) []string {
 	return aptUpdateSourceLines(output, "E:", "Err:")
 }
 
-// aptUpdateSourceWarningLines returns the "W:" lines that name a source by URL.
-func aptUpdateSourceWarningLines(output string) []string {
-	return aptUpdateSourceLines(output, "W:")
+// aptFetchFailureMarkers start apt's "Failed to fetch %s  %s" message, in
+// English and in apt's zh_CN translation.
+var aptFetchFailureMarkers = []string{"Failed to fetch ", "无法下载 "}
+
+// aptUpdateFetchWarningLines returns the "W:" lines in which apt reports that
+// it could not fetch a source ("W: Failed to fetch https://...  Could not
+// resolve ..."). In apt's default mode that is how a transient failure (a
+// timeout, a DNS failure) ends: apt keeps the lists it already has, and the
+// update still exits 0. Other warnings that name a source ("W: https://...:
+// Key is stored in legacy trusted.gpg keyring") do not mean it failed.
+func aptUpdateFetchWarningLines(output string) []string {
+	var lines []string
+	for _, line := range aptUpdateSourceLines(output, "W:") {
+		for _, marker := range aptFetchFailureMarkers {
+			if strings.Contains(line, marker) {
+				lines = append(lines, line)
+				break
+			}
+		}
+	}
+	return lines
 }
 
 func aptUpdateSourceLines(output string, prefixes ...string) []string {
@@ -168,9 +191,10 @@ func mentionsAptSource(lines []string, sources []string) bool {
 	return false
 }
 
-// dotNetAptUpdateWarningHint is appended to a later step's failure after
-// refreshDotNetPackageLists ignored sources that could not be fetched.
-func dotNetAptUpdateWarningHint(warning string) string {
+// aptUpdateWarningHint is appended to a later step's failure after
+// refreshDotNetPackageLists or refreshSteamCMDPackageLists went on although
+// sources could not be fetched.
+func aptUpdateWarningHint(warning string) string {
 	if warning == "" {
 		return ""
 	}

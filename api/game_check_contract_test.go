@@ -33,7 +33,7 @@ func TestCheckGameInstalledRecognizesLinuxTShockServer(t *testing.T) {
 	if err := writeTShockInstallCompleteMarker(tshockDir, "5.2.4"); err != nil {
 		t.Fatalf("create TShock completion marker: %v", err)
 	}
-	tshockRuntimeInstalled = func(string) bool { return true }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return true, nil }
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()

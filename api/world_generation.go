@@ -649,8 +649,8 @@ func buildWorldGenerationLaunch(job *worldGenerationJob) (worldGenerationLaunch,
 		tshockDir := filepath.Join(config.ServersDir, "tshock")
 		installation := inspectTShockInstallation(tshockDir)
 		if !installation.Installed {
-			return worldGenerationLaunch{}, newWorldGenerationRequestError(http.StatusConflict, "",
-				"TShock 安装尚未完成："+installation.Message)
+			status, message := tshockUnavailableResponse(installation)
+			return worldGenerationLaunch{}, newWorldGenerationRequestError(status, "", message)
 		}
 		command, args := tshockWorldGenerationCommand(tshockDir)
 		executable := command

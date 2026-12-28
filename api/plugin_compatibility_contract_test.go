@@ -35,7 +35,7 @@ func setupInstalledTShockForPluginCompatibilityTest(t *testing.T, major string) 
 		t.Fatalf("write completion marker: %v", err)
 	}
 	config.ServersDir = serversDir
-	tshockRuntimeInstalled = func(string) bool { return true }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return true, nil }
 	t.Cleanup(func() {
 		config.ServersDir = oldServersDir
 		tshockRuntimeInstalled = oldRuntimeCheck

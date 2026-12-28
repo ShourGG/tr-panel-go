@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"terraria-panel/db"
+	"terraria-panel/models"
 	"terraria-panel/roomcoord"
 	"terraria-panel/services"
 )
@@ -155,7 +156,7 @@ func closeRoomPlayerSessions(roomID int, endTime func(tx *sql.Tx) time.Time) err
 		if leaveTime.Before(session.joinTime) {
 			leaveTime = session.joinTime
 		}
-		duration := int(leaveTime.Sub(session.joinTime).Seconds())
+		duration := models.SessionSeconds(session.joinTime, leaveTime)
 
 		result, err := tx.Exec(`
 			UPDATE player_sessions
@@ -243,12 +244,30 @@ func roomLogTailPlayerLeaves(roomID int) map[string]time.Time {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		log.Printf("[WARN] 读取房间 %d 服务端类型失败，日志尾部按通用格式解析: %v", roomID, err)
 	}
-	leaves, err := services.PlayerLeavesInRoomLogTail(roomID, serverType)
+	leaves, err := services.PlayerLeavesInRoomLogTail(roomID, serverType, roomLogTailLineArrival(roomID))
 	if err != nil {
 		log.Printf("[WARN] 读取房间 %d 日志尾部失败，玩家会话按运行证据收尾: %v", roomID, err)
 		return nil
 	}
 	return leaves
+}
+
+// roomLogTailLineArrival returns when each line of the room's log reached the
+// panel, from the arrival journal of the exited process that wrote it, or nil
+// when the exit record does not belong to the generation the room row
+// persisted (another generation, or none after a panel restart); the tail
+// then dates leaves by the log's last write.
+func roomLogTailLineArrival(roomID int) func(endOffset int64) (time.Time, bool) {
+	persisted, err := loadPersistedRoomRuntimeIdentity(db.DB, roomID)
+	if err != nil {
+		log.Printf("[WARN] 读取房间 %d 运行身份失败，日志尾部的离开行按日志修改时间计: %v", roomID, err)
+		return nil
+	}
+	exit, ok := lastRoomProcessExit(roomID)
+	if !ok || !roomRuntimeEvidenceMatches(persisted, exit.Identity) {
+		return nil
+	}
+	return exit.LogLineArrival
 }
 
 // closeStalePlayerSessions runs once at panel startup and closes the open

@@ -127,6 +127,17 @@ func websocketLogFile(roomID int) string {
 	return config.RoomLogFile(roomID)
 }
 
+// websocketLogLine renders a line of websocketLogFile(roomID) for the web UI.
+// Room logs keep the capture class markers ("[STDOUT+] ", "[STDOUT?] ");
+// the console shows every captured line as "[STDOUT] " / "[STDERR] ". The
+// plugin server's PTY log (room 0) has no panel prefixes and is sent as is.
+func websocketLogLine(roomID int, line string) string {
+	if roomID == 0 {
+		return line
+	}
+	return utils.DisplayRoomLogLine(line)
+}
+
 func (c *Client) readPump() {
 	defer func() {
 		clientsMu.Lock()
@@ -187,7 +198,7 @@ func (c *Client) sendHistoryLogs() {
 		logMsg := map[string]interface{}{
 			"type":    "log",
 			"roomId":  c.roomID,
-			"message": line,
+			"message": websocketLogLine(c.roomID, line),
 			"time":    time.Now().Format("15:04:05"),
 		}
 		data, _ := json.Marshal(logMsg)
@@ -431,7 +442,7 @@ func (c *LogClient) tailLogs() {
 		}
 		logMsg := map[string]interface{}{
 			"type":         "log",
-			"message":      line.Text,
+			"message":      websocketLogLine(c.roomID, line.Text),
 			"lineComplete": true,
 			"time":         time.Now().Format("15:04:05"),
 		}
@@ -467,7 +478,7 @@ func (c *LogClient) sendHistoryLogs(logFile string) {
 	for _, line := range lines {
 		logMsg := map[string]interface{}{
 			"type":         "log",
-			"message":      line,
+			"message":      websocketLogLine(c.roomID, line),
 			"lineComplete": true,
 			"time":         time.Now().Format("15:04:05"),
 		}
@@ -527,7 +538,7 @@ func HandleServerLogs(c *gin.Context) {
 		for _, line := range lines {
 			queueServerMessage(map[string]interface{}{
 				"type":     "log",
-				"message":  line,
+				"message":  utils.DisplayRoomLogLine(line),
 				"roomName": fmt.Sprintf("Room %d", roomID),
 				"time":     time.Now().Format("15:04:05"),
 			})
@@ -580,7 +591,7 @@ func HandleServerLogs(c *gin.Context) {
 					}
 					queueServerMessage(map[string]interface{}{
 						"type":     "log",
-						"message":  line.Text,
+						"message":  utils.DisplayRoomLogLine(line.Text),
 						"roomName": fmt.Sprintf("Room %d", rid),
 						"time":     time.Now().Format("15:04:05"),
 					})

@@ -185,7 +185,18 @@ func requireInstalledRoomServer(c *gin.Context, serverType string) bool {
 		return false
 	}
 
-	installed, _ := inspectRoomServerInstallation(serverType)
+	installed, _, unknown := inspectRoomServerInstallation(serverType)
+	if unknown != "" {
+		// The check could not decide (dotnet did not answer in time); the
+		// server may well be installed, so this is a temporary failure.
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success":    false,
+			"code":       "SERVER_CHECK_TIMEOUT",
+			"serverType": serverType,
+			"message":    unknown,
+		})
+		return false
+	}
 	if !installed {
 		c.JSON(http.StatusConflict, gin.H{
 			"success":    false,
@@ -1156,7 +1167,8 @@ func startRoomUnlocked(c *gin.Context, id int) {
 		tshockDir := filepath.Join(config.ServersDir, "tshock")
 		installation := inspectTShockInstallation(tshockDir)
 		if !installation.Installed {
-			c.JSON(http.StatusConflict, models.ErrorResponse("TShock 安装尚未完成："+installation.Message))
+			status, message := tshockUnavailableResponse(installation)
+			c.JSON(status, models.ErrorResponse(message))
 			return
 		}
 		// Render the config before the room's TShock copy is touched, so an

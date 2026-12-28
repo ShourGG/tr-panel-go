@@ -10,8 +10,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -288,178 +286,12 @@ type RestartHandlerImpl struct {
 // Production wires this to the API's RestartRoom lifecycle so scheduled
 // restarts perform the same stop cleanup, player-activity finalization,
 // world/config/plugin preparation, and status transitions as manual restarts.
-// The local command builder remains available for isolated callers and
-// compatibility tests.
 func NewRestartHandler(roomStorage storage.RoomStorage, restarters ...func(roomID int) error) RestartHandler {
 	var restartRoom func(int) error
 	if len(restarters) > 0 {
 		restartRoom = restarters[0]
 	}
 	return &RestartHandlerImpl{roomStorage: roomStorage, restartRoom: restartRoom}
-}
-
-func restartRoomDirectory(roomID int) string {
-	return filepath.Join(config.DataDir, "rooms", fmt.Sprintf("room-%d", roomID))
-}
-
-func restartConfigFile(roomID int, suffix string) (string, error) {
-	configPath := filepath.Join(config.DataDir, "configs", fmt.Sprintf("room-%d-%s", roomID, suffix))
-	if _, err := os.Stat(configPath); err == nil {
-		return configPath, nil
-	}
-	fallback := filepath.Join(restartRoomDirectory(roomID), "config.txt")
-	if _, err := os.Stat(fallback); err == nil {
-		return fallback, nil
-	}
-	return "", fmt.Errorf("room configuration does not exist: %s", configPath)
-}
-
-func findRestartFile(root string, matches func(string) bool) (string, error) {
-	preferred := make([]string, 0, 3)
-	if strings.Contains(strings.ToLower(root), "vanilla") {
-		preferred = []string{"TerrariaServer.exe", "TerrariaServer", "TerrariaServer.bin.x86_64"}
-	} else {
-		preferred = []string{"TShock.Server", "TShock.Server.exe", "TShock.Server.dll"}
-	}
-	for _, name := range preferred {
-		path := filepath.Join(root, name)
-		if info, err := os.Stat(path); err == nil && !info.IsDir() && matches(path) {
-			return path, nil
-		}
-	}
-	var found string
-	err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if info.IsDir() || found != "" || !matches(path) {
-			return nil
-		}
-		found = path
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	if found == "" {
-		return "", fmt.Errorf("no supported server binary found under %s", root)
-	}
-	return found, nil
-}
-
-func buildRestartCommand(room *models.Room) (string, []string, string, error) {
-	if room == nil {
-		return "", nil, "", fmt.Errorf("room is nil")
-	}
-	roomDir := restartRoomDirectory(room.ID)
-	switch strings.ToLower(room.ServerType) {
-	case "vanilla":
-		serverDir := filepath.Join(config.ServersDir, "vanilla")
-		serverBin, err := findRestartFile(serverDir, func(path string) bool {
-			name := strings.ToLower(filepath.Base(path))
-			if !strings.HasPrefix(name, "terrariaserver") || strings.HasSuffix(name, ".dll") {
-				return false
-			}
-			if runtime.GOOS == "windows" {
-				return strings.HasSuffix(name, ".exe")
-			}
-			return !strings.HasSuffix(name, ".exe")
-		})
-		if err != nil {
-			return "", nil, "", err
-		}
-		configPath, err := restartConfigFile(room.ID, "config.txt")
-		if err != nil {
-			return "", nil, "", err
-		}
-		return serverBin, []string{"-config", configPath}, filepath.Dir(serverBin), nil
-
-	case "tmodloader":
-		tmodDir := filepath.Join(config.ServersDir, "tModLoader")
-		dllPath := filepath.Join(tmodDir, "tModLoader.dll")
-		if _, err := os.Stat(dllPath); err == nil {
-			args := []string{
-				dllPath,
-				"-server",
-				"-modpath", filepath.Join(roomDir, "Mods"),
-				"-tmlsavedirectory", roomDir,
-				"-port", strconv.Itoa(room.Port),
-				"-maxplayers", strconv.Itoa(room.MaxPlayers),
-				"-nosteam",
-			}
-			worldPath := filepath.Join(roomDir, "Worlds", room.WorldFile)
-			if _, err := os.Stat(worldPath); err != nil {
-				worldPath = filepath.Join(roomDir, room.WorldFile)
-			}
-			if _, err := os.Stat(worldPath); err == nil {
-				args = append(args, "-world", worldPath, "-autocreate", "0")
-			}
-			if room.Password != "" {
-				args = append(args, "-password", room.Password)
-			}
-			return "dotnet", args, tmodDir, nil
-		}
-		if runtime.GOOS == "windows" {
-			batchPath := filepath.Join(tmodDir, "start-tModLoaderServer.bat")
-			if _, err := os.Stat(batchPath); err == nil {
-				return "cmd.exe", []string{"/c", batchPath}, tmodDir, nil
-			}
-		}
-		return "", nil, "", fmt.Errorf("tModLoader server executable does not exist under %s", tmodDir)
-
-	case "tshock":
-		roomTShockDir := filepath.Join(roomDir, "tshock")
-		serverDir := roomTShockDir
-		serverPath, err := findRestartFile(serverDir, func(path string) bool {
-			name := strings.ToLower(filepath.Base(path))
-			switch name {
-			case "tshock.server.dll":
-				return true
-			case "tshock.server.exe":
-				return runtime.GOOS == "windows"
-			case "tshock.server":
-				return runtime.GOOS != "windows"
-			default:
-				return false
-			}
-		})
-		if err != nil {
-			serverDir = filepath.Join(config.ServersDir, "tshock")
-			serverPath, err = findRestartFile(serverDir, func(path string) bool {
-				name := strings.ToLower(filepath.Base(path))
-				switch name {
-				case "tshock.server.dll":
-					return true
-				case "tshock.server.exe":
-					return runtime.GOOS == "windows"
-				case "tshock.server":
-					return runtime.GOOS != "windows"
-				default:
-					return false
-				}
-			})
-		}
-		if err != nil {
-			return "", nil, "", err
-		}
-		configPath, err := restartConfigFile(room.ID, "tshock.properties")
-		if err != nil {
-			return "", nil, "", err
-		}
-		args := []string{
-			"-lang", "7",
-			"-config", configPath,
-			"-configpath", roomTShockDir,
-			"-worldpath", roomDir,
-			"-port", strconv.Itoa(room.Port),
-		}
-		if strings.EqualFold(filepath.Ext(serverPath), ".dll") {
-			return "dotnet", append([]string{serverPath}, args...), roomTShockDir, nil
-		}
-		return serverPath, args, roomTShockDir, nil
-	default:
-		return "", nil, "", fmt.Errorf("unsupported server type: %s", room.ServerType)
-	}
 }
 
 func (h *RestartHandlerImpl) RestartRoom(roomID int) error {

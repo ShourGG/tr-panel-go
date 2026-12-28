@@ -361,6 +361,24 @@
         <div v-else-if="upgradeStatus === 'success'" class="flex items-center gap-3 p-3 rounded-lg bg-green-500/10 border border-green-500/30">
           <CheckCircle2 class="w-5 h-5 text-green-500 shrink-0" />
           <span class="text-sm text-green-600 dark:text-green-400">{{ t('nav.upgradeSuccess') }}</span>
+          <button
+            v-if="upgradeMirrorChecksumsNote"
+            type="button"
+            class="ml-auto shrink-0 px-3 py-1.5 rounded-md text-xs font-medium bg-secondary hover:bg-secondary/80 transition-colors"
+            @click="reloadAfterUpgrade"
+          >
+            {{ t('nav.upgradeReloadNow') }}
+          </button>
+        </div>
+
+        <!-- The binary was only checked against a mirror's copy of SHA256SUMS: say so, and wait for the user before reloading. -->
+        <div
+          v-if="(upgradeStatus === 'restarting' || upgradeStatus === 'success') && upgradeMirrorChecksumsNote"
+          class="flex items-start gap-2 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30"
+          role="alert"
+        >
+          <AlertTriangle class="w-4 h-4 mt-0.5 text-amber-500 shrink-0" />
+          <span class="text-xs text-amber-700 dark:text-amber-400">{{ upgradeMirrorChecksumsNote }}</span>
         </div>
 
         <!-- Upgrade failed - show fallback -->
@@ -376,8 +394,10 @@
           <div class="space-y-2">
             <div class="text-xs font-medium text-foreground">{{ t('nav.upgradeCmd1') }}</div>
             <pre class="text-[11px] font-mono bg-secondary/80 p-2.5 rounded-md select-all cursor-pointer" title="Click to copy">./tr.sh\n# 选 [4] 更新面板</pre>
-            <div class="text-xs font-medium text-foreground mt-2">{{ t('nav.upgradeCmd2') }}</div>
-            <pre class="text-[11px] font-mono bg-secondary/80 p-2.5 rounded-md select-all cursor-pointer break-all" title="Click to copy">cd /opt/tr-panel && systemctl stop tr-panel && wget -O tr-panel.new {{ updateDownloadUrl || 'https://github.com/ShourGG/tr-panel-go/releases/latest/download/terraria-panel' }} && mv tr-panel.new tr-panel && chmod +x tr-panel && systemctl start tr-panel</pre>
+            <template v-if="manualUpgradeCommand">
+              <div class="text-xs font-medium text-foreground mt-2">{{ t('nav.upgradeCmd2') }}</div>
+              <pre class="text-[11px] font-mono bg-secondary/80 p-2.5 rounded-md select-all cursor-pointer break-all" title="Click to copy">{{ manualUpgradeCommand }}</pre>
+            </template>
           </div>
         </div>
       </div>
@@ -430,12 +450,14 @@ import {
   RefreshCw,
   Loader2,
   CheckCircle2,
-  XCircle
+  XCircle,
+  AlertTriangle
 } from 'lucide-vue-next'
 import Dialog from '@/components/ui/dialog/Dialog.vue'
 import { confirmDialog } from '@/components/ui/confirm'
 import api from '@/api/client'
 import { getUpdateInfo } from '@/api/system'
+import { buildManualUpgradeCommand } from '@/features/system/utils/panelUpgrade'
 // Modal.confirm 适配待接入，当前先使用标准 alert/confirm 和自定义输入弹窗。
 import { getUserInfo, removeToken, removeUserInfo } from '@/api/auth'
 import { useTheme } from '@/shared/composables/useTheme'
@@ -457,19 +479,41 @@ const toggleLang = () => {
 const userInfo = ref(getUserInfo())
 const showMobileMenu = ref(false)
 
-const CURRENT_VERSION = '1.5.6'
+const CURRENT_VERSION = '1.5.7'
 const GITHUB_REPO = 'https://github.com/ShourGG/tr-panel-go'
 const latestVersion = ref('')
 const hasUpdate = ref(false)
 const updateUrl = ref(GITHUB_REPO + '/releases')
 const updateDownloadUrl = ref('')
+const updateChecksumsUrl = ref('')
+const updateLatestTag = ref('')
+// The running version as the update check reports it (the backend's own
+// version; CURRENT_VERSION until a check has answered).
+const updateCurrentVersion = ref(CURRENT_VERSION)
 const releaseNotes = ref('')
 const updateChannel = ref<'stable' | 'dev'>('stable')
 const checkingUpdate = ref(false)
 const showUpgradeDialog = ref(false)
 const upgradeStatus = ref<'idle' | 'upgrading' | 'restarting' | 'success' | 'failed'>('idle')
 const upgradeError = ref('')
+// What the installed binary was verified against (POST /system/upgrade):
+// false when only a mirror's copy of SHA256SUMS could be fetched, which
+// proves the download intact but not that it is GitHub's release.
+const upgradeVerifiedByGitHub = ref(true)
+const upgradeChecksumsSource = ref('')
 let updateTimer: ReturnType<typeof setInterval> | null = null
+
+// Rebuilt from each update check, also while a failed upgrade stays on
+// screen: only for a release newer than the running version (the check's own
+// hasUpdate, and the same ordering again in buildManualUpgradeCommand), so a
+// later check announcing an older release clears it instead of offering a
+// downgrade.
+const manualUpgradeCommand = computed(() => hasUpdate.value
+  ? buildManualUpgradeCommand(updateDownloadUrl.value, updateChecksumsUrl.value, updateLatestTag.value, updateCurrentVersion.value)
+  : '')
+const upgradeMirrorChecksumsNote = computed(() => upgradeVerifiedByGitHub.value
+  ? ''
+  : t('nav.upgradeMirrorChecksumsOnly', { source: upgradeChecksumsSource.value || '?' }))
 
 const releaseNotesDisplay = computed(() => {
   const notes = releaseNotes.value.trim()
@@ -485,12 +529,27 @@ const checkForUpdate = async () => {
     latestVersion.value = data.latestVersion || CURRENT_VERSION
     updateUrl.value = data.updateUrl || GITHUB_REPO + '/releases'
     updateDownloadUrl.value = data.downloadUrl || ''
+    updateChecksumsUrl.value = data.checksumsUrl || ''
+    updateLatestTag.value = typeof data.latestTag === 'string' ? data.latestTag : ''
+    updateCurrentVersion.value = typeof data.currentVersion === 'string' && data.currentVersion ? data.currentVersion : CURRENT_VERSION
     releaseNotes.value = typeof data.releaseNotes === 'string' ? data.releaseNotes : ''
     hasUpdate.value = !!data.hasUpdate
   } catch {
     // silently fail if offline or rate-limited
   } finally {
     checkingUpdate.value = false
+  }
+}
+
+const reloadAfterUpgrade = () => window.location.reload()
+
+// The upgrade has finished. The page reloads on its own unless the binary was
+// only checked against a mirror's copy of SHA256SUMS: then the note stays up
+// until the user reloads.
+const finishUpgrade = (reloadDelay: number) => {
+  upgradeStatus.value = 'success'
+  if (!upgradeMirrorChecksumsNote.value) {
+    setTimeout(reloadAfterUpgrade, reloadDelay)
   }
 }
 
@@ -502,23 +561,25 @@ const waitForRestart = async (maxWait = 30000) => {
     try {
       const res = await fetch('/api/system/panel-status', { signal: AbortSignal.timeout(3000) })
       if (res.ok) {
-        upgradeStatus.value = 'success'
-        setTimeout(() => window.location.reload(), 1500)
+        finishUpgrade(1500)
         return
       }
     } catch { /* service still restarting */ }
   }
-  upgradeStatus.value = 'success'
-  setTimeout(() => window.location.reload(), 1000)
+  finishUpgrade(1000)
 }
 
 const handleUpgrade = async () => {
   upgradeStatus.value = 'upgrading'
   upgradeError.value = ''
+  upgradeVerifiedByGitHub.value = true
+  upgradeChecksumsSource.value = ''
   try {
     const res = await api.post('/system/upgrade')
     const data = res as any
     if (data.upgraded) {
+      upgradeVerifiedByGitHub.value = data.verifiedByGitHub !== false
+      upgradeChecksumsSource.value = typeof data.checksumsSource === 'string' ? data.checksumsSource : ''
       upgradeStatus.value = 'restarting'
       waitForRestart()
     } else {

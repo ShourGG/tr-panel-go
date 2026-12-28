@@ -10,6 +10,7 @@ import (
 
 	"terraria-panel/config"
 	"terraria-panel/db"
+	"terraria-panel/models"
 	"terraria-panel/utils"
 )
 
@@ -236,7 +237,7 @@ func TestStartupSyncClosesLeftoverSessionsWithHeartbeatEvidence(t *testing.T) {
 			syncActiveRoomRuntimeStates()
 
 			leaveTime, duration, totalPlayTime, _ := session.read(t)
-			wantDuration := int(testCase.wantLeave.Sub(joinedAt).Seconds())
+			wantDuration := models.SessionSeconds(joinedAt, testCase.wantLeave)
 			if !withinSecond(leaveTime, testCase.wantLeave) || duration != wantDuration || totalPlayTime != wantDuration {
 				t.Fatalf("leave=%s duration=%d total=%d, want leave %s and %d seconds", leaveTime, duration, totalPlayTime, testCase.wantLeave, wantDuration)
 			}

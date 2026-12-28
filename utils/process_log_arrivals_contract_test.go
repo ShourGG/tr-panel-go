@@ -159,7 +159,7 @@ func TestForgottenLogLineIsNotDatedAfterNewerLines(t *testing.T) {
 	base := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	var offset int64
 	write := func(line string, at time.Time) int64 {
-		process.writeOutputLine("STDOUT", line, at)
+		process.writeOutputLine("STDOUT", OutputLineWhole, line, at)
 		offset += int64(len("[STDOUT] " + line + "\n"))
 		return offset
 	}

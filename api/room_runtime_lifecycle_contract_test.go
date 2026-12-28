@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"terraria-panel/db"
+	"terraria-panel/models"
 	"terraria-panel/roomcoord"
 	"terraria-panel/utils"
 )
@@ -18,7 +19,18 @@ import (
 func TestNormalizeDeadRoomSeedsGenerationBeforeNextStart(t *testing.T) {
 	fixture := newRoomDeletionAPIFixture(t, "vanilla")
 	const persistedPID = 606066
-	const persistedGeneration = 73
+	// The in-memory generation floor is process-global, keyed only by room ID
+	// and never lowered, while every fixture database reuses room ID 1. Earlier
+	// tests and earlier -count iterations of this one may already have raised
+	// it, so persist a generation strictly above the floor observed at test
+	// start: the exact persisted+1 expectation below can then only hold if
+	// normalization seeded the floor from the persisted row.
+	const persistedGenerationAboveFloor = 73
+	floorAtStart := utils.ProcessGenerationFloorForTest(fixture.room.ID)
+	if floorAtStart > models.MaxPersistedProcessGeneration-persistedGenerationAboveFloor-1 {
+		t.Fatalf("room %d generation floor %d leaves no room for a fresh persisted generation", fixture.room.ID, floorAtStart)
+	}
+	persistedGeneration := floorAtStart + persistedGenerationAboveFloor
 	if err := fixture.store.UpdateStatusWithGeneration(
 		fixture.room.ID, "running", persistedPID, persistedGeneration,
 	); err != nil {
@@ -48,6 +60,9 @@ func TestNormalizeDeadRoomSeedsGenerationBeforeNextStart(t *testing.T) {
 	}
 	if persisted.Status != "stopped" || persisted.PID != 0 || persisted.ProcessGeneration != 0 {
 		t.Fatalf("stored normalized room=%#v, want stopped/0/0", persisted)
+	}
+	if floor := utils.ProcessGenerationFloorForTest(room.ID); floor != persistedGeneration {
+		t.Fatalf("generation floor after normalization=%d, want persisted generation %d (floor at test start %d)", floor, persistedGeneration, floorAtStart)
 	}
 
 	// StartProcess is the public path that takes lockProcessStart. It must

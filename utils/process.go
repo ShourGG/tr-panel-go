@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -112,6 +111,9 @@ type Process struct {
 	logStartOffset      int64
 	logStartOffsetKnown bool
 	logArrivals         logArrivalJournal
+	// capture is how stdout/stderr are captured and whether the class
+	// markers of the captured lines can be trusted (CaptureTrust).
+	capture processCaptureState
 	// commandLease prevents a stopped process from being replaced in the
 	// registry while a command write is still in flight.  A replacement takes
 	// the write side; command sends take the read side for their full bounded
@@ -157,6 +159,9 @@ var (
 type ProcessExit struct {
 	Identity ProcessIdentity
 	ExitedAt time.Time
+	// lineArrivals is the exited process's arrival journal; see
+	// ProcessExit.LogLineArrival.
+	lineArrivals *logArrivalJournal
 }
 
 // LastProcessExit returns the exit record of the room's most recent process
@@ -191,7 +196,7 @@ func (p *Process) recordExit(exitedAt time.Time) {
 	if previous, exists := processExits[p.roomID]; exists && previous.Identity.Generation > p.generation {
 		return
 	}
-	processExits[p.roomID] = ProcessExit{Identity: p.Identity(), ExitedAt: exitedAt}
+	processExits[p.roomID] = ProcessExit{Identity: p.Identity(), ExitedAt: exitedAt, lineArrivals: &p.logArrivals}
 }
 
 // tModLoader saves the .wld/.twld pair as part of the `exit` command.  A
@@ -477,6 +482,19 @@ func SeedProcessGeneration(roomID int, persistedGeneration uint64) {
 	processMu.Unlock()
 }
 
+// ProcessGenerationFloorForTest reports the room's current in-memory
+// generation floor (the next start allocates floor+1). It is read-only and the
+// panel never calls it. The floor is process-global, keyed only by room ID,
+// and never lowered, while every test database hands out room IDs from 1, so
+// tests in other packages that assert exact generations use it to compute
+// their expectation relative to the floor left by earlier tests or -count
+// iterations.
+func ProcessGenerationFloorForTest(roomID int) uint64 {
+	processMu.RLock()
+	defer processMu.RUnlock()
+	return processGenerations[roomID]
+}
+
 // lockProcessStart serializes registration and, when replacing a naturally
 // exited process, takes that process's command lease before the registry lock.
 // This lock order matches command send (lease, then registry) and prevents the
@@ -538,33 +556,25 @@ func StartProcess(roomID int, command string, args []string, workDir string, env
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	if len(envVars) > 0 {
-		cmd.Env = os.Environ()
-		for k, v := range envVars {
-			cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-		}
-	}
+	// Always an explicit environment, so the variables that would put
+	// terminal control sequences into the captured output can be removed.
+	cmd.Env = processChildEnvironment(envVars)
 	logStartOffset, logStartOffsetKnown := processLogStartOffset(logWriter)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("创建 stdin 管道失败: %v", err)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		stdin.Close()
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
+	capture, err := prepareProcessOutputCapture(cmd)
 	if err != nil {
 		stdin.Close()
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
 		stdin.Close()
-		stdout.Close()
-		stderr.Close()
+		capture.abort()
 		return nil, err
 	}
+	untrustedReason := capture.started()
 	p := &Process{
 		cmd:                 cmd,
 		pid:                 cmd.Process.Pid,
@@ -577,11 +587,19 @@ func StartProcess(roomID int, command string, args []string, workDir string, env
 		logStartOffsetKnown: logStartOffsetKnown,
 		logWriter:           logWriter,
 		waitDone:            make(chan struct{}),
-		outputClosers:       []io.Closer{stdout, stderr},
+		outputClosers:       []io.Closer{capture.stdout, capture.stderr},
 	}
+	p.capture.mode = capture.mode
+	p.capture.untrustedReason = untrustedReason
+	p.logProcessCaptureMode(capture.legacyReason)
 	p.outputWG.Add(2)
-	go p.readOutput(stdout, "STDOUT")
-	go p.readOutput(stderr, "STDERR")
+	if capture.mode == processCapturePacket {
+		go p.readFramedOutput(capture.stdout, "STDOUT")
+		go p.readFramedOutput(capture.stderr, "STDERR")
+	} else {
+		go p.readOutput(capture.stdout, "STDOUT")
+		go p.readOutput(capture.stderr, "STDERR")
+	}
 	go p.reap()
 	processGenerations[roomID] = generation
 	processes[roomID] = p
@@ -694,19 +712,6 @@ func (p *Process) GetOutputBuffer() string {
 	defer p.bufferMu.RUnlock()
 	return strings.Join(p.outputBuffer, "")
 }
-func (p *Process) readOutput(reader io.Reader, prefix string) {
-	defer p.outputWG.Done()
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if p.logWriter != nil {
-			p.writeOutputLine(prefix, line, time.Now())
-		}
-		if p.serverType == "tshock" && adminTokenOutputPattern.MatchString(line) {
-			p.captureAdminToken(line)
-		}
-	}
-}
 
 // reap is the only goroutine allowed to call exec.Cmd.Wait. Letting each
 // caller wait independently races with Stop and leaves quickly failed Unix
@@ -734,11 +739,13 @@ func (p *Process) reap() {
 		p.recordExit(exitedAt)
 		drained = p.drainPTYOutput()
 	} else {
-		// StdoutPipe/StderrPipe must be drained concurrently with Wait. Waiting
+		// The output pipes must be drained concurrently with Wait. Waiting
 		// for readers first can deadlock when a descendant inherits a pipe and
-		// keeps it open after the direct child exits. Cmd.Wait closes the parent
-		// pipe ends after reaping the child; drainOutputPipes then joins the
-		// readers before the process-owned log writer is closed.
+		// keeps it open after the direct child exits. The readers see EOF once
+		// every write end is closed (Cmd.Wait also closes the read ends of
+		// legacy StdoutPipe/StderrPipe capture); drainOutputPipes then joins
+		// the readers before the process-owned log writer is closed, and
+		// closes the read ends itself when a descendant keeps them open.
 		_ = p.cmd.Wait()
 		exitedAt := time.Now()
 		p.transport.poison()

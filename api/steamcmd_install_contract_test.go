@@ -53,7 +53,12 @@ func steamCMDInstallTestHooks(t *testing.T, goos string, client *http.Client, ur
 	hooks.requestTimeout = 2 * time.Second
 	hooks.idleTimeout = 250 * time.Millisecond
 	hooks.retryDelay = func(int) time.Duration { return 0 }
-	hooks.initializationTimeout = 2 * time.Second
+	// The initialization "launcher" is a fresh copy of this test binary, and
+	// starting one can take several seconds on a loaded machine. A limit that
+	// must also cover that start-up turns a slow "success" or "failure" helper
+	// into a timeout and a retry. The limit only bounds a hung helper; the
+	// "initialization timeout" fault case sets its own short one.
+	hooks.initializationTimeout = time.Minute
 	hooks.commandContext = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		command := exec.CommandContext(ctx, os.Args[0], "-test.run="+steamCMDInstallHelperTarget, "--")
 		command.Env = append(os.Environ(),

@@ -71,7 +71,7 @@ func Load() *Config {
 		UpdateChannel:             getEnv("UPDATE_CHANNEL", "stable"),
 		SteamAPIKey:               getEnv("STEAM_API_KEY", ""),
 		UseGitHubMirror:           useGitHubMirror,
-		GitHubMirrorURL:           getEnv("GITHUB_MIRROR_URL", "https://ghfast.top/"),
+		GitHubMirrorURL:           getEnv("GITHUB_MIRROR_URL", "https://gh-proxy.org/"),
 		GitHubMirrorAllowedRepos:  parseCommaSeparated(getEnv("GITHUB_MIRROR_ALLOWED_REPOS", "ShourGG/tr-panel-go")),
 		DownloadRetries:           retries,
 		DownloadTimeout:           timeout,

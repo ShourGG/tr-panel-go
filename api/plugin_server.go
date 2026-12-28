@@ -191,7 +191,8 @@ func startPluginServerUnlocked(c *gin.Context) {
 	}
 	installation := inspectTShockInstallation(filepath.Join(config.ServersDir, "tshock"))
 	if !installation.Installed {
-		c.JSON(http.StatusConflict, models.ErrorResponse("TShock 安装尚未完成："+installation.Message))
+		status, message := tshockUnavailableResponse(installation)
+		c.JSON(status, models.ErrorResponse(message))
 		return
 	}
 	if err := validateEnabledTShockPlugins(services.GetPluginServerPluginsDir()); err != nil {

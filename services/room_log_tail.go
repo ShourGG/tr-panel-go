@@ -5,10 +5,10 @@ import (
 	"errors"
 	"io"
 	"os"
-	"strings"
 	"time"
 
 	"terraria-panel/config"
+	"terraria-panel/utils"
 )
 
 // RoomLogTailMaxBytes bounds how much of a room log is read again when the
@@ -24,19 +24,27 @@ const RoomLogTailMaxBytes int64 = 256 << 10
 // The log monitor polls the log every few seconds and stops once the room's
 // process is gone, so leave lines printed just before a crash, a stop or a
 // panel restart may never have been applied. The lines carry no time of
-// their own; every one of them was written no later than the log's last
-// modification, which is therefore returned for each leave.
-func PlayerLeavesInRoomLogTail(roomID int, serverType string) (map[string]time.Time, error) {
+// their own. lineArrival, when not nil, reports when the line that ends at a
+// given byte offset of the log reached the panel (the arrival journal of the
+// process that wrote the log, see utils.ProcessExit.LogLineArrival); a leave
+// it does not know, and every leave without it, gets the log's last
+// modification, which no line was written after.
+//
+// Only Whole lines ("[STDOUT] ", "[STDERR] ") are read, through the same
+// parser as the monitor. A real leave on a Part or Uncertain line is skipped;
+// the session then closes with the room's exit evidence, later than the real
+// leave but never earlier.
+func PlayerLeavesInRoomLogTail(roomID int, serverType string, lineArrival func(endOffset int64) (time.Time, bool)) (map[string]time.Time, error) {
 	var announcements tshockJoinAnnouncements
 	if logMonitorServerIsTShock(serverType) {
 		announcements = readRoomTShockJoinAnnouncements(roomID)
 	}
-	return playerLeavesInLogTail(config.RoomLogFile(roomID), serverType, announcements, RoomLogTailMaxBytes)
+	return playerLeavesInLogTail(config.RoomLogFile(roomID), serverType, announcements, RoomLogTailMaxBytes, lineArrival)
 }
 
 // playerLeavesInLogTail names players the way the log monitor does for a room
 // whose TShock adds announcements to its join lines.
-func playerLeavesInLogTail(logPath, serverType string, announcements tshockJoinAnnouncements, maxBytes int64) (map[string]time.Time, error) {
+func playerLeavesInLogTail(logPath, serverType string, announcements tshockJoinAnnouncements, maxBytes int64, lineArrival func(int64) (time.Time, bool)) (map[string]time.Time, error) {
 	file, err := os.Open(logPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -64,27 +72,37 @@ func playerLeavesInLogTail(logPath, serverType string, announcements tshockJoinA
 		return nil, err
 	}
 	reader := bufio.NewReader(io.LimitReader(file, info.Size()-start))
+	// offset is the absolute log offset just past the bytes read so far; the
+	// arrival journal is keyed by the offset just past each line.
+	offset := start
 	if start > 0 {
 		// The window may start inside a line; skip to the next whole one.
-		if _, err := reader.ReadString('\n'); err != nil {
+		skipped, err := reader.ReadString('\n')
+		offset += int64(len(skipped))
+		if err != nil {
 			return nil, nil
 		}
 	}
 
-	lastEvent := make(map[string]logMonitorEventKind)
+	type lastLine struct {
+		kind logMonitorEventKind
+		end  int64
+	}
+	lastEvent := make(map[string]lastLine)
 	for {
 		rawLine, readErr := reader.ReadString('\n')
-		if rawLine != "" {
-			event := parseLogMonitorEvent(strings.TrimRight(rawLine, "\r\n"), serverType)
+		offset += int64(len(rawLine))
+		if _, class, content, ok := parseRoomLogLine(rawLine); ok && class == utils.OutputLineWhole {
+			event := parseLogMonitorEvent(content, serverType)
 			switch {
 			case event.addressLine:
 				// It repeats the join line just before it, or it is a silent
 				// join the monitor only accepts with live evidence; on its
 				// own it may be chat (see applyTShockAddressLine).
 			case event.kind == logMonitorEventJoin:
-				lastEvent[event.joinName(announcements)] = event.kind
+				lastEvent[event.joinName(announcements)] = lastLine{kind: event.kind, end: offset}
 			case event.kind == logMonitorEventLeave:
-				lastEvent[event.playerName] = event.kind
+				lastEvent[event.playerName] = lastLine{kind: event.kind, end: offset}
 			}
 		}
 		if readErr == io.EOF {
@@ -96,14 +114,20 @@ func playerLeavesInLogTail(logPath, serverType string, announcements tshockJoinA
 	}
 
 	var leaves map[string]time.Time
-	for playerName, kind := range lastEvent {
-		if kind != logMonitorEventLeave {
+	for playerName, last := range lastEvent {
+		if last.kind != logMonitorEventLeave {
 			continue
 		}
 		if leaves == nil {
 			leaves = make(map[string]time.Time)
 		}
-		leaves[playerName] = info.ModTime()
+		leftAt := info.ModTime()
+		if lineArrival != nil {
+			if arrivedAt, known := lineArrival(last.end); known {
+				leftAt = arrivedAt
+			}
+		}
+		leaves[playerName] = leftAt
 	}
 	return leaves, nil
 }

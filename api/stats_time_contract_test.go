@@ -152,8 +152,9 @@ func TestActivityStatsCompareMixedFormatSessionTimesAsInstants(t *testing.T) {
 		},
 		{
 			name: "open session joined in another offset", start: start, end: end,
+			// 14m59.877s inside the window, rounded half up (v1.5.7).
 			joinTime: "2026-01-01 16:45:00.123456789+00:00", leaveTime: nil,
-			wantActive: 1, wantSeconds: 14*60 + 59,
+			wantActive: 1, wantSeconds: 15 * 60,
 		},
 		{
 			// 2026-01-01 15:40Z..15:50Z ends before the window, but as text

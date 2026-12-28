@@ -29,7 +29,7 @@ func TestUninstallGameRejectsMismatchedTShockMajorWithoutDeletingDirectory(t *te
 	}
 
 	config.ServersDir = serversDir
-	tshockRuntimeInstalled = func(string) bool { return true }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return true, nil }
 	t.Cleanup(func() {
 		config.ServersDir = oldServersDir
 		tshockRuntimeInstalled = oldRuntimeCheck
@@ -87,7 +87,7 @@ func useIssue2TShockServersDir(t *testing.T, runtimeInstalled bool) string {
 	oldServersDir := config.ServersDir
 	oldRuntimeCheck := tshockRuntimeInstalled
 	config.ServersDir = filepath.Join(t.TempDir(), "servers")
-	tshockRuntimeInstalled = func(string) bool { return runtimeInstalled }
+	tshockRuntimeInstalled = func(string, dotnetRuntimeCheckMode) (bool, error) { return runtimeInstalled, nil }
 	t.Cleanup(func() {
 		config.ServersDir = oldServersDir
 		tshockRuntimeInstalled = oldRuntimeCheck
